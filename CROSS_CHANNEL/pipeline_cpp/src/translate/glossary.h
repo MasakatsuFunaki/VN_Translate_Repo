@@ -13,6 +13,8 @@
 // every name plate in the game and re-keys the cache.
 #pragma once
 
+#include "vn/llm/llm_types.h"
+
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -22,10 +24,10 @@
 
 namespace crc::translate {
 
-inline constexpr std::string_view kDefaultModel = "gemini-4-argon";
-inline constexpr int kDefaultBatchSize = 120;
-inline constexpr int kDefaultContextWindow = 60;
-inline constexpr int kDefaultContextAfterWindow = 20;
+inline constexpr std::string_view kDefaultModel = vn::llm::kDefaultModel;
+inline constexpr int kDefaultBatchSize = vn::llm::kDefaultBatchSize;
+inline constexpr int kDefaultContextWindow = 40;
+inline constexpr int kDefaultContextAfterWindow = 15;
 
 // Insertion-ordered (JP, EN) pairs.  The order is load-bearing: the glossary
 // seeds the cache first, so it decides the head of the cache file's key order.

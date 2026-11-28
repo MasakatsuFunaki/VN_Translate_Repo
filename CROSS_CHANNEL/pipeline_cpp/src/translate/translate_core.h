@@ -9,15 +9,16 @@
 // CROSS†CHANNEL -FINAL COMPLETE-.
 //
 // Follows the canonical 4-file `src/translate/` layout (`gemini_client`,
-// `glossary`, `speaker_gate`, `translate_core`) shared across Argon games:
+// `glossary`, `speaker_gate`, `translate_core`) shared across Gemini 4 games:
 //   - `translate_all(TranslateOptions)` preserves offline cache-only table
 //     rebuilding (`02_build_tsv.exe` / `00_run_all.exe`).
-//   - `BatchTranslator` / `run_gemini_translation()` drives live `gemini-4-argon`
+//   - `BatchTranslator` / `run_gemini_translation()` drives live `gemini-4-carbon`
 //     batched translation (`02_translate.exe`) with rolling `<previous_context>`,
 //     `<context_after>` lookahead, `neutral_system_prompt()` refusal fallback,
 //     recursive sub-batch bisection down to size 1, atomic cache +
 //     `blocked_lines.json` + `last_gemini_translate/last_translation.json`
-//     persistence, and a client-side `--max-budget-eur` circuit breaker.
+//     persistence, and client-side `--max-budget-eur` + zero-thought circuit
+//     breakers.
 #pragma once
 
 #include "translate/gemini_client.h"
@@ -83,7 +84,8 @@ std::vector<std::size_t> translatable_indices(const boost::json::object& fdata);
 // mapped through `name_translations()`, or `"NARRATION"` when absent.
 std::string extract_speaker(const boost::json::object& s);
 
-// Replace common typographic non-ASCII punctuation with CP932-safe ASCII.
+// Replace common typographic non-ASCII punctuation, bullets, and Latin-1
+// diacritics with CP932-safe ASCII.
 std::string sanitize_ascii(const std::string& text);
 
 // Re-attach the English speaker plate (for legacy `Speaker\r\n` entries) and
@@ -92,9 +94,10 @@ std::string postprocess(const std::string& original, const std::string& translat
 
 // Clean a raw LLM translation line for `jp`: strips accidental `[Speaker]` tags,
 // unescapes `\\r\\n` -> `\r\n` then `\\n` -> `\n` (preserving `%N` verbatim),
-// normalizes extended punctuation/ruby markup (`―`/`─` -> `--`, `⋯` -> `...`,
-// `「`/`」` -> `"`, `『`/`』` -> `'`, `〜`/`～` -> `~`, `é`/`ê`/`è` -> `e`,
-// `[base|ruby]` -> `ruby`), and applies `postprocess(jp, ...)`.
+// normalizes extended punctuation/diacritics/ruby markup (`―`/`─` -> `--`,
+// `⋯` -> `...`, `「`/`」` -> `"`, `『`/`』` -> `'`, `〜`/`～` -> `~`, `•` -> `*`,
+// Latin-1 diacritics -> ASCII, `[base|ruby]` -> `ruby`), and applies
+// `postprocess(jp, ...)`.
 std::string clean_translated_line(const std::string& jp, const std::string& raw_en);
 
 Cache load_cache(const std::string& cache_file);
@@ -162,7 +165,8 @@ std::map<int, std::string> extract_usable_translations(
 
 // Validates a post-cleaned English line against `jp`: rejects empty output,
 // unchanged JP echo (`en == jp` when `jp` has non-ASCII), leaked Japanese
-// kana/kanji in `en`, or mismatched `%N` occurrence count when `jp` has `%N`.
+// kana/kanji in `en`, mismatched `%N` occurrence count when `jp` has `%N`, or
+// characters not encodable in Shift-JIS (`utf8_to_cp932_strict(en)`).
 bool validate_line_translation(const std::string& jp,
                                const std::string& en,
                                std::string* reason_out = nullptr);
@@ -175,9 +179,13 @@ struct TokenUsage {
     std::int64_t thought_tokens = 0;
 };
 
-// Estimates spend in USD / EUR (`0.95` conservative EUR/USD multiplier).
-// `gemini-4-argon`: $2.00/1M uncached input, $0.20/1M cached input, $10.00/1M
-// output+thought. `gemini-3.1-pro*`: $2.00 / $0.20 / $12.00 per 1M.
+// Estimates spend in USD / EUR (`0.95` conservative EUR/USD multiplier),
+// delegating to `vn::llm::estimate_cost_usd` / `vn::llm::estimate_cost_eur`:
+// - `gemini-4-carbon` (and default): $2.00/1M uncached input, $0.20/1M cached
+//   input, $10.00/1M output+thought.
+// - `gemini-4-neon`: $3.00 / $0.30 / $15.00 per 1M.
+// - `gemini-4-hydrogen`: $1.50 / $0.15 / $7.50 per 1M.
+// - `gemini-3.1-pro*`: $2.00 / $0.20 / $12.00 per 1M.
 double estimate_cost_usd(const TokenUsage& usage, const std::string& model);
 double estimate_cost_eur(const TokenUsage& usage, const std::string& model);
 
@@ -219,10 +227,11 @@ struct GeminiTranslateOptions {
     int context_window = kDefaultContextWindow;
     int context_after_window = kDefaultContextAfterWindow;
     std::int64_t thinking_budget = kDefaultThinkingBudget;
-    std::string thinking_level;
+    std::string thinking_level{kDefaultThinkingLevel};
     int max_batches = 0;          // 0 = unlimited
     double max_budget_eur = 50.0; // <= 0 disables budget circuit breaker
     bool gate_only = false;
+    bool normalize_cache = false;
     bool retranslate = false;
     bool discard_cache = false;
     bool skip_tsv_on_partial = true;
@@ -246,6 +255,17 @@ struct TranslateReport {
 std::optional<std::string> validate_gemini_options(const GeminiTranslateOptions& opt);
 
 // Thread-compatible PIMPL orchestrator for batched Gemini translation.
+// Enforces active reasoning on supported Gemini 4 models (`carbon`, `neon`,
+// `hydrogen`) configured with `thinking_level` `"MEDIUM"` or `"HIGH"`: live
+// top-level batches (`>= 4` lines) returning `thought_tokens <= 0` retry up
+// to 3 times with exponential backoff (`2s`, `4s`, `8s`); Batch 1 aborts
+// (`exit_code = kExitFailure`) if thoughts remain `<= 0`; subsequent unblocked
+// top-level `0`-thought batches (`>= 16` lines) are never written to `Cache`
+// and abort after 2 consecutive strikes while flushing previously verified
+// batches to disk. Bisected/recovery sub-slices never trip the circuit breaker,
+// and full runs (`!stopped_early`) write `translated_text.json` and
+// `translations.tsv` even if individual lines were isolated in
+// `blocked_lines.json`.
 class BatchTranslator {
 public:
     explicit BatchTranslator(ITranslationTransport* transport_override = nullptr);

@@ -16,9 +16,14 @@ endif()
 option(ENABLE_TESTS "Build the GoogleTest suite" ON)
 
 find_package(Boost REQUIRED COMPONENTS json regex program_options)
-find_package(OpenSSL REQUIRED)
 find_package(stb REQUIRED)
 find_package(freetype REQUIRED)
+
+if(NOT TARGET vn::llm_client)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llm_client
+                     ${CMAKE_CURRENT_BINARY_DIR}/vn_llm_client
+                     EXCLUDE_FROM_ALL)
+endif()
 
 # Component tests (and only component tests) need an absolute anchor for the
 # on-disk script_output/ corpus. Unit tests and installed apps must NOT get
@@ -59,19 +64,11 @@ target_compile_definitions(crc_core PUBLIC
     _WIN32_WINNT=0x0601
 )
 target_link_libraries(crc_core PUBLIC
+    vn::llm_client
     Boost::json
     Boost::regex
-    # Beast/Asio only.  NOT the boost::boost aggregate -- that pulls in every
-    # compiled Boost lib, including test_exec_monitor, whose main() wants a
-    # test_main symbol the GoogleTest suites don't define.
-    Boost::headers
-    # SHA-256 digests in the test suites.  sn.bin is unencrypted, so unlike some
-    # other titles here there is no archive crypto step.
-    openssl::openssl
     stb::stb
     Freetype::Freetype
-    ws2_32
-    crypt32
 )
 
 # --------------------------------------------------------------------

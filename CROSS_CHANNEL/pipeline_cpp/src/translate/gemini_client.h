@@ -5,64 +5,53 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// Gemini v1beta wire codec, transport Strategy interface, and PIMPL HTTPS/TLS
-// client for `generativelanguage.googleapis.com:443`.
+// Thin `CROSS_CHANNEL` adapter over shared `vn::llm_client` (`tools/llm_client/`),
+// sourcing canonical model/thinking/timeout defaults, wire serialization,
+// credential resolution, and PIMPL HTTPS/TLS transport from `vn::llm`.
 #pragma once
+
+#include "vn/llm/llm_types.h"
 
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <stdexcept>
 #include <string>
 #include <string_view>
 
 namespace crc::translate {
 
-inline constexpr std::string_view kDefaultGeminiModel = "gemini-4-argon";
-inline constexpr std::int64_t kDefaultThinkingBudget = 2048;
-inline constexpr std::int64_t kDefaultMaxOutputTokens = 16384;
-inline constexpr std::int64_t kGeminiMaxOutputTokens = 65536;
-inline constexpr int kDefaultMaxApiRetries = 4;
-inline constexpr int kDefaultRequestTimeoutSeconds = 240;
-inline constexpr std::chrono::milliseconds kDefaultInitialBackoff{2000};
+inline constexpr std::string_view kDefaultGeminiModel = vn::llm::kDefaultModel;
+inline constexpr std::string_view kDefaultThinkingLevel = vn::llm::kDefaultThinkingLevel;
+inline constexpr std::int64_t kDefaultThinkingBudget = vn::llm::kDefaultThinkingBudget;
+inline constexpr std::int64_t kDefaultMaxOutputTokens = vn::llm::kMinOutputTokensFloor;
+inline constexpr std::int64_t kGeminiMaxOutputTokens = vn::llm::kMaxOutputTokensCeiling;
+inline constexpr int kDefaultMaxApiRetries = vn::llm::kDefaultMaxRetries;
+inline constexpr int kDefaultRequestTimeoutSeconds = vn::llm::kDefaultReadTimeoutSeconds;
+inline constexpr int kHttpOkStatus = 200;
+inline constexpr std::chrono::milliseconds kDefaultInitialBackoff =
+    vn::llm::kDefaultInitialBackoff;
 
-// Base exception for non-retryable or exhausted Gemini API failures.
-class ApiError : public std::runtime_error {
-public:
-    explicit ApiError(const std::string& msg, int http_status = 0)
-        : std::runtime_error(msg), http_status_(http_status) {}
-
-    int http_status() const noexcept { return http_status_; }
-
-private:
-    int http_status_;
-};
-
-// Retryable rate-limit / quota-throttling error (HTTP 429 / RESOURCE_EXHAUSTED).
-class RateLimitError : public ApiError {
-public:
-    explicit RateLimitError(const std::string& msg, int http_status = 429)
-        : ApiError(msg, http_status) {}
-};
-
-// Retryable transient network or 5xx server failure.
-class TransientApiError : public ApiError {
-public:
-    explicit TransientApiError(const std::string& msg, int http_status = 0)
-        : ApiError(msg, http_status) {}
-};
+using ApiError = vn::llm::LlmError;
+using RateLimitError = vn::llm::LlmRateLimitError;
+using TransientApiError = vn::llm::LlmTransientError;
 
 struct GeminiRequest {
     std::string system_prompt;
     std::string user_prompt;
     std::int64_t max_output_tokens = kDefaultMaxOutputTokens;
     std::int64_t thinking_budget = kDefaultThinkingBudget;
-    // Optional discrete thinking level ("LOW", "MEDIUM", "HIGH"). When set,
-    // emits `thinkingLevel` instead of `thinkingBudget` in `thinkingConfig`.
-    std::string thinking_level;
+    // Discrete thinking level ("MINIMAL", "LOW", "MEDIUM", "HIGH") required by
+    // `gemini-4-carbon` to activate reasoning (`thoughtsTokenCount > 0`).
+    // Defaults to "MEDIUM"; clear to fall back to `thinking_budget`.
+    std::string thinking_level{kDefaultThinkingLevel};
     bool safety_block_none = true;
+    // When true (default), guarded Gemini 4 thinking calls (`MEDIUM`/`HIGH`)
+    // returning an unblocked 200 OK response with `thought_tokens <= 0` retry
+    // inside `vn::llm_client` with an internal-reasoning nudge. Set false on
+    // tiny (`< 4` lines) or bisected sub-slices.
+    bool retry_on_zero_thoughts = true;
 };
 
 struct GeminiResponse {
@@ -98,7 +87,7 @@ std::string build_gemini_request_json(const GeminiRequest& request);
 //     when `finishReason` is one of `SAFETY`, `PROHIBITED_CONTENT`, `BLOCKLIST`,
 //     `RECITATION`, `SPII`, `IMAGE_SAFETY`.
 GeminiResponse parse_gemini_response_json(std::string_view raw_json,
-                                          int http_status = 200);
+                                          int http_status = kHttpOkStatus);
 
 // Pure, side-effect-free `.env` parser supporting `KEY=VAL`, `export KEY=VAL`,
 // `#` comments, UTF-8 BOM, and single/double quotes. Never mutates environment.

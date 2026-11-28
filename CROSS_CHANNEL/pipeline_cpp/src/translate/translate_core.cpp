@@ -10,6 +10,8 @@
 #include "build_tsv/build_tsv.h"
 #include "common/util.h"
 #include "translate/speaker_gate.h"
+#include "vn/llm/llm_types.h"
+#include "vn/llm/zero_thought_guard.h"
 
 #include <boost/json.hpp>
 #include <boost/regex.hpp>
@@ -38,7 +40,6 @@ namespace {
 namespace bj = boost::json;
 namespace fs = std::filesystem;
 
-constexpr std::int64_t kTokensPerBatchLine = 300;
 constexpr std::size_t kCrlfBytes = 2;
 constexpr int kDecimalBase = 10;
 constexpr std::size_t kMaxMarkdownStars = 2;
@@ -60,13 +61,6 @@ constexpr char32_t kFullwidthRightParen = 0xFF09;
 constexpr char32_t kFullwidthFullStop = 0xFF0E;
 constexpr char32_t kFullwidthColon = 0xFF1A;
 
-constexpr double kTokensPerMillion = 1'000'000.0;
-constexpr double kInputCostPerMillionUsd = 2.00;
-constexpr double kCachedInputCostPerMillionUsd = 0.20;
-constexpr double kArgonOutputCostPerMillionUsd = 10.00;
-constexpr double kGemini31ProOutputCostPerMillionUsd = 12.00;
-constexpr double kUsdToEurConservativeFactor = 0.95;
-
 constexpr int kCacheJsonIndent = 1;
 constexpr int kTranslatedJsonIndent = 1;
 constexpr int kAuxiliaryJsonIndent = 2;
@@ -80,7 +74,6 @@ constexpr std::size_t kCostSummaryBufferBytes = 128;
 constexpr std::size_t kMaxSpeakerCodepoints = 20;
 
 constexpr std::string_view kMaxTokensFinishReason = "MAX_TOKENS";
-constexpr std::string_view kGemini31ProPrefix = "gemini-3.1-pro";
 constexpr std::string_view kNarrationTag = "NARRATION";
 constexpr std::string_view kEngineLineBreakToken = "%N";
 constexpr std::string_view kMarkdownCodeFence = "```";
@@ -257,17 +250,10 @@ std::string replace_extra_non_ascii_punctuation(std::string s) {
     s = replace_all_substrings(std::move(s), "』", "'");
     s = replace_all_substrings(std::move(s), "\u301C", "~");
     s = replace_all_substrings(std::move(s), "\uFF5E", "~");
-    s = replace_all_substrings(std::move(s), "é", "e");
-    s = replace_all_substrings(std::move(s), "ê", "e");
-    s = replace_all_substrings(std::move(s), "è", "e");
-    s = replace_all_substrings(std::move(s), "ë", "e");
-    s = replace_all_substrings(std::move(s), "É", "E");
-    s = replace_all_substrings(std::move(s), "Ê", "E");
-    s = replace_all_substrings(std::move(s), "È", "E");
 
     static const boost::regex kRubyBracketRe(R"re(\[([^|\]]+)\|([^\]]+)\])re");
     s = boost::regex_replace(s, kRubyBracketRe, "$2");
-    return s;
+    return sanitize_ascii(s);
 }
 
 std::string clean_translated_line_impl(const std::string& jp,
@@ -527,8 +513,13 @@ bool ends_with_bare_lf(std::string_view s) noexcept {
     return !s.empty() && s.back() == '\n' && !ends_with_crlf(s);
 }
 
-bool is_gemini_31_pro_model(std::string_view model) noexcept {
-    return model.find(kGemini31ProPrefix) != std::string_view::npos;
+vn::llm::LlmTokenUsage to_llm_token_usage(const TokenUsage& usage) noexcept {
+    vn::llm::LlmTokenUsage out;
+    out.prompt_tokens = usage.prompt_tokens;
+    out.cached_tokens = usage.cached_tokens;
+    out.candidate_tokens = usage.output_tokens;
+    out.thought_tokens = usage.thought_tokens;
+    return out;
 }
 
 std::string json_str(const bj::object& obj, const char* key) {
@@ -871,13 +862,17 @@ std::string sanitize_ascii(const std::string& text) {
         case U'\u2019':
         case U'\u201A':
         case U'\u201B':
+        case U'\u2032':
         case U'\uFF07':
             out.push_back('\'');
             break;
+        case U'\u00AB':
+        case U'\u00BB':
         case U'\u201C':
         case U'\u201D':
         case U'\u201E':
         case U'\u201F':
+        case U'\u2033':
         case U'\uFF02':
             out.push_back('"');
             break;
@@ -887,9 +882,16 @@ std::string sanitize_ascii(const std::string& text) {
         case U'\u2500':
             out += "--";
             break;
+        case U'\u2010':
+        case U'\u2011':
         case U'\u2012':
         case U'\u2212':
             out.push_back('-');
+            break;
+        case U'\u2022':
+        case U'\u2023':
+        case U'\u2219':
+            out.push_back('*');
             break;
         case U'\u2026':
         case U'\u22EF':
@@ -916,8 +918,125 @@ std::string sanitize_ascii(const std::string& text) {
         case U'\uFF5E':
             out.push_back('~');
             break;
+        case U'\u00AD':
         case U'\u200B':
+        case U'\u200C':
+        case U'\u200D':
+        case U'\u2060':
         case U'\uFEFF':
+            break;
+        case U'À':
+        case U'Á':
+        case U'Â':
+        case U'Ã':
+        case U'Ä':
+        case U'Å':
+        case U'Ā':
+            out.push_back('A');
+            break;
+        case U'Æ':
+            out += "AE";
+            break;
+        case U'Ç':
+            out.push_back('C');
+            break;
+        case U'È':
+        case U'É':
+        case U'Ê':
+        case U'Ë':
+        case U'Ē':
+            out.push_back('E');
+            break;
+        case U'Ì':
+        case U'Í':
+        case U'Î':
+        case U'Ï':
+        case U'Ī':
+            out.push_back('I');
+            break;
+        case U'Ñ':
+            out.push_back('N');
+            break;
+        case U'Ò':
+        case U'Ó':
+        case U'Ô':
+        case U'Õ':
+        case U'Ö':
+        case U'Ø':
+        case U'Ō':
+            out.push_back('O');
+            break;
+        case U'Œ':
+            out += "OE";
+            break;
+        case U'Ù':
+        case U'Ú':
+        case U'Û':
+        case U'Ü':
+        case U'Ū':
+            out.push_back('U');
+            break;
+        case U'Ý':
+        case U'Ÿ':
+            out.push_back('Y');
+            break;
+        case U'ß':
+            out += "ss";
+            break;
+        case U'à':
+        case U'á':
+        case U'â':
+        case U'ã':
+        case U'ä':
+        case U'å':
+        case U'ā':
+            out.push_back('a');
+            break;
+        case U'æ':
+            out += "ae";
+            break;
+        case U'ç':
+            out.push_back('c');
+            break;
+        case U'è':
+        case U'é':
+        case U'ê':
+        case U'ë':
+        case U'ē':
+            out.push_back('e');
+            break;
+        case U'ì':
+        case U'í':
+        case U'î':
+        case U'ï':
+        case U'ī':
+            out.push_back('i');
+            break;
+        case U'ñ':
+            out.push_back('n');
+            break;
+        case U'ò':
+        case U'ó':
+        case U'ô':
+        case U'õ':
+        case U'ö':
+        case U'ø':
+        case U'ō':
+            out.push_back('o');
+            break;
+        case U'œ':
+            out += "oe";
+            break;
+        case U'ù':
+        case U'ú':
+        case U'û':
+        case U'ü':
+        case U'ū':
+            out.push_back('u');
+            break;
+        case U'ý':
+        case U'ÿ':
+            out.push_back('y');
             break;
         default:
             out.append(text, start, idx - start);
@@ -1046,6 +1165,9 @@ bool is_failed_entry(const std::string& jp, const std::string& en) {
     if (has_non_ascii_bytes(jp) && (en == jp || trimmed_en == trimmed_jp)) {
         return true;
     }
+    if (!utf8_to_cp932_strict(en).has_value()) {
+        return true;
+    }
     return contains_leaked_kana_or_kanji(en);
 }
 
@@ -1105,10 +1227,8 @@ std::map<int, std::string> parse_numbered_response(
 }
 
 std::int64_t compute_max_output_tokens(int batch_size) {
-    const std::int64_t scaled =
-        static_cast<std::int64_t>(std::max(0, batch_size)) * kTokensPerBatchLine;
-    return std::clamp<std::int64_t>(
-        scaled, kDefaultMaxOutputTokens, kGeminiMaxOutputTokens);
+    return vn::llm::compute_batch_max_output_tokens(
+        static_cast<std::size_t>(std::max(0, batch_size)));
 }
 
 std::string escape_prompt_line(const std::string& text) {
@@ -1418,30 +1538,22 @@ bool validate_line_translation(const std::string& jp,
         }
     }
 
+    if (!utf8_to_cp932_strict(en).has_value()) {
+        if (reason_out != nullptr) {
+            *reason_out = "contains non-CP932 characters";
+        }
+        return false;
+    }
+
     return true;
 }
 
 double estimate_cost_usd(const TokenUsage& usage, const std::string& model) {
-    const std::int64_t prompt = std::max<std::int64_t>(0, usage.prompt_tokens);
-    const std::int64_t cached = std::max<std::int64_t>(0, usage.cached_tokens);
-    const std::int64_t uncached_input = std::max<std::int64_t>(0, prompt - cached);
-    const std::int64_t total_output =
-        std::max<std::int64_t>(0, usage.output_tokens) +
-        std::max<std::int64_t>(0, usage.thought_tokens);
-
-    const double output_rate = is_gemini_31_pro_model(model)
-                                   ? kGemini31ProOutputCostPerMillionUsd
-                                   : kArgonOutputCostPerMillionUsd;
-
-    return (static_cast<double>(uncached_input) / kTokensPerMillion) *
-               kInputCostPerMillionUsd +
-           (static_cast<double>(cached) / kTokensPerMillion) *
-               kCachedInputCostPerMillionUsd +
-           (static_cast<double>(total_output) / kTokensPerMillion) * output_rate;
+    return vn::llm::estimate_cost_usd(to_llm_token_usage(usage), model);
 }
 
 double estimate_cost_eur(const TokenUsage& usage, const std::string& model) {
-    return estimate_cost_usd(usage, model) * kUsdToEurConservativeFactor;
+    return vn::llm::estimate_cost_eur(to_llm_token_usage(usage), model);
 }
 
 int translate_all(const TranslateOptions& opt) {
@@ -1534,6 +1646,10 @@ int translate_all(const TranslateOptions& opt) {
 
 std::optional<std::string> validate_gemini_options(
     const GeminiTranslateOptions& opt) {
+    if (vn::llm::is_disallowed_model(opt.model)) {
+        return "--model '" + opt.model +
+               "' is disallowed (argon models are banned; use gemini-4-carbon)";
+    }
     if (opt.batch_size < 1) {
         return "--batch must be at least 1 (got " +
                std::to_string(opt.batch_size) + ")";
@@ -1550,7 +1666,21 @@ std::optional<std::string> validate_gemini_options(
         return "--context-after cannot be negative (got " +
                std::to_string(opt.context_after_window) + ")";
     }
-    if (opt.input_file.empty()) {
+    if (!vn::llm::is_valid_thinking_level(opt.thinking_level)) {
+        return "--thinking-level must be empty or one of MINIMAL, LOW, MEDIUM, HIGH (got '" +
+               opt.thinking_level + "')";
+    }
+    if (opt.normalize_cache) {
+        if (opt.gate_only) {
+            return "--normalize-cache cannot be combined with --gate-only";
+        }
+        if (opt.retranslate) {
+            return "--normalize-cache cannot be combined with --retranslate";
+        }
+        if (opt.cache_file.empty()) {
+            return "cache_file must not be empty";
+        }
+    } else if (opt.input_file.empty()) {
         return "input_file must not be empty";
     }
     return std::nullopt;
@@ -1587,6 +1717,28 @@ struct BatchTranslator::Impl {
         const std::string active_model =
             opt.model.empty() ? std::string(kDefaultModel) : opt.model;
         owned_client.reset();
+
+        if (opt.normalize_cache) {
+            if (!fs::exists(fs::u8path(opt.cache_file))) {
+                log_info("[ERROR] Cache file does not exist: " + opt.cache_file);
+                report.exit_code = kExitFailure;
+                return report;
+            }
+            Cache cache = load_cache(opt.cache_file);
+            const std::size_t purged = purge_failed_entries(cache);
+            seed_glossary_entries(cache);
+            save_cache(cache, opt.cache_file);
+            report.cached_total = cache.size();
+            report.exit_code = kExitOk;
+            log_info("Normalized cache to canonical CRLF JSON: " +
+                     comma(static_cast<long long>(cache.size())) + " entries" +
+                     (purged > 0
+                          ? (" (purged " + comma(static_cast<long long>(purged)) +
+                             " failed entries)")
+                          : "") +
+                     " -> " + opt.cache_file);
+            return report;
+        }
 
         bj::value all_data_v = json_parse_file(opt.input_file);
         if (!all_data_v.is_object()) {
@@ -1771,6 +1923,9 @@ struct BatchTranslator::Impl {
                  " uncached=" + comma(static_cast<long long>(initial_uncached)) +
                  " batches=" + std::to_string(planned_total_batches));
 
+        vn::llm::ZeroThoughtCircuitBreaker thought_guard;
+        bool aborted_zero_thoughts = false;
+
         int top_level_batches_done = 0;
         std::int64_t calls_in_current_batch = 0;
 
@@ -1789,7 +1944,11 @@ struct BatchTranslator::Impl {
             [&](const std::vector<PromptLine>& slice,
                 const std::vector<std::pair<std::string, std::string>>& prev_ctx,
                 const std::vector<PromptLine>& after_ctx,
-                bool use_neutral) -> std::optional<GeminiResponse> {
+                bool use_neutral,
+                bool is_top_level) -> std::optional<GeminiResponse> {
+            if (aborted_zero_thoughts) {
+                return std::nullopt;
+            }
             if (budget_exhausted()) {
                 report.stopped_by_budget = true;
                 return std::nullopt;
@@ -1809,6 +1968,9 @@ struct BatchTranslator::Impl {
             req.thinking_budget = opt.thinking_budget;
             req.thinking_level = opt.thinking_level;
             req.safety_block_none = true;
+            req.retry_on_zero_thoughts =
+                is_top_level &&
+                slice.size() >= vn::llm::kMinInitialBatchSliceForThoughtCheck;
 
             GeminiResponse resp = ensure_transport(active_model).generate(req);
             ++calls_in_current_batch;
@@ -1823,6 +1985,27 @@ struct BatchTranslator::Impl {
                                   slice.size(),
                                   use_neutral,
                                   resp);
+
+            const std::string normalized_level =
+                vn::llm::normalize_thinking_level(opt.thinking_level);
+            try {
+                thought_guard.check_response(active_model,
+                                             opt.thinking_level,
+                                             is_top_level,
+                                             slice.size(),
+                                             resp.content_blocked,
+                                             resp.thought_tokens);
+            } catch (const vn::llm::LlmZeroThoughtError& err) {
+                log_info(
+                    "[ERROR] Model returned 0 thought tokens despite "
+                    "thinkingLevel=" +
+                    normalized_level +
+                    " -- refusing to continue in "
+                    "non-thinking mode. (" +
+                    std::string(err.what()) + ")");
+                aborted_zero_thoughts = true;
+                return std::nullopt;
+            }
             return resp;
         };
 
@@ -1878,12 +2061,13 @@ struct BatchTranslator::Impl {
             [&](auto& self_bisect,
                 const std::vector<PromptLine>& sub_slice,
                 auto& recover_fn) -> void {
-            if (sub_slice.empty() || report.stopped_by_budget ||
-                batch_call_cap_reached()) {
+            if (sub_slice.empty() || aborted_zero_thoughts ||
+                report.stopped_by_budget || batch_call_cap_reached()) {
                 return;
             }
             const auto resp_opt =
-                invoke_single_call(sub_slice, {}, {}, /*use_neutral=*/true);
+                invoke_single_call(sub_slice, {}, {}, /*use_neutral=*/true,
+                                   /*is_top_level=*/false);
             if (!resp_opt.has_value()) {
                 return;
             }
@@ -1918,19 +2102,20 @@ struct BatchTranslator::Impl {
                 int retry_depth) -> void {
             const std::size_t applied = apply_usable_from_response(slice, resp);
             const std::vector<PromptLine> pending = collect_still_pending(slice);
-            if (pending.empty() || report.stopped_by_budget ||
-                batch_call_cap_reached() ||
+            if (pending.empty() || aborted_zero_thoughts ||
+                report.stopped_by_budget || batch_call_cap_reached() ||
                 retry_depth >= kMaxIncompleteRetries) {
                 return;
             }
 
             auto retry_one_subslice = [&](const std::vector<PromptLine>& sub) {
-                if (sub.empty() || report.stopped_by_budget ||
-                    batch_call_cap_reached()) {
+                if (sub.empty() || aborted_zero_thoughts ||
+                    report.stopped_by_budget || batch_call_cap_reached()) {
                     return;
                 }
                 const auto sub_resp =
-                    invoke_single_call(sub, {}, {}, use_neutral);
+                    invoke_single_call(sub, {}, {}, use_neutral,
+                                       /*is_top_level=*/false);
                 if (!sub_resp.has_value()) {
                     return;
                 }
@@ -2057,7 +2242,7 @@ struct BatchTranslator::Impl {
 
                     auto resp_opt = invoke_single_call(
                         batch_lines, previous_context, context_after,
-                        /*use_neutral=*/false);
+                        /*use_neutral=*/false, /*is_top_level=*/true);
                     if (!resp_opt.has_value()) {
                         break;
                     }
@@ -2070,7 +2255,8 @@ struct BatchTranslator::Impl {
                                  resp_opt->finish_reason +
                                  ") -- retrying without context...");
                         resp_opt = invoke_single_call(
-                            batch_lines, {}, {}, /*use_neutral=*/false);
+                            batch_lines, {}, {}, /*use_neutral=*/false,
+                            /*is_top_level=*/true);
                         if (!resp_opt.has_value()) {
                             break;
                         }
@@ -2081,11 +2267,20 @@ struct BatchTranslator::Impl {
                                  ") -- retrying with neutral system prompt...");
                         used_neutral = true;
                         resp_opt = invoke_single_call(
-                            batch_lines, {}, {}, /*use_neutral=*/true);
+                            batch_lines, {}, {}, /*use_neutral=*/true,
+                            /*is_top_level=*/true);
                         if (!resp_opt.has_value()) {
                             break;
                         }
                     }
+
+                    const bool skip_zero_thought_cache_write =
+                        !resp_opt->content_blocked &&
+                        batch_lines.size() >=
+                            vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
+                        resp_opt->thought_tokens <= 0 &&
+                        vn::llm::is_guarded_thinking_mode(
+                            active_model, opt.thinking_level);
 
                     if (resp_opt->content_blocked) {
                         if (batch_lines.size() == 1U) {
@@ -2114,10 +2309,27 @@ struct BatchTranslator::Impl {
                                 translate_neutral_bisect, right,
                                 recover_incomplete_slice);
                         }
+                    } else if (skip_zero_thought_cache_write) {
+                        const std::string normalized_level =
+                            vn::llm::normalize_thinking_level(opt.thinking_level);
+                        log_info(
+                            "    [WARN] Refusing to cache 0-thought top-level " +
+                            normalized_level + " batch (strike " +
+                            std::to_string(
+                                thought_guard
+                                    .consecutive_top_level_zero_thoughts()) +
+                            "/" +
+                            std::to_string(
+                                vn::llm::kConsecutiveZeroThoughtBatchLimit) +
+                            ") -- keeping lines uncached.");
                     } else {
                         recover_incomplete_slice(recover_incomplete_slice,
                                                  batch_lines, *resp_opt,
                                                  used_neutral, 0);
+                    }
+
+                    if (aborted_zero_thoughts) {
+                        break;
                     }
 
                     std::size_t resolved_in_batch = 0;
@@ -2136,6 +2348,7 @@ struct BatchTranslator::Impl {
                     }
 
                     ++top_level_batches_done;
+                    thought_guard.record_top_level_batch_completed();
                     if (!opt.cache_file.empty()) {
                         save_cache(cache, opt.cache_file);
                     }
@@ -2183,7 +2396,8 @@ struct BatchTranslator::Impl {
                     }
                 }
 
-                if (report.stopped_by_budget || report.stopped_by_max_batches) {
+                if (aborted_zero_thoughts || report.stopped_by_budget ||
+                    report.stopped_by_max_batches) {
                     break;
                 }
             }
@@ -2199,6 +2413,14 @@ struct BatchTranslator::Impl {
 
         log_final_translation_summary(active_model, report);
 
+        if (aborted_zero_thoughts) {
+            if (report.translated_new > 0 && !opt.cache_file.empty()) {
+                save_cache(cache, opt.cache_file);
+            }
+            report.exit_code = kExitFailure;
+            return report;
+        }
+
         const bool stopped_early =
             report.stopped_by_max_batches || report.stopped_by_budget;
         if (stopped_early && opt.skip_tsv_on_partial) {
@@ -2210,7 +2432,8 @@ struct BatchTranslator::Impl {
         }
 
         if (!opt.output_file.empty() &&
-            (report.remaining_uncached == 0 || !opt.skip_tsv_on_partial)) {
+            (!stopped_early || report.remaining_uncached == 0 ||
+             !opt.skip_tsv_on_partial)) {
             write_translated_document_atomic(
                 all_data_v, cache, opt.output_file);
             if (!opt.tsv_file.empty()) {

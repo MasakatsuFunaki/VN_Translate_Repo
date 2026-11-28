@@ -17,8 +17,15 @@
 #include <filesystem>
 #include <fstream>
 #include <stdexcept>
+#include <system_error>
+#include <thread>
 
 namespace crc {
+
+namespace {
+constexpr int kAtomicRenameMaxAttempts = 20;
+constexpr std::chrono::milliseconds kAtomicRenameRetryDelay{25};
+}  // namespace
 
 Bytes read_file(const std::string& path) {
     std::ifstream f(std::filesystem::u8path(path), std::ios::binary);
@@ -42,8 +49,20 @@ void write_file(const std::string& path, const void* data, std::size_t size) {
 void write_file_atomic(const std::string& path, const std::string& content) {
     const std::string tmp = path + ".tmp";
     write_file(tmp, content);
-    std::filesystem::rename(std::filesystem::u8path(tmp),
-                            std::filesystem::u8path(path));
+    const std::filesystem::path from = std::filesystem::u8path(tmp);
+    const std::filesystem::path to = std::filesystem::u8path(path);
+    std::error_code ec;
+    for (int attempt = 1; attempt <= kAtomicRenameMaxAttempts; ++attempt) {
+        std::filesystem::rename(from, to, ec);
+        if (!ec) {
+            return;
+        }
+        if (attempt < kAtomicRenameMaxAttempts) {
+            std::this_thread::sleep_for(kAtomicRenameRetryDelay);
+        }
+    }
+    throw std::filesystem::filesystem_error(
+        "write_file_atomic rename failed", from, to, ec);
 }
 
 namespace {
