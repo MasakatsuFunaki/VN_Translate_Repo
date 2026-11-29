@@ -6,14 +6,16 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 // Black-box multi-component pipeline tests driving BatchTranslator,
-// translate_all, and build_tsv::run_build end-to-end across a realistic corpus
-// slice with zero internal mocks (faking only ITranslationTransport at HTTPS).
+// translate_all, build_tsv::run_build, and the real proxy_dll consumer
+// (`translator_logic`) end-to-end across a realistic corpus slice with zero
+// internal mocks (faking only ITranslationTransport at the HTTPS boundary).
 #include "build_tsv/build_tsv.h"
 #include "common/util.h"
 #include "extract/extractor.h"
 #include "translate/gemini_client.h"
 #include "translate/glossary.h"
 #include "translate/translate_core.h"
+#include "translator_logic.h"
 
 #include <boost/json.hpp>
 #include <gtest/gtest.h>
@@ -22,6 +24,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <map>
 #include <stdexcept>
@@ -36,6 +39,7 @@
 namespace bj = boost::json;
 namespace bt = crc::build_tsv;
 namespace fs = std::filesystem;
+namespace tl = translator_logic;
 namespace tr = crc::translate;
 
 namespace {
@@ -47,9 +51,9 @@ constexpr std::int64_t kPromptTokensPerBatch = 320;
 constexpr std::int64_t kOutputTokensPerBatch = 90;
 constexpr std::int64_t kThoughtTokensPerBatch = 45;
 constexpr double kBudgetCeilingEur = 50.0;
-constexpr std::size_t kExpectedGlossarySize = 75u;
 constexpr std::size_t kSingleBlockedCount = 1u;
 constexpr std::uint8_t kCarriageReturnByte = 0x0D;
+constexpr std::size_t kChoiceBufferCapacity = 512u;
 
 constexpr const char* kSharedCoverageJp = "「了解。」";
 constexpr const char* kSharedCoverageEn = "\"Understood.\"";
@@ -126,35 +130,10 @@ std::size_t count_percent_n(std::string_view s) {
     return count;
 }
 
-std::string unescape_tsv_field(std::string_view escaped) {
-    std::string out;
-    out.reserve(escaped.size());
-    for (std::size_t i = 0; i < escaped.size(); ++i) {
-        if (escaped[i] == '\\' && i + 1u < escaped.size()) {
-            const char next = escaped[++i];
-            if (next == 't') {
-                out.push_back('\t');
-                continue;
-            }
-            if (next == 'r') {
-                out.push_back('\r');
-                continue;
-            }
-            if (next == 'n') {
-                out.push_back('\n');
-                continue;
-            }
-            if (next == '\\') {
-                out.push_back('\\');
-                continue;
-            }
-            out.push_back('\\');
-            out.push_back(next);
-            continue;
-        }
-        out.push_back(escaped[i]);
-    }
-    return out;
+const std::string* lookup_utf8_in_consumer(const tl::TranslationMap& map,
+                                           const std::string& jp_utf8) {
+    const std::string jp_cp932 = tl::Utf8ToCp932(jp_utf8);
+    return tl::LookupWithStrippedPrefix(map, jp_cp932);
 }
 
 std::vector<std::string> parse_requested_escaped_jps(
@@ -301,7 +280,9 @@ bool has_any_tmp_files(const fs::path& root) {
 
 }  // namespace
 
-TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAndTsvConsumer) {
+TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAndProxyConsumer) {
+    const std::size_t glossary_size = tr::name_translations_ordered().size();
+
     ScopedTempDir sandbox;
     const fs::path project_dir = sandbox.path() / "project";
     const fs::path script_out = project_dir / "script_output";
@@ -400,13 +381,13 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
     // Side-effect hygiene: input corpus untouched and zero leftover .tmp files.
     EXPECT_EQ(crc::read_file(extracted_path.u8string()), extracted_bytes_initial);
     EXPECT_FALSE(has_any_tmp_files(sandbox.path()));
-    EXPECT_TRUE(fs::exists(last_batch_path));
-    EXPECT_TRUE(fs::exists(raw_log_path));
-    (void)crc::json_parse_file(last_batch_path.u8string());
+    ASSERT_TRUE(fs::exists(last_batch_path));
+    ASSERT_TRUE(fs::exists(raw_log_path));
+    ASSERT_TRUE(crc::json_parse_file(last_batch_path.u8string()).is_object());
 
     const tr::Cache cache_after_pass1 = tr::load_cache(cache_path.u8string());
     EXPECT_FALSE(cache_after_pass1.contains(kBlockedHLineJp));
-    EXPECT_EQ(cache_after_pass1.size(), kExpectedGlossarySize + 7u);
+    EXPECT_EQ(cache_after_pass1.size(), glossary_size + 7u);
 
     ASSERT_TRUE(fs::exists(blocked_path));
     const bj::value blocked_json = crc::json_parse_file(blocked_path.u8string());
@@ -445,18 +426,18 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
     EXPECT_EQ(crc::read_file(cache_path.u8string()), cache_bytes_after_pass2);
 
     // Producer -> Consumer chain: offline translate_all -> translated_text.json ->
-    // build_tsv::run_build -> staged & deployed translations.tsv.
+    // build_tsv::run_build -> staged & deployed translations.tsv -> real proxy_dll consumer.
     ASSERT_EQ(tr::translate_all(offline_opt), tr::kExitOk);
     ASSERT_EQ(bt::run_build(translated_path.u8string(), staged_tsv_path.u8string(),
                             deployed_tsv_path.u8string()),
               kBuildSuccessExitCode);
 
-    const bj::array translated_strings = crc::json_parse_file(translated_path.u8string())
-                                             .as_object()
-                                             .at("sn.bin")
-                                             .as_object()
-                                             .at("strings")
-                                             .as_array();
+    const bj::value translated_doc = crc::json_parse_file(translated_path.u8string());
+    const bj::array& translated_strings = translated_doc.as_object()
+                                              .at("sn.bin")
+                                              .as_object()
+                                              .at("strings")
+                                              .as_array();
     ASSERT_EQ(translated_strings.size(), expected_total_entries);
 
     std::map<std::int64_t, std::string> by_offset;
@@ -479,7 +460,7 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
     EXPECT_EQ(by_offset.at(second_dup_offset), "\"What time--is it?...\"");
     EXPECT_EQ(by_offset.at(blocked_offset), kRecoveredHLineEn);
 
-    // Consumer format verification on translations.tsv and deployed copy.
+    // Wire-level LF invariant and staged/deployed parity.
     const crc::Bytes raw_tsv = crc::read_file(staged_tsv_path.u8string());
     const crc::Bytes deployed_tsv = crc::read_file(deployed_tsv_path.u8string());
     EXPECT_EQ(raw_tsv, deployed_tsv);
@@ -488,49 +469,100 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
         EXPECT_NE(b, kCarriageReturnByte);
     }
 
-    const std::string tsv_text(reinterpret_cast<const char*>(raw_tsv.data()), raw_tsv.size());
-    std::map<std::string, std::string> decoded_tsv;
-    std::size_t row_count = 0;
-    std::size_t pos = 0;
-    while (pos < tsv_text.size()) {
-        const std::size_t nl = tsv_text.find('\n', pos);
-        ASSERT_NE(nl, std::string::npos);
-        const std::string_view line(tsv_text.data() + pos, nl - pos);
-        pos = nl + 1u;
-        ++row_count;
+    // Real in-repo consumer (`proxy_dll/src/translator_logic.cpp`) loads the
+    // generated TSV and resolves every CP932 dialogue, narration, escape,
+    // choice-bytecode, backlog-slot, normalized symbol, and glossary key.
+    tl::TranslationMap consumer_map;
+    ASSERT_TRUE(tl::LoadTsvFile(staged_tsv_path.u8string(), consumer_map));
+    ASSERT_EQ(consumer_map.size(), glossary_size + 9u);
 
-        const std::size_t tab = line.find('\t');
-        ASSERT_NE(tab, std::string_view::npos) << line;
-        EXPECT_EQ(line.find('\t', tab + 1u), std::string_view::npos) << line;
+    auto expect_consumer_entry = [&](const std::string& jp_utf8, std::string_view expected_en) {
+        SCOPED_TRACE(jp_utf8);
+        const std::string* got = lookup_utf8_in_consumer(consumer_map, jp_utf8);
+        ASSERT_NE(got, nullptr);
+        EXPECT_EQ(*got, expected_en);
+    };
 
-        const std::string jp = unescape_tsv_field(line.substr(0, tab));
-        const std::string en = unescape_tsv_field(line.substr(tab + 1u));
-        EXPECT_FALSE(jp.empty());
-        EXPECT_FALSE(en.empty());
-        EXPECT_NE(jp, en);
-        EXPECT_TRUE(crc::utf8_to_cp932_strict(jp).has_value()) << jp;
-        EXPECT_FALSE(has_smart_punctuation(en)) << en;
-        EXPECT_FALSE(tr::has_real_japanese(en)) << en;
-        EXPECT_TRUE(decoded_tsv.emplace(jp, en).second) << "Duplicate TSV key: " << jp;
-    }
+    expect_consumer_entry("「今、何時だ？」", "\"What time--is it?...\"");
+    expect_consumer_entry("校舎の廊下に人影はない。", "No one in\\the\thallway.");
+    expect_consumer_entry("「ここは一階よ。%N屋上に行きましょう%N先輩」",
+                          "\"This is the first floor.%NLet's head to the roof,%Nsenpai.\"");
+    expect_consumer_entry("太一\r\n「聞こえるか？\r\n応答しろ」\r\n",
+                          "Taichi\r\n\"Can you hear me?\r\nAnswer me.\"\r\n");
+    expect_consumer_entry(kBlockedHLineJp, kRecoveredHLineEn);
+    expect_consumer_entry("帰る", "Go home");
+    expect_consumer_entry("追う", "Chase her");
+    expect_consumer_entry("……", "...");
+    EXPECT_EQ(lookup_utf8_in_consumer(consumer_map, "CASE 01"), nullptr);
 
-    // 8 unique translated story strings + 75 glossary entries = 83 deduplicated rows.
-    EXPECT_EQ(row_count, kExpectedGlossarySize + 8u);
-    EXPECT_EQ(decoded_tsv.at("「今、何時だ？」"), "\"What time--is it?...\"");
-    EXPECT_EQ(decoded_tsv.at("校舎の廊下に人影はない。"), "No one in\\the\thallway.");
-    EXPECT_EQ(decoded_tsv.at("「ここは一階よ。%N屋上に行きましょう%N先輩」"),
-              "\"This is the first floor.%NLet's head to the roof,%Nsenpai.\"");
-    EXPECT_EQ(decoded_tsv.at("太一\r\n「聞こえるか？\r\n応答しろ」\r\n"),
-              "Taichi\r\n\"Can you hear me?\r\nAnswer me.\"\r\n");
-    EXPECT_EQ(decoded_tsv.at(kBlockedHLineJp), kRecoveredHLineEn);
-    EXPECT_EQ(decoded_tsv.at("帰る"), "Go home");
-    EXPECT_EQ(decoded_tsv.at("追う"), "Chase her");
-    EXPECT_EQ(decoded_tsv.count("……"), 0u);
-    EXPECT_EQ(decoded_tsv.count("CASE 01"), 0u);
     for (const auto& [jp_name, en_name] : tr::name_translations_ordered()) {
-        ASSERT_NE(decoded_tsv.find(jp_name), decoded_tsv.end()) << jp_name;
-        EXPECT_EQ(decoded_tsv.at(jp_name), en_name);
+        expect_consumer_entry(jp_name, en_name);
     }
+
+    // Verify real proxy_dll choice-bytecode builder consumes the produced TSV.
+    const std::string opt0_cp932 = tl::Utf8ToCp932("帰る");
+    const std::string opt1_cp932 = tl::Utf8ToCp932("追う");
+    std::vector<unsigned char> choice_in = {0x80, 0x80, 0x02, 0x00, 0x00, 0x00};
+    const std::vector<unsigned char> opt0_pre = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<unsigned char> opt1_pre = {11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    choice_in.insert(choice_in.end(), opt0_pre.begin(), opt0_pre.end());
+    choice_in.insert(choice_in.end(), opt0_cp932.begin(), opt0_cp932.end());
+    choice_in.push_back(0x00);
+    choice_in.insert(choice_in.end(), opt1_pre.begin(), opt1_pre.end());
+    choice_in.insert(choice_in.end(), opt1_cp932.begin(), opt1_cp932.end());
+    choice_in.push_back(0x00);
+
+    std::vector<unsigned char> choice_out(kChoiceBufferCapacity, 0xAA);
+    const std::size_t consumed = tl::BuildChoiceBuffer(
+        choice_in.data(), choice_in.size(), choice_out.data(), choice_out.size(), consumer_map);
+    ASSERT_EQ(consumed, choice_in.size());
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(choice_out.data() + 16)), "Go home");
+    EXPECT_EQ(std::string(reinterpret_cast<const char*>(choice_out.data() + 34)), "Chase her");
+
+    // Verify real proxy_dll backlog formatter consumes `%N` lines cleanly.
+    std::string backlog_formatted;
+    ASSERT_TRUE(tl::FormatBacklogSlotText(
+        tl::Utf8ToCp932("「ここは一階よ。%N屋上に行きましょう%N先輩」"),
+        consumer_map, backlog_formatted));
+    EXPECT_EQ(backlog_formatted,
+              "\"This is the first floor.%NLet's head to the roof,%Nsenpai.\"");
+
+    // Idempotent replay + shrinking-set safety on build_tsv::run_build:
+    // Re-running with identical input produces byte-identical TSV, and removing
+    // one row cleanly drops it from both staged and deployed TSVs.
+    ASSERT_EQ(bt::run_build(translated_path.u8string(), staged_tsv_path.u8string(),
+                            deployed_tsv_path.u8string()),
+              kBuildSuccessExitCode);
+    EXPECT_EQ(crc::read_file(staged_tsv_path.u8string()), raw_tsv);
+    EXPECT_EQ(crc::read_file(deployed_tsv_path.u8string()), raw_tsv);
+
+    bj::value shrunk_doc = translated_doc;
+    bj::array& shrunk_strings = shrunk_doc.as_object()
+                                    .at("sn.bin")
+                                    .as_object()
+                                    .at("strings")
+                                    .as_array();
+    bj::array filtered_strings;
+    for (const bj::value& item : shrunk_strings) {
+        if (json_sv(item.as_object().at("text")) != "追う") {
+            filtered_strings.push_back(item);
+        }
+    }
+    shrunk_strings = std::move(filtered_strings);
+    crc::write_file_text(translated_path.u8string(),
+                         crc::json_pretty(shrunk_doc, kExtractedJsonIndent));
+
+    ASSERT_EQ(bt::run_build(translated_path.u8string(), staged_tsv_path.u8string(),
+                            deployed_tsv_path.u8string()),
+              kBuildSuccessExitCode);
+    EXPECT_EQ(crc::read_file(staged_tsv_path.u8string()),
+              crc::read_file(deployed_tsv_path.u8string()));
+
+    tl::TranslationMap shrunk_consumer_map;
+    ASSERT_TRUE(tl::LoadTsvFile(staged_tsv_path.u8string(), shrunk_consumer_map));
+    EXPECT_EQ(shrunk_consumer_map.size(), glossary_size + 8u);
+    EXPECT_NE(lookup_utf8_in_consumer(shrunk_consumer_map, "帰る"), nullptr);
+    EXPECT_EQ(lookup_utf8_in_consumer(shrunk_consumer_map, "追う"), nullptr);
 
     EXPECT_FALSE(has_any_tmp_files(sandbox.path()));
 }

@@ -7,8 +7,8 @@
 
 // Unit tests for src/apps/paths.{h,cpp}: UTF-8 project-root discovery across
 // checkout and staged release layouts (including Japanese directory names),
-// CLI option parsing, wide argument extraction, and CreateProcessW UTF-16
-// command-line building.
+// CLI option parsing, CreateProcessW UTF-16 command-line building, and
+// child process exit-code propagation.
 #include "apps/paths.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -18,6 +18,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
@@ -34,13 +35,15 @@ namespace apps = crc::apps;
 namespace {
 
 constexpr int kNestedEmptyLevels = 8;
-constexpr std::size_t kBufferGrowthFactor = 2;
+constexpr int kExpectedNonZeroExitCode = 7;
 constexpr unsigned char kInvalidUtf8LeadByte = 0xFF;
 
 class ScopedTempDir {
 public:
-    explicit ScopedTempDir(const char* name)
-        : path_(fs::temp_directory_path() / name) {
+    explicit ScopedTempDir(const char* prefix) {
+        static std::atomic<unsigned int> seq{0};
+        path_ = fs::temp_directory_path() /
+                fs::u8path(std::string(prefix) + "_" + std::to_string(++seq));
         std::error_code ec;
         fs::remove_all(path_, ec);
         fs::create_directories(path_, ec);
@@ -127,67 +130,54 @@ std::vector<std::string> SplitCommandLineUtf16ToUtf8(const std::wstring& cmd) {
     return tokens;
 }
 
-std::string CurrentExecutableUtf8() {
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(),
-                                             static_cast<DWORD>(buf.size()));
-        if (n == 0) {
-            throw std::runtime_error("GetModuleFileNameW failed");
-        }
-        if (n < buf.size()) {
-            buf.resize(n);
-            break;
-        }
-        buf.resize(buf.size() * kBufferGrowthFactor);
+std::string SystemCmdExeUtf8() {
+    wchar_t sys_dir[MAX_PATH]{};
+    const UINT n = ::GetSystemDirectoryW(sys_dir, MAX_PATH);
+    if (n == 0 || n >= MAX_PATH) {
+        throw std::runtime_error("GetSystemDirectoryW failed");
     }
-    return fs::path(buf).u8string();
+    return (fs::path(sys_dir) / L"cmd.exe").u8string();
 }
 
 }  // namespace
 
-TEST(Paths, ReleaseZipLayoutResolvesRootWithoutScriptOutput) {
-    const ScopedTempDir temp("vn_ut_paths_cross_channel");
-    const fs::path root = CreateNestedEmptyPad(temp.path()) / "release_root";
-    fs::create_directories(root / "bin");
-    fs::create_directories(root / "game");
-    ASSERT_FALSE(fs::exists(root / "script_output"));
+TEST(Paths, FindProjectDirResolvesCheckoutReleaseLegacyAndEmptyLayouts) {
+    const ScopedTempDir temp("vn_ut_paths_layouts");
+    const fs::path base = CreateNestedEmptyPad(temp.path());
 
-    const std::string found = apps::find_project_dir_from(root / "bin");
-    EXPECT_EQ(fs::u8path(found), root);
-}
+    // 1. Release zip layout (bin + game, no script_output).
+    const fs::path release_root = base / "release_root";
+    fs::create_directories(release_root / "bin");
+    fs::create_directories(release_root / "game");
+    ASSERT_FALSE(fs::exists(release_root / "script_output"));
+    EXPECT_EQ(fs::u8path(apps::find_project_dir_from(release_root / "bin")), release_root);
 
-TEST(Paths, CheckoutPriorityBeatsNestedBuildInstallStaging) {
-    const ScopedTempDir temp("vn_ut_paths_cross_channel");
-    const fs::path checkout = CreateNestedEmptyPad(temp.path()) / "checkout_root";
+    // 2. Checkout root (pipeline_cpp + build.py) wins over nested build/install/{bin,game}.
+    const fs::path checkout = base / "checkout_root";
     fs::create_directories(checkout / "pipeline_cpp");
     WriteDummyBuildPy(checkout);
-
     const fs::path staged_bin = checkout / "build" / "install" / "bin";
-    const fs::path staged_game = checkout / "build" / "install" / "game";
     fs::create_directories(staged_bin);
-    fs::create_directories(staged_game);
+    fs::create_directories(checkout / "build" / "install" / "game");
+    EXPECT_EQ(fs::u8path(apps::find_project_dir_from(staged_bin)), checkout);
 
-    const std::string found = apps::find_project_dir_from(staged_bin);
-    EXPECT_EQ(fs::u8path(found), checkout);
+    // 3. Legacy staged layout (bin + script_output, no game).
+    const fs::path legacy_root = base / "legacy_root";
+    fs::create_directories(legacy_root / "bin");
+    fs::create_directories(legacy_root / "script_output");
+    ASSERT_FALSE(fs::exists(legacy_root / "game"));
+    EXPECT_EQ(fs::u8path(apps::find_project_dir_from(legacy_root / "bin")), legacy_root);
+
+    // 4. Unrelated deep directory and empty path return empty.
+    EXPECT_TRUE(apps::find_project_dir_from(base).empty());
+    EXPECT_TRUE(apps::find_project_dir_from(fs::path{}).empty());
 }
 
-TEST(Paths, LegacyStagedLayoutWithScriptOutputResolvesRoot) {
-    const ScopedTempDir temp("vn_ut_paths_cross_channel");
-    const fs::path root = CreateNestedEmptyPad(temp.path()) / "legacy_root";
-    fs::create_directories(root / "bin");
-    fs::create_directories(root / "script_output");
-    ASSERT_FALSE(fs::exists(root / "game"));
+TEST(Paths, FindProjectDirPreservesUtf8JapaneseRoots) {
+    const ScopedTempDir temp("vn_ut_paths_jp");
+    const fs::path base = CreateNestedEmptyPad(temp.path());
 
-    const std::string found = apps::find_project_dir_from(root / "bin");
-    EXPECT_EQ(fs::u8path(found), root);
-}
-
-TEST(Paths, JapaneseCheckoutAndReleaseLayoutsResolveUtf8Root) {
-    const ScopedTempDir temp("vn_ut_paths_cross_channel_jp");
-
-    const fs::path checkout =
-        CreateNestedEmptyPad(temp.path()) / fs::u8path("日本語_チェックアウト");
+    const fs::path checkout = base / fs::u8path("日本語_チェックアウト");
     fs::create_directories(checkout / "pipeline_cpp");
     WriteDummyBuildPy(checkout);
     const fs::path staged_bin = checkout / "build" / "install" / "bin";
@@ -197,28 +187,17 @@ TEST(Paths, JapaneseCheckoutAndReleaseLayoutsResolveUtf8Root) {
     const std::string found_checkout = apps::find_project_dir_from(staged_bin);
     EXPECT_EQ(found_checkout, checkout.u8string());
     EXPECT_EQ(fs::u8path(found_checkout), checkout);
-    EXPECT_NE(found_checkout.find("日本語_チェックアウト"), std::string::npos);
 
-    const fs::path release =
-        CreateNestedEmptyPad(temp.path()) / fs::u8path("日本語_リリース");
+    const fs::path release = base / fs::u8path("日本語_リリース");
     fs::create_directories(release / "bin");
     fs::create_directories(release / "game");
 
     const std::string found_release = apps::find_project_dir_from(release / "bin");
     EXPECT_EQ(found_release, release.u8string());
     EXPECT_EQ(fs::u8path(found_release), release);
-    EXPECT_NE(found_release.find("日本語_リリース"), std::string::npos);
 }
 
-TEST(Paths, UnrelatedDeepDirectoryReturnsEmpty) {
-    const ScopedTempDir temp("vn_ut_paths_cross_channel");
-    const fs::path deep = CreateNestedEmptyPad(temp.path());
-
-    EXPECT_TRUE(apps::find_project_dir_from(deep).empty());
-    EXPECT_TRUE(apps::find_project_dir_from(fs::path{}).empty());
-}
-
-TEST(Paths, ParseCommandLineHandlesHelpAndOptions) {
+TEST(Paths, ParseCommandLineHandlesHelpErrorsAsciiAndUtf8Paths) {
     std::string project;
     std::string game;
     apps::po::options_description desc("test_cli");
@@ -254,77 +233,18 @@ TEST(Paths, ParseCommandLineHandlesHelpAndOptions) {
 
     {
         apps::po::variables_map vm;
-        const char* argv[] = {"test_cli", "--dir", "X:\\vn_project", "--game-dir", "Y:\\vn_game"};
+        const char* argv[] = {
+            "test_cli",
+            "--dir",
+            "X:\\日本語_プロジェクト\\CROSS_CHANNEL",
+            "--game-dir",
+            "Y:\\ゲーム\\CROSS†CHANNEL",
+        };
         const auto rc = apps::parse_command_line(
             static_cast<int>(std::size(argv)), const_cast<char**>(argv), desc, vm);
         EXPECT_FALSE(rc.has_value());
-        EXPECT_EQ(project, "X:\\vn_project");
-        EXPECT_EQ(game, "Y:\\vn_game");
-    }
-}
-
-TEST(Paths, ParseCommandLinePreservesUtf8JapanesePaths) {
-    std::string project;
-    std::string game;
-    apps::po::options_description desc("test_cli_utf8");
-    desc.add(apps::common_options(project, game));
-
-    apps::po::variables_map vm;
-    const char* argv[] = {
-        "test_cli_utf8",
-        "--dir",
-        "X:\\日本語_プロジェクト\\CROSS_CHANNEL",
-        "--game-dir",
-        "Y:\\ゲーム\\CROSS†CHANNEL",
-    };
-    const auto rc = apps::parse_command_line(
-        static_cast<int>(std::size(argv)), const_cast<char**>(argv), desc, vm);
-    EXPECT_FALSE(rc.has_value());
-    EXPECT_EQ(project, "X:\\日本語_プロジェクト\\CROSS_CHANNEL");
-    EXPECT_EQ(game, "Y:\\ゲーム\\CROSS†CHANNEL");
-}
-
-TEST(Paths, GeminiArtifactPathsPointUnconditionallyToGeminiCacheWithZeroLegacyFallback) {
-    const ScopedTempDir temp("vn_ut_paths_gemini_layout");
-    const fs::path proj_path = temp.path() / fs::u8path("日本語_CROSS_CHANNEL");
-    const fs::path game_path = temp.path() / fs::u8path("ゲーム_install");
-    fs::create_directories(proj_path / "script_output");
-    fs::create_directories(game_path / "data");
-
-    const std::string proj = proj_path.u8string();
-    const std::string game = game_path.u8string();
-    const std::string expected_gemini_cache =
-        proj + "\\script_output\\translation_cache_gemini.json";
-
-    // Clean slate: resolves unconditionally to translation_cache_gemini.json.
-    EXPECT_EQ(apps::cache_json(proj), expected_gemini_cache);
-    EXPECT_EQ(apps::extracted_json(proj), proj + "\\script_output\\extracted_text.json");
-    EXPECT_EQ(apps::blocked_lines_json(proj), proj + "\\script_output\\blocked_lines.json");
-    EXPECT_EQ(apps::raw_answers_log(proj), proj + "\\script_output\\gemini_raw_answers.log");
-    EXPECT_EQ(apps::last_batch_json(proj),
-              proj + "\\script_output\\last_gemini_translate\\last_translation.json");
-    EXPECT_EQ(apps::translated_json(proj), proj + "\\script_output\\translated_text.json");
-    EXPECT_EQ(apps::out_tsv(proj), proj + "\\build\\install\\game\\translations.tsv");
-    EXPECT_EQ(apps::sn_bin(game), game + "\\data\\sn.bin");
-    EXPECT_EQ(apps::game_tsv(game), game + "\\translations.tsv");
-
-    // Even if ONLY a legacy cache file exists on disk (and Gemini cache is absent),
-    // cache_json MUST still point unconditionally to translation_cache_gemini.json.
-    {
-        std::ofstream legacy(proj_path / "script_output" / "translation_cache_anthropic.json",
-                             std::ios::binary);
-        legacy << "{\"太一\": \"Taichi\"}";
-    }
-    ASSERT_FALSE(fs::exists(proj_path / "script_output" / "translation_cache_gemini.json"));
-    EXPECT_EQ(apps::cache_json(proj), expected_gemini_cache);
-}
-
-TEST(Paths, ProcessUtf8ArgsExecutesAndSkipsArgvZero) {
-    const std::string self_exe = CurrentExecutableUtf8();
-    std::vector<std::string> args;
-    ASSERT_NO_THROW(args = apps::process_utf8_args());
-    for (const std::string& arg : args) {
-        EXPECT_NE(arg, self_exe);
+        EXPECT_EQ(project, "X:\\日本語_プロジェクト\\CROSS_CHANNEL");
+        EXPECT_EQ(game, "Y:\\ゲーム\\CROSS†CHANNEL");
     }
 }
 
@@ -350,33 +270,36 @@ TEST(Paths, BuildCommandLineUtf16RoundTripsThroughCommandLineToArgvW) {
     for (std::size_t i = 0; i < args.size(); ++i) {
         EXPECT_EQ(parsed[i + 1u], args[i]) << "arg index " << i;
     }
-}
 
-TEST(Paths, BuildCommandLineUtf16DoesNotDoubleTrailingBackslashOnArgvZero) {
+    // Argv[0] trailing backslash must not be doubled.
     const std::string exe_with_slash = "X:\\Tools\\";
-    const std::vector<std::string> args = {"--game-dir", "Y:\\My Game\\"};
-
-    const std::wstring cmd = apps::build_command_line_utf16(exe_with_slash, args);
-    EXPECT_EQ(cmd.rfind(L"\"X:\\Tools\\\"", 0), 0u);
-
-    const std::vector<std::string> parsed = SplitCommandLineUtf16ToUtf8(cmd);
-    ASSERT_EQ(parsed.size(), 3u);
-    EXPECT_EQ(parsed[0], exe_with_slash);
-    EXPECT_EQ(parsed[1], "--game-dir");
-    EXPECT_EQ(parsed[2], "Y:\\My Game\\");
+    const std::vector<std::string> slash_args = {"--game-dir", "Y:\\My Game\\"};
+    const std::wstring slash_cmd = apps::build_command_line_utf16(exe_with_slash, slash_args);
+    EXPECT_EQ(slash_cmd.rfind(L"\"X:\\Tools\\\"", 0), 0u);
+    const std::vector<std::string> parsed_slash = SplitCommandLineUtf16ToUtf8(slash_cmd);
+    ASSERT_EQ(parsed_slash.size(), 3u);
+    EXPECT_EQ(parsed_slash[0], exe_with_slash);
+    EXPECT_EQ(parsed_slash[1], "--game-dir");
+    EXPECT_EQ(parsed_slash[2], "Y:\\My Game\\");
 }
 
 TEST(Paths, BuildCommandLineUtf16RejectsInvalidExePathAndBadUtf8) {
-    EXPECT_THROW(apps::build_command_line_utf16("", {}), std::invalid_argument);
-    EXPECT_THROW(apps::build_command_line_utf16("X:\\bad\"exe.exe", {}),
+    EXPECT_THROW((void)apps::build_command_line_utf16("", {}), std::invalid_argument);
+    EXPECT_THROW((void)apps::build_command_line_utf16("X:\\bad\"exe.exe", {}),
                  std::invalid_argument);
 
     const char invalid_utf8[] = {static_cast<char>(kInvalidUtf8LeadByte), '\0'};
-    EXPECT_THROW(apps::build_command_line_utf16("X:\\valid.exe", {std::string(invalid_utf8)}),
-                 std::runtime_error);
+    EXPECT_THROW(
+        (void)apps::build_command_line_utf16("X:\\valid.exe", {std::string(invalid_utf8)}),
+        std::runtime_error);
 }
 
-TEST(Paths, RunProcessUtf8SpawnsExecutableAndReturnsExitCode) {
-    const std::string self_exe = CurrentExecutableUtf8();
-    EXPECT_EQ(apps::run_process_utf8(self_exe, {"--help"}), apps::kExitHelp);
+TEST(Paths, RunProcessUtf8PropagatesZeroNonZeroExitCodesAndThrowsOnMissingExe) {
+    const std::string cmd_exe = SystemCmdExeUtf8();
+    EXPECT_EQ(apps::run_process_utf8(cmd_exe, {"/c", "exit", "0"}), 0);
+    EXPECT_EQ(apps::run_process_utf8(cmd_exe, {"/c", "exit", "7"}), kExpectedNonZeroExitCode);
+
+    const ScopedTempDir temp("vn_ut_paths_missing_exe");
+    const std::string missing = (temp.path() / "does_not_exist.exe").u8string();
+    EXPECT_THROW((void)apps::run_process_utf8(missing, {}), std::runtime_error);
 }

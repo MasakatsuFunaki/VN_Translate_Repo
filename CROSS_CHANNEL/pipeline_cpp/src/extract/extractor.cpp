@@ -15,6 +15,7 @@
 #include <array>
 #include <cstdio>
 #include <filesystem>
+#include <iterator>
 #include <map>
 #include <string_view>
 #include <utility>
@@ -40,6 +41,10 @@ constexpr char32_t kCjkSymbolsFirst = 0x3000;
 constexpr char32_t kCjkSymbolsLast = 0x303F;
 
 constexpr std::array<std::uint8_t, 3> kSpeakerOpcodeMarker = {0x47, 0x0D, 0x00};
+constexpr std::array<std::uint8_t, 3> kTextboxOpcodeMarker = {0x45, 0xFF, 0xFF};
+constexpr std::array<std::uint8_t, 3> kNarrationOpcodeMarker = {0x47, 0xFF, 0xFF};
+constexpr std::size_t kTextOpcodeHeaderBytes = 5;
+constexpr std::size_t kMaxTextOpcodePayloadBytes = 2048;
 constexpr std::size_t kMaxSpeakerByteLength = 30;
 constexpr char32_t kControlByteLimit = 0x20;
 constexpr std::size_t kChoicePreambleBytes = 6;
@@ -64,12 +69,96 @@ constexpr int kExtractSuccessExitCode = 0;
 
 constexpr std::string_view kOpenCornerQuote = "「";
 constexpr std::string_view kCloseCornerQuote = "」";
+constexpr std::string_view kOpenWhiteCornerQuote = "『";
+constexpr std::string_view kEngineLineBreak = "%N";
 
 bool is_bonus_density_char(char32_t cp) {
     // …―～　！？ -- punctuation dense enough in JP prose to count toward the
     // density gate.
     return cp == U'…' || cp == U'―' || cp == U'～' || cp == U'　' || cp == U'！' ||
            cp == U'？';
+}
+
+bool has_disallowed_control_char(const std::string& utf8) {
+    std::size_t i = 0;
+    while (i < utf8.size()) {
+        const char32_t cp = utf8_next(utf8, i);
+        if (cp < kControlByteLimit && cp != '\n' && cp != '\r') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_blank_or_break_only(const std::string& utf8) {
+    std::size_t i = 0;
+    while (i < utf8.size()) {
+        if (utf8.compare(i, kEngineLineBreak.size(), kEngineLineBreak) == 0) {
+            i += kEngineLineBreak.size();
+            continue;
+        }
+        const char32_t cp = utf8_next(utf8, i);
+        if (!is_unicode_space(cp)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool is_text_opcode_at(std::size_t offset, const Bytes& data) {
+    if (offset < kTextOpcodeHeaderBytes || offset > data.size()) {
+        return false;
+    }
+    const std::size_t marker_pos = offset - kTextOpcodeHeaderBytes;
+    const auto matches_marker = [&](const std::array<std::uint8_t, 3>& marker) {
+        return data[marker_pos] == marker[0] &&
+               data[marker_pos + 1] == marker[1] &&
+               data[marker_pos + 2] == marker[2];
+    };
+    return matches_marker(kTextboxOpcodeMarker) || matches_marker(kNarrationOpcodeMarker);
+}
+
+void collect_text_opcode_marker(const Bytes& data,
+                                const std::array<std::uint8_t, 3>& marker,
+                                std::unordered_set<std::size_t>& out) {
+    std::size_t pos = 0;
+    for (;;) {
+        const auto it = std::search(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                                    data.end(), marker.begin(), marker.end());
+        if (it == data.end()) {
+            break;
+        }
+        const std::size_t idx = static_cast<std::size_t>(it - data.begin());
+        const std::size_t payload_start = idx + kTextOpcodeHeaderBytes;
+        if (payload_start < data.size()) {
+            const std::size_t scan_limit =
+                std::min(data.size(), payload_start + kMaxTextOpcodePayloadBytes);
+            const auto nul = std::find(
+                data.begin() + static_cast<std::ptrdiff_t>(payload_start),
+                data.begin() + static_cast<std::ptrdiff_t>(scan_limit), kNullByte);
+            if (nul != data.begin() + static_cast<std::ptrdiff_t>(scan_limit)) {
+                const std::size_t nul_pos = static_cast<std::size_t>(nul - data.begin());
+                if (nul_pos > payload_start) {
+                    out.insert(payload_start);
+                }
+            }
+        }
+        pos = idx + 1;
+        if (pos >= data.size()) {
+            break;
+        }
+    }
+}
+
+std::size_t find_last_offset_in_range(const std::vector<std::size_t>& sorted_offsets,
+                                      std::size_t begin,
+                                      std::size_t end) {
+    const auto it = std::lower_bound(sorted_offsets.begin(), sorted_offsets.end(), end);
+    if (it == sorted_offsets.begin()) {
+        return std::string::npos;
+    }
+    const std::size_t candidate = *std::prev(it);
+    return candidate >= begin ? candidate : std::string::npos;
 }
 
 std::string fmt1(double v) {
@@ -159,6 +248,13 @@ std::unordered_set<std::size_t> find_speaker_offsets(const Bytes& data) {
     return offsets;
 }
 
+std::unordered_set<std::size_t> find_text_opcode_offsets(const Bytes& data) {
+    std::unordered_set<std::size_t> offsets;
+    collect_text_opcode_marker(data, kTextboxOpcodeMarker, offsets);
+    collect_text_opcode_marker(data, kNarrationOpcodeMarker, offsets);
+    return offsets;
+}
+
 std::string strip_control_prefix(const std::string& utf8) {
     std::size_t first_kept_cp = 0;
     std::size_t first_kept_byte = std::string::npos;
@@ -202,8 +298,14 @@ bool is_choice_option_at(std::size_t offset, const Bytes& data) {
            data[offset - kChoiceTrailingNullSecondOffset] == kNullByte;
 }
 
-std::vector<RawString> extract_strings(const Bytes& data,
-                                       const std::unordered_set<std::size_t>& speaker_offsets) {
+std::vector<RawString> extract_strings(
+    const Bytes& data,
+    const std::unordered_set<std::size_t>& speaker_offsets,
+    const std::unordered_set<std::size_t>& text_opcode_offsets) {
+    std::vector<std::size_t> sorted_text_offsets(text_opcode_offsets.begin(),
+                                                 text_opcode_offsets.end());
+    std::sort(sorted_text_offsets.begin(), sorted_text_offsets.end());
+
     std::vector<RawString> strings;
     const std::size_t fsize = data.size();
     std::size_t pos = 0;
@@ -229,32 +331,44 @@ std::vector<RawString> extract_strings(const Bytes& data,
         }
 
         if (speaker_offsets.count(pos) != 0) {
-            strings.push_back(RawString{pos, *decoded, true});
+            strings.push_back(RawString{pos, *decoded, true, false});
             pos = end + 1;
             continue;
         }
 
+        const std::size_t text_off =
+            find_last_offset_in_range(sorted_text_offsets, pos, end);
+        const bool has_text_opcode = (text_off != std::string::npos);
+
+        bool emitted = false;
         if (end - pos >= kMinRawChunkBytes) {
             std::string cleaned = strip_control_prefix(*decoded);
             if (count_japanese(cleaned) >= kMinChunkJpChars &&
-                japanese_density(cleaned) >= kMinJapaneseDensity) {
-                bool has_ctrl = false;
-                std::size_t i = 0;
-                while (i < cleaned.size()) {
-                    const char32_t cp = utf8_next(cleaned, i);
-                    if (cp < kControlByteLimit && cp != '\n' && cp != '\r') {
-                        has_ctrl = true;
-                        break;
-                    }
-                }
-                if (!has_ctrl) {
-                    strings.push_back(RawString{pos, std::move(cleaned), false});
-                }
+                japanese_density(cleaned) >= kMinJapaneseDensity &&
+                !has_disallowed_control_char(cleaned)) {
+                strings.push_back(RawString{pos, std::move(cleaned), false, has_text_opcode});
+                emitted = true;
+            }
+        }
+
+        // Preserve short, symbol-only, or English-mixed payloads anchored by
+        // explicit `45 FF FF <u16>` / `47 FF FF <u16>` opcodes without altering
+        // keys already emitted by the primary heuristic pass above.
+        if (!emitted && has_text_opcode) {
+            const auto payload = cp932_to_utf8_strict(data.data() + text_off, end - text_off);
+            if (payload && !has_disallowed_control_char(*payload) &&
+                !is_blank_or_break_only(*payload)) {
+                strings.push_back(RawString{text_off, std::move(*payload), false, true});
             }
         }
         pos = end + 1;
     }
     return strings;
+}
+
+std::vector<RawString> extract_strings(const Bytes& data,
+                                       const std::unordered_set<std::size_t>& speaker_offsets) {
+    return extract_strings(data, speaker_offsets, find_text_opcode_offsets(data));
 }
 
 std::vector<Entry> classify_and_pair(const std::vector<RawString>& strings, const Bytes& data) {
@@ -269,10 +383,11 @@ std::vector<Entry> classify_and_pair(const std::vector<RawString>& strings, cons
         }
 
         // Evaluation order is load-bearing: speaker, then 「…」 dialogue, then
-        // narration, otherwise drop.
+        // verified text-opcode or heuristic narration, otherwise drop.
         if (cur.is_speaker) {
             if (i + 1 < strings.size() &&
-                strings[i + 1].text.find(kOpenCornerQuote) != std::string::npos) {
+                (strings[i + 1].text.find(kOpenCornerQuote) != std::string::npos ||
+                 strings[i + 1].text.find(kOpenWhiteCornerQuote) != std::string::npos)) {
                 entries.push_back(
                     Entry{strings[i + 1].offset, "dialogue", text_stripped, strings[i + 1].text});
                 i += kPairedSpeakerAdvance;
@@ -287,6 +402,14 @@ std::vector<Entry> classify_and_pair(const std::vector<RawString>& strings, cons
             text_stripped.compare(text_stripped.size() - kCloseCornerQuote.size(),
                                   kCloseCornerQuote.size(), kCloseCornerQuote) == 0) {
             entries.push_back(Entry{cur.offset, "dialogue", "", text_stripped});
+            ++i;
+            continue;
+        }
+
+        if (cur.is_text_opcode || is_text_opcode_at(cur.offset, data)) {
+            if (!is_blank_or_break_only(text_stripped)) {
+                entries.push_back(Entry{cur.offset, "narration", "", text_stripped});
+            }
             ++i;
             continue;
         }
@@ -347,8 +470,12 @@ int run_extract(const std::string& sn_bin_path, const std::string& output_file) 
     const auto speaker_offsets = find_speaker_offsets(data);
     log_info("  Speaker opcode locations: " + std::to_string(speaker_offsets.size()));
 
+    log_info("  Scanning for text opcodes (45 FF FF / 47 FF FF)...");
+    const auto text_opcode_offsets = find_text_opcode_offsets(data);
+    log_info("  Text opcode locations: " + std::to_string(text_opcode_offsets.size()));
+
     log_info("  Extracting null-terminated CP932 strings...");
-    const auto raw_strings = extract_strings(data, speaker_offsets);
+    const auto raw_strings = extract_strings(data, speaker_offsets, text_opcode_offsets);
     log_info("  Raw Japanese strings: " + comma(static_cast<long long>(raw_strings.size())));
 
     log_info("  Classifying and pairing speaker-dialogue...");

@@ -5,12 +5,10 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// Hook-site verification system tests against unpacked cc_dumped.exe.
-//
-// Every hook installer in translator.cpp targets a specific RVA in cc.exe and
-// expects exact bytes and imm32 values there.  When the local unpacked runtime
-// snapshot (analysys/cc_dumped.exe) is present on disk, these tests assert the
-// expected bytes match.
+// System tests exercising production bytecode_hooks, chrome_text_logic, and
+// engine_ui_hooks against the optional unpacked retail binary snapshot
+// (analysys/cc_dumped.exe).  When the licensed binary snapshot is absent (e.g.
+// on CI), tests skip explicitly with the missing path.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -44,17 +42,6 @@ namespace {
 
 constexpr std::size_t kDefaultProbeBytes = 16u;
 constexpr std::size_t kHexByteFormatLen = 4u;
-constexpr std::size_t kPrologueLength = 6u;
-constexpr std::uint32_t kLzssRva = 0x45910u;
-constexpr std::uint32_t kTextboxRva = 0x2A7A0u;
-constexpr std::uint32_t kTextboxA1Offset = 474u;
-constexpr std::uint32_t kTextboxA3Offset = 493u;
-constexpr std::uint32_t kNarrationRva = 0x2BCC0u;
-constexpr std::uint32_t kNarrationA1Offset = 468u;
-constexpr std::uint32_t kNarrationA3Offset = 491u;
-constexpr std::uint8_t kMovEaxFromImm32Opcode = 0xA1u;
-constexpr std::uint8_t kMovImm32FromEaxOpcode = 0xA3u;
-constexpr std::uint32_t kDialogueTextGlobal = 0x06D92B78u;
 
 const std::vector<std::uint8_t>& DumpedExe() {
     static const std::vector<std::uint8_t> bytes = [] {
@@ -125,94 +112,6 @@ std::uint32_t ReadLeU32(const std::uint8_t* p) {
 
 }  // namespace
 
-TEST(HookSites, LzssDecompressorPrologue) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kLzssRva);
-    ASSERT_NE(p, nullptr);
-    constexpr std::uint8_t kExpected[kPrologueLength] = {
-        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C};
-    EXPECT_TRUE(BytesMatch("LZSS prologue (RVA 0x45910)", p, kExpected, kPrologueLength));
-}
-
-TEST(HookSites, TextboxRendererPrologue) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kTextboxRva);
-    ASSERT_NE(p, nullptr);
-    constexpr std::uint8_t kExpected[kPrologueLength] = {
-        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24};
-    EXPECT_TRUE(BytesMatch("textbox prologue (RVA 0x2A7A0)", p, kExpected, kPrologueLength));
-}
-
-TEST(HookSites, TextboxA1ReadAt474) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kTextboxRva + kTextboxA1Offset);
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(kMovEaxFromImm32Opcode, p[0]) << "expected MOV EAX,[imm32] (A1) at +474";
-    EXPECT_EQ(kDialogueTextGlobal, ReadLeU32(p + 1))
-        << "imm32 should reference text-ptr global";
-}
-
-TEST(HookSites, TextboxA3WriteAt493) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kTextboxRva + kTextboxA3Offset);
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(kMovImm32FromEaxOpcode, p[0]) << "expected MOV [imm32],EAX (A3) at +493";
-    EXPECT_EQ(kDialogueTextGlobal, ReadLeU32(p + 1));
-}
-
-TEST(HookSites, NarrationRendererPrologue) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kNarrationRva);
-    ASSERT_NE(p, nullptr);
-    constexpr std::uint8_t kExpected[kPrologueLength] = {
-        0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x18};
-    EXPECT_TRUE(BytesMatch("narration prologue (RVA 0x2BCC0)", p, kExpected, kPrologueLength));
-}
-
-TEST(HookSites, NarrationA1ReadAt468) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kNarrationRva + kNarrationA1Offset);
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(kMovEaxFromImm32Opcode, p[0]);
-    EXPECT_EQ(kDialogueTextGlobal, ReadLeU32(p + 1));
-}
-
-TEST(HookSites, NarrationA3WriteAt491) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    const std::uint8_t* p = AtRva(kNarrationRva + kNarrationA3Offset);
-    ASSERT_NE(p, nullptr);
-    EXPECT_EQ(kMovImm32FromEaxOpcode, p[0]);
-    EXPECT_EQ(kDialogueTextGlobal, ReadLeU32(p + 1));
-}
-
-TEST(HookSites, ChoiceHandlersReadTextPtrGlobalAtPlus3) {
-    if (DumpedExe().empty()) {
-        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
-    }
-    constexpr std::uint32_t kChoiceRvas[] = {0x260A0u, 0x26500u, 0x26AC0u};
-    for (std::uint32_t rva : kChoiceRvas) {
-        const std::uint8_t* p = AtRva(rva + 3u, 5u);
-        ASSERT_NE(p, nullptr);
-        EXPECT_EQ(kMovEaxFromImm32Opcode, p[0]) << "choice RVA 0x" << std::hex << rva;
-        EXPECT_EQ(kDialogueTextGlobal, ReadLeU32(p + 1))
-            << "choice RVA 0x" << std::hex << rva;
-    }
-}
-
 TEST(HookSites, Op86SilentBacklogHandlerSignature) {
     if (DumpedExe().empty()) {
         GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
@@ -224,6 +123,54 @@ TEST(HookSites, Op86SilentBacklogHandlerSignature) {
     ASSERT_TRUE(bytecode_hooks::ValidateOp86HandlerBytes(
         p, bytecode_hooks::kOp86HandlerMinBytes, &resolved_global));
     EXPECT_EQ(resolved_global, bytecode_hooks::kPreferredDialogueTextPtrVa);
+}
+
+TEST(HookSites, NarrSpeakerNameplateAnchorsAndDefaultSnapshot) {
+    if (DumpedExe().empty()) {
+        GTEST_SKIP() << "cc_dumped.exe not available at " << CC_DUMPED_EXE_PATH;
+    }
+    constexpr std::uint32_t kPreferredBase = 0x00810000u;
+
+    const std::uint8_t* narr_fn = AtRva(bytecode_hooks::kNarrRendererRva,
+                                        bytecode_hooks::kNarrSpeakerAnchorsMinBytes);
+    ASSERT_NE(narr_fn, nullptr);
+    bytecode_hooks::NarrSpeakerAnchors anchors{};
+    ASSERT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        narr_fn, bytecode_hooks::kNarrSpeakerAnchorsMinBytes,
+        bytecode_hooks::kPreferredDialogueTextPtrVa, &anchors));
+    EXPECT_EQ(anchors.speaker_state_va, bytecode_hooks::kPreferredSpeakerStateVa);
+    EXPECT_EQ(anchors.speaker_rect_va, bytecode_hooks::kPreferredSpeakerRectVa);
+
+    // Copy the retail snapshot's speaker scale pair and inner rect (read-only)
+    // and verify the production patchers transition them cleanly & idempotently.
+    const std::uint32_t scale_rva =
+        (anchors.speaker_state_va - kPreferredBase) +
+        static_cast<std::uint32_t>(bytecode_hooks::kRenderStateScaleXOffset);
+    const std::uint8_t* scale_bytes = AtRva(scale_rva, sizeof(float) * 2u);
+    ASSERT_NE(scale_bytes, nullptr);
+    float scale_x = 0.0f;
+    float scale_y = 0.0f;
+    std::memcpy(&scale_x, scale_bytes, sizeof(scale_x));
+    std::memcpy(&scale_y, scale_bytes + sizeof(float), sizeof(scale_y));
+    EXPECT_FLOAT_EQ(scale_x, 1.0f);
+    EXPECT_FLOAT_EQ(scale_y, 1.0f);
+    ASSERT_TRUE(bytecode_hooks::TryApplyRenderScale(&scale_x, &scale_y));
+    EXPECT_FLOAT_EQ(scale_x, bytecode_hooks::kScaledTextRenderScale);
+    EXPECT_FLOAT_EQ(scale_y, bytecode_hooks::kScaledTextRenderScale);
+
+    const std::uint32_t rect_rva = anchors.speaker_rect_va - kPreferredBase;
+    const std::uint8_t* rect_bytes = AtRva(rect_rva, sizeof(bytecode_hooks::EngineTextRect));
+    ASSERT_NE(rect_bytes, nullptr);
+    bytecode_hooks::EngineTextRect rect{};
+    std::memcpy(&rect, rect_bytes, sizeof(rect));
+    EXPECT_EQ(rect.left, 20);
+    EXPECT_EQ(rect.top, bytecode_hooks::kDefaultSpeakerRectTop);
+    EXPECT_EQ(rect.width, bytecode_hooks::kDefaultSpeakerRectWidth);
+    EXPECT_EQ(rect.height, bytecode_hooks::kDefaultSpeakerRectHeight);
+    ASSERT_TRUE(bytecode_hooks::TryCenterSpeakerRect(&rect));
+    EXPECT_EQ(rect.top, bytecode_hooks::kScaledSpeakerRectTop);
+    EXPECT_FALSE(bytecode_hooks::TryCenterSpeakerRect(&rect));
+    EXPECT_EQ(rect.top, bytecode_hooks::kScaledSpeakerRectTop);
 }
 
 TEST(HookSites, ModalDialogRendererAndUiGlyphScaleSites) {
@@ -419,6 +366,13 @@ TEST(HookSites, PackerStageReadinessAndAslrEngineUiInstallAndShutdown) {
     EXPECT_FALSE(engine_ui_hooks::IsEngineImageUnpackedAndRelocated(scratch_base));
     EXPECT_FALSE(ctrl.Install(scratch_base));
     EXPECT_FALSE(ctrl.IsInstalled());
+    const std::uint32_t live_text_ptr_va =
+        scratch_base_u32 + engine_ui_hooks::kDialogueTextPtrTargetRva;
+    bytecode_hooks::NarrSpeakerAnchors aslr_anchors{};
+    EXPECT_FALSE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        scratch.get() + bytecode_hooks::kNarrRendererRva,
+        bytecode_hooks::kNarrSpeakerAnchorsMinBytes,
+        live_text_ptr_va, &aslr_anchors));
 
     // Mid-Stage-3: .reloc applied everywhere EXCEPT the final HIGHLOW entry (0x0CB828).
     ApplyHighlowRelocsInSlice(scratch.get(), kSliceBytes, reloc_sec,
@@ -439,6 +393,15 @@ TEST(HookSites, PackerStageReadinessAndAslrEngineUiInstallAndShutdown) {
         scratch.get(), scratch.get() + kSliceBytes);
 
     ASSERT_TRUE(engine_ui_hooks::IsEngineImageUnpackedAndRelocated(scratch_base));
+    ASSERT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        scratch.get() + bytecode_hooks::kNarrRendererRva,
+        bytecode_hooks::kNarrSpeakerAnchorsMinBytes,
+        live_text_ptr_va, &aslr_anchors));
+    const std::uint32_t live_delta = scratch_base_u32 - kDumpedImageBase;
+    EXPECT_EQ(aslr_anchors.speaker_state_va,
+              bytecode_hooks::kPreferredSpeakerStateVa + live_delta);
+    EXPECT_EQ(aslr_anchors.speaker_rect_va,
+              bytecode_hooks::kPreferredSpeakerRectVa + live_delta);
     ASSERT_TRUE(ctrl.Install(scratch_base));
     EXPECT_TRUE(ctrl.IsInstalled());
     EXPECT_EQ(ctrl.PatchedPointerCount(), 156u);

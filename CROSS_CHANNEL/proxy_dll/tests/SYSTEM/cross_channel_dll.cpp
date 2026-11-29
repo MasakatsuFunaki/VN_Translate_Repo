@@ -22,7 +22,6 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
-#include <iostream>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -95,31 +94,6 @@ public:
 
 private:
     fs::path dir_;
-};
-
-class ScopedFileRemover {
-public:
-    explicit ScopedFileRemover(fs::path path) : path_(std::move(path)) {
-        RemoveNow();
-    }
-
-    ~ScopedFileRemover() {
-        RemoveNow();
-    }
-
-    ScopedFileRemover(const ScopedFileRemover&) = delete;
-    ScopedFileRemover& operator=(const ScopedFileRemover&) = delete;
-
-private:
-    void RemoveNow() const noexcept {
-        if (path_.empty()) {
-            return;
-        }
-        std::error_code ec;
-        fs::remove(path_, ec);
-    }
-
-    fs::path path_;
 };
 
 bool WidenUtf8(const char* utf8, std::wstring& out) {
@@ -414,7 +388,7 @@ Bytes ReadBinaryVector(const fs::path& p) {
 
 }  // namespace
 
-TEST(ProxyDllSystem, DriverLoadsDllAndDllMainWritesBanner) {
+TEST(ProxyDllSystem, AutoPatchesSysCpkLoadsTsvAndLocalizesWin32DialogEndToEnd) {
     ASSERT_STRNE(PROXY_DLL_PATH, "")
         << "PROXY_DLL_PATH must be set at build time";
     ASSERT_STRNE(DRIVER_EXE_PATH, "")
@@ -424,39 +398,11 @@ TEST(ProxyDllSystem, DriverLoadsDllAndDllMainWritesBanner) {
     ASSERT_STRNE(EXPECTED_BANNER, "")
         << "EXPECTED_BANNER must be set at build time";
 
-    const ScopedTempDir temp_dir("crc_proxy_dll_st_");
-    const fs::path configured_log = fs::u8path(LOG_FILE_PATH);
-    const ScopedFileRemover cwd_log_guard(configured_log);
-    const fs::path active_log_path =
-        configured_log.is_absolute() ? configured_log : (temp_dir.path() / configured_log);
-    const ScopedFileRemover active_log_guard(active_log_path);
-
-    DWORD exit_code = kSentinelExitCode;
-    ASSERT_TRUE(RunDriverExe(DRIVER_EXE_PATH, PROXY_DLL_PATH, temp_dir.path(), &exit_code))
-        << "driver EXE failed to spawn or timed out (gle=" << GetLastError() << ")";
-    EXPECT_EQ(exit_code, 0u);
-
-    std::cout << "[ NOTE     ] driver exit_code=" << exit_code << "\n";
-
-    const std::string log = ReadAllBytes(active_log_path);
-    ASSERT_FALSE(log.empty())
-        << "log file empty or missing: " << active_log_path.u8string();
-
-    EXPECT_NE(log.find(EXPECTED_BANNER), std::string::npos)
-        << "log did not contain expected banner.\n"
-        << "  expected substring: " << EXPECTED_BANNER << "\n"
-        << "  log path:           " << active_log_path.u8string() << "\n"
-        << "  log contents:\n" << log;
-}
-
-TEST(ProxyDllSystem, AutoPatchesSysCpkAndLocalizesWin32DialogEndToEnd) {
-    ASSERT_STRNE(PROXY_DLL_PATH, "");
-    ASSERT_STRNE(DRIVER_EXE_PATH, "");
-
     const ScopedTempDir temp_dir("crc_proxy_e2e_st_");
 
-    // Prepare a valid Criware sys.cpk + CCMP v1 menu_patch.bin inside the
-    // hermetic temp game directory (never touching real user/game files).
+    // Prepare a valid Criware sys.cpk, CCMP v1 menu_patch.bin, and UTF-8
+    // translations.tsv inside the hermetic temp game directory (never touching
+    // real user/game files).
     Bytes orig_sub(1024u);
     for (std::size_t i = 0; i < orig_sub.size(); ++i) {
         orig_sub[i] = static_cast<std::uint8_t>((i * 29u + 5u) & 0xFFu);
@@ -472,17 +418,26 @@ TEST(ProxyDllSystem, AutoPatchesSysCpkAndLocalizesWin32DialogEndToEnd) {
 
     const fs::path cpk_path = temp_dir.path() / "data" / "sys.cpk";
     const fs::path bak_path = temp_dir.path() / "data" / "sys.cpk.bak";
+    const fs::path tmp_path = temp_dir.path() / "data" / "sys.cpk.tmp";
     const fs::path sentinel_path = temp_dir.path() / "data" / "sys.cpk.applied";
     const fs::path patch_path = temp_dir.path() / "menu_patch.bin";
+    const fs::path tsv_path = temp_dir.path() / "translations.tsv";
     const fs::path probe_out = temp_dir.path() / "chrome_probe.txt";
-    const fs::path log_path = temp_dir.path() / "proxy_log.txt";
+    const fs::path log_path = temp_dir.path() / fs::u8path(LOG_FILE_PATH);
 
     ASSERT_TRUE(WriteBinaryFile(cpk_path, orig_cpk));
     ASSERT_TRUE(WriteBinaryFile(patch_path, patch_blob));
+    {
+        std::ofstream tsv_out(tsv_path, std::ios::binary | std::ios::trunc);
+        ASSERT_TRUE(static_cast<bool>(tsv_out));
+        tsv_out << "「おはよう」\t\"Good morning.\"\n"
+                << "「さようなら」\t\"Goodbye.\"\n";
+    }
 
     // Launch 1: real child process loads xinput1_3.dll -> TranslatorInit()
-    // auto-patches data\sys.cpk + installs Win32 hooks -> dialog probe verifies
-    // live WH_CALLWNDPROCRET WM_INITDIALOG localization and 9pt Segoe UI font.
+    // auto-patches data\sys.cpk, loads translations.tsv, seeds built-ins, and
+    // installs Win32 hooks -> dialog probe verifies live WH_CALLWNDPROCRET
+    // WM_INITDIALOG localization and 9pt Segoe UI font.
     DWORD exit_code_1 = kSentinelExitCode;
     const std::wstring probe_args =
         L"--probe-chrome " + QuoteCommandLineArgW(probe_out.wstring());
@@ -492,16 +447,24 @@ TEST(ProxyDllSystem, AutoPatchesSysCpkAndLocalizesWin32DialogEndToEnd) {
 
     EXPECT_TRUE(fs::exists(bak_path));
     EXPECT_TRUE(fs::exists(sentinel_path));
+    EXPECT_FALSE(fs::exists(tmp_path));
     EXPECT_EQ(ReadBinaryVector(bak_path), orig_cpk);
     EXPECT_EQ(ReadBinaryVector(cpk_path), expected_patched_cpk);
 
     const std::string log1 = ReadAllBytes(log_path);
+    EXPECT_NE(log1.find(EXPECTED_BANNER), std::string::npos) << log1;
     EXPECT_NE(log1.find("MenuAutoPatch: patched data\\sys.cpk"), std::string::npos)
         << log1;
     EXPECT_NE(log1.find("WIN32-CHROME: installed 11/11 user32 hooks"),
               std::string::npos)
         << log1;
+    EXPECT_NE(log1.find("Translator: loaded 2 entries from translations.tsv"),
+              std::string::npos)
+        << log1;
     EXPECT_NE(log1.find("Translator: seeded "), std::string::npos) << log1;
+    EXPECT_EQ(log1.find("NOT FOUND"), std::string::npos) << log1;
+    EXPECT_EQ(log1.find("MenuAutoPatch: failed"), std::string::npos) << log1;
+    EXPECT_EQ(log1.find("unrecognized prologue"), std::string::npos) << log1;
 
     const std::string probe = ReadAllBytes(probe_out);
     EXPECT_NE(probe.find("caption=About CROSS†CHANNEL\n"), std::string::npos)
@@ -518,10 +481,16 @@ TEST(ProxyDllSystem, AutoPatchesSysCpkAndLocalizesWin32DialogEndToEnd) {
     ASSERT_TRUE(RunDriverExe(DRIVER_EXE_PATH, PROXY_DLL_PATH, temp_dir.path(),
                              &exit_code_2));
     ASSERT_EQ(exit_code_2, 0u);
+    EXPECT_FALSE(fs::exists(tmp_path));
     EXPECT_EQ(ReadBinaryVector(bak_path), orig_cpk);
     EXPECT_EQ(ReadBinaryVector(cpk_path), expected_patched_cpk);
     const std::string log2 = ReadAllBytes(log_path);
+    EXPECT_NE(log2.find(EXPECTED_BANNER), std::string::npos) << log2;
+    EXPECT_NE(log2.find("Translator: loaded 2 entries from translations.tsv"),
+              std::string::npos)
+        << log2;
     EXPECT_EQ(log2.find("MenuAutoPatch: patched data\\sys.cpk"), std::string::npos)
         << "Second launch should hit .applied fast-path without rewriting sys.cpk:\n"
         << log2;
+    EXPECT_EQ(log2.find("MenuAutoPatch: failed"), std::string::npos) << log2;
 }

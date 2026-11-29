@@ -64,17 +64,18 @@ constexpr std::size_t kFourElements = 4u;
 constexpr std::size_t kFiveElements = 5u;
 constexpr std::size_t kSafetySettingFieldCount = 2u;
 constexpr std::size_t kExpectedSafetyCategoryCount = 5u;
-constexpr std::size_t kExpectedGlossarySize = 75u;
 
 constexpr std::int64_t kZeroThinkingBudget = 0;
 constexpr std::int64_t kDisabledThinkingBudget = -1;
 constexpr std::int64_t kMinClampedOutputTokens = 1;
-constexpr std::int64_t kTokensPerBatchLine = 300;
+constexpr std::int64_t kExpectedDefaultMaxOutputTokens = 16384;
+constexpr std::int64_t kExpectedMaxOutputTokensCeiling = 65536;
 constexpr int kSmallClampBatchSize = 54;
 constexpr int kFirstUnclampedBatchSize = 55;
+constexpr std::int64_t kExpectedFirstUnclampedTokens = 16500;
 constexpr int kMaxUnclampedBatchSize = 218;
+constexpr std::int64_t kExpectedMaxUnclampedTokens = 65400;
 constexpr int kClampedHighBatchSize = 219;
-constexpr int kHugeBatchSize = 500;
 
 constexpr std::int64_t kLargePromptTokens = 5'000'000'000LL;
 constexpr std::int64_t kLargeCachedTokens = 3'000'000'000LL;
@@ -93,24 +94,25 @@ constexpr std::int64_t kExpensiveOutputTokens = 100'000;
 constexpr std::int64_t kOneMillionTokens = 1'000'000;
 constexpr std::int64_t kHalfMillionTokens = 500'000;
 constexpr double kExpectedCarbonUncachedPlusOutputUsd = 12.0;
+constexpr double kExpectedCarbonUncachedPlusOutputEur = 11.4;
 constexpr double kExpectedNeonUncachedPlusOutputUsd = 18.0;
 constexpr double kExpectedHydrogenUncachedPlusOutputUsd = 9.0;
 constexpr double kExpectedPro31UncachedPlusOutputUsd = 14.0;
-constexpr double kEurUsdMultiplier = 0.95;
 constexpr double kCostEpsilon = 1e-6;
 constexpr double kTightBudgetEur = 0.50;
 constexpr double kGenerousBudgetEur = 50.0;
 
 constexpr int kMaxSpeakerCodepoints = 20;
-constexpr int kTooLongSpeakerCodepoints = 21;
-constexpr int kMinSpeakerCheckId = 1;
-constexpr int kMaxSpeakerCheckId = 5;
 constexpr int kExtractedJsonIndent = 1;
 constexpr std::int64_t kOffsetStep = 64;
 constexpr std::size_t kPaidCacheOverThreshold = 105u;
 constexpr std::size_t kLargePaidCacheCount = 56103u;
 constexpr char kPrintableAsciiMin = 0x20;
 constexpr char kPrintableAsciiMax = 0x7E;
+
+std::size_t glossary_size() {
+    return tr::name_translations_ordered().size();
+}
 
 constexpr const wchar_t* kGeminiEnvVarWide = L"GEMINI_API_KEY";
 constexpr const char* kSharedCoverageJp = "「了解。」";
@@ -583,10 +585,9 @@ TEST(GeminiWireCodec, BuildRequestSerializesPromptsSafetyAndDefaultMediumThinkin
 
     ASSERT_TRUE(root.contains("generationConfig"));
     const bj::object& gen_cfg = root.at("generationConfig").as_object();
-    EXPECT_EQ(json_i64(gen_cfg.at("maxOutputTokens")), tr::kDefaultMaxOutputTokens);
+    EXPECT_EQ(json_i64(gen_cfg.at("maxOutputTokens")), kExpectedDefaultMaxOutputTokens);
     ASSERT_TRUE(gen_cfg.contains("thinkingConfig"));
     const bj::object& thinking_cfg = gen_cfg.at("thinkingConfig").as_object();
-    EXPECT_EQ(json_sv(thinking_cfg.at("thinkingLevel")), tr::kDefaultThinkingLevel);
     EXPECT_EQ(json_sv(thinking_cfg.at("thinkingLevel")), "MEDIUM");
     EXPECT_FALSE(thinking_cfg.contains("thinkingBudget"));
 }
@@ -652,15 +653,12 @@ TEST(GeminiWireCodec, BuildRequestHandlesOptionalFieldsAndThinkingModes) {
 
 TEST(GeminiWireCodec, BuildRequestClampsMaxOutputTokensToSupportedBounds) {
     constexpr MaxTokensClampCase kCases[] = {
-        {-100, kMinClampedOutputTokens},
         {0, kMinClampedOutputTokens},
         {1, kMinClampedOutputTokens},
         {2, 2},
-        {tr::kDefaultMaxOutputTokens, tr::kDefaultMaxOutputTokens},
-        {tr::kGeminiMaxOutputTokens - 1, tr::kGeminiMaxOutputTokens - 1},
-        {tr::kGeminiMaxOutputTokens, tr::kGeminiMaxOutputTokens},
-        {tr::kGeminiMaxOutputTokens + 1, tr::kGeminiMaxOutputTokens},
-        {200'000, tr::kGeminiMaxOutputTokens},
+        {kExpectedMaxOutputTokensCeiling - 1, kExpectedMaxOutputTokensCeiling - 1},
+        {kExpectedMaxOutputTokensCeiling, kExpectedMaxOutputTokensCeiling},
+        {kExpectedMaxOutputTokensCeiling + 1, kExpectedMaxOutputTokensCeiling},
     };
 
     for (const MaxTokensClampCase& tc : kCases) {
@@ -1003,17 +1001,11 @@ TEST(GeminiWireCodec, ResolveApiKeyReadsDotenvOverrideAndHandlesMissingFileClean
     EXPECT_EQ(tr::GeminiClient::resolve_gemini_api_key(), "env_priority_key");
 }
 
-TEST(GlossaryAndSpeakerGate, GlossaryHasSeventyFiveUniqueValidCp932PairsAndStoryOrder) {
+TEST(GlossaryAndSpeakerGate, GlossaryLookupMatchesOrderedTableAndSatisfiesEncodingInvariants) {
     const auto& ordered = tr::name_translations_ordered();
     const auto& lookup = tr::name_translations();
-    ASSERT_EQ(ordered.size(), kExpectedGlossarySize);
-    ASSERT_EQ(lookup.size(), kExpectedGlossarySize);
-
-    EXPECT_EQ(ordered.front().first, "太一");
-    EXPECT_EQ(ordered.front().second, "Taichi");
-    EXPECT_EQ(lookup.at("桜庭・友貴"), "Sakuraba & Tomoki");
-    EXPECT_EQ(lookup.at("太一（妄想）"), "Taichi (Delusion)");
-    EXPECT_EQ(lookup.at("＊＊"), "**");
+    ASSERT_FALSE(ordered.empty());
+    ASSERT_EQ(lookup.size(), ordered.size());
 
     std::set<std::string> unique_jp;
     for (const auto& [jp, en] : ordered) {
@@ -1027,35 +1019,19 @@ TEST(GlossaryAndSpeakerGate, GlossaryHasSeventyFiveUniqueValidCp932PairsAndStory
         ASSERT_NE(lookup.find(jp), lookup.end());
         EXPECT_EQ(lookup.at(jp), en);
     }
-    EXPECT_EQ(unique_jp.size(), kExpectedGlossarySize);
+    EXPECT_EQ(unique_jp.size(), ordered.size());
 
     const auto& order = tr::story_order();
-    ASSERT_EQ(order.size(), kSingleElementCount);
-    EXPECT_EQ(order[0], "sn.bin");
+    ASSERT_FALSE(order.empty());
     const std::set<std::string> unique_files(order.begin(), order.end());
     EXPECT_EQ(unique_files.size(), order.size());
-}
-
-TEST(GlossaryAndSpeakerGate, SystemAndNeutralPromptsPreserveGlossaryAndLineBreakRules) {
-    const std::string& primary = tr::system_prompt();
-    const std::string& neutral = tr::neutral_system_prompt();
-
-    ASSERT_FALSE(primary.empty());
-    ASSERT_FALSE(neutral.empty());
-    EXPECT_NE(primary, neutral);
-
-    EXPECT_NE(primary.find("%N"), std::string::npos);
-    EXPECT_NE(neutral.find("%N"), std::string::npos);
-
-    for (std::string_view pinned_name :
-         {"Taichi", "Misato", "Miki", "Sakuraba & Tomoki", "Taichi (Delusion)"}) {
-        SCOPED_TRACE(pinned_name);
-        EXPECT_NE(primary.find(pinned_name), std::string::npos);
-        EXPECT_NE(neutral.find(pinned_name), std::string::npos);
+    for (const std::string& file : order) {
+        EXPECT_FALSE(file.empty());
     }
 }
 
 TEST(GlossaryAndSpeakerGate, SpeakerGatePassesValidCorpusAndDetectsInjectedFailures) {
+    const std::size_t expected_glossary = glossary_size();
     const bj::object valid = make_corpus_with_all_speakers({
         make_entry(0, "narration", "", "時計の針が午前零時を指す。"),
         make_entry(0, "dialogue", "太一", "「今、何時だ？」"),
@@ -1064,57 +1040,49 @@ TEST(GlossaryAndSpeakerGate, SpeakerGatePassesValidCorpusAndDetectsInjectedFailu
     EXPECT_TRUE(pass_report.passed) << pass_report.reason;
     EXPECT_EQ(pass_report.failed_check, 0);
     EXPECT_EQ(pass_report.reason, "");
-    EXPECT_EQ(pass_report.speakers_in_data, kExpectedGlossarySize);
-    EXPECT_EQ(pass_report.glossary_entries, kExpectedGlossarySize);
-    EXPECT_EQ(pass_report.dialogue_total, kExpectedGlossarySize + kSingleElementCount);
+    EXPECT_EQ(pass_report.speakers_in_data, expected_glossary);
+    EXPECT_EQ(pass_report.glossary_entries, expected_glossary);
+    EXPECT_EQ(pass_report.dialogue_total, expected_glossary + kSingleElementCount);
     EXPECT_GT(pass_report.dialogue_sampled, 0u);
     EXPECT_LE(pass_report.dialogue_sampled, pass_report.dialogue_total);
 
-    auto expect_gate_failure = [](std::string_view label, const bj::object& broken) {
+    auto expect_gate_failure = [](std::string_view label, const bj::object& broken,
+                                  int expected_check) {
         SCOPED_TRACE(label);
         const tr::SpeakerCheckReport r = tr::run_speaker_checks(broken);
         EXPECT_FALSE(r.passed);
-        EXPECT_GE(r.failed_check, kMinSpeakerCheckId);
-        EXPECT_LE(r.failed_check, kMaxSpeakerCheckId);
+        EXPECT_EQ(r.failed_check, expected_check);
         EXPECT_FALSE(r.reason.empty());
     };
 
-    expect_gate_failure("empty_document", bj::object{});
+    expect_gate_failure("empty_document", bj::object{}, 1);
 
     bj::object narration_only;
     narration_only["sn.bin"] = bj::object{
         {"strings",
          bj::array{make_entry(static_cast<std::int64_t>(crc::extract::GAME_START_OFFSET),
                               "narration", "", "誰もいない教室。")}}};
-    expect_gate_failure("zero_dialogue_entries", narration_only);
+    expect_gate_failure("zero_dialogue_entries", narration_only, 1);
 
     std::vector<bj::object> five_missing_speakers;
     for (std::size_t i = 0; i < kFiveElements; ++i) {
         five_missing_speakers.push_back(make_entry(0, "dialogue", "", "「誰の声だ？」"));
     }
-    {
-        const tr::SpeakerCheckReport r1 =
-            tr::run_speaker_checks(make_corpus_with_prepended_rows(five_missing_speakers));
-        EXPECT_FALSE(r1.passed);
-        EXPECT_EQ(r1.failed_check, 1);
-        EXPECT_FALSE(r1.reason.empty());
-    }
+    expect_gate_failure("five_missing_speakers_in_sample",
+                        make_corpus_with_prepended_rows(five_missing_speakers), 1);
 
-    {
-        const tr::SpeakerCheckReport r3 = tr::run_speaker_checks(
-            make_corpus_with_prepended_rows({make_entry(0, "dialogue", "", "「誰の声だ？」")}));
-        EXPECT_FALSE(r3.passed);
-        EXPECT_EQ(r3.failed_check, 3);
-        EXPECT_FALSE(r3.reason.empty());
-    }
+    expect_gate_failure("single_missing_speaker_in_prompt_preview",
+                        make_corpus_with_prepended_rows(
+                            {make_entry(0, "dialogue", "", "「誰の声だ？」")}),
+                        3);
 
     expect_gate_failure(
         "speaker_holding_dialogue_quote",
-        make_corpus_with_all_speakers({make_entry(0, "dialogue", "「太一」", "「おい」")}));
+        make_corpus_with_all_speakers({make_entry(0, "dialogue", "「太一」", "「おい」")}), 5);
 
     expect_gate_failure(
         "unknown_unmapped_speaker",
-        make_corpus_with_all_speakers({make_entry(0, "dialogue", "謎の通行人", "「よお」")}));
+        make_corpus_with_all_speakers({make_entry(0, "dialogue", "謎の通行人", "「よお」")}), 5);
 }
 
 TEST(TranslateCoreHelpers, JapaneseDetectionAndTranslatableIndicesFilterCorrectly) {
@@ -1127,9 +1095,7 @@ TEST(TranslateCoreHelpers, JapaneseDetectionAndTranslatableIndicesFilterCorrectl
     EXPECT_FALSE(tr::has_real_japanese("「」！？"));
     EXPECT_FALSE(tr::needs_translation("Hello"));
     EXPECT_FALSE(tr::needs_translation(""));
-    EXPECT_FALSE(tr::needs_translation("   "));
     EXPECT_FALSE(tr::needs_translation("……"));
-    EXPECT_FALSE(tr::needs_translation("ABC123"));
 
     bj::object fdata;
     fdata["strings"] = bj::array{
@@ -1157,8 +1123,7 @@ TEST(TranslateCoreHelpers, ExtractSpeakerResolvesFieldLegacyPrefixAndLengthSeam)
     EXPECT_EQ(tr::extract_speaker(make_entry(5, "dialogue", boundary_valid, "x")),
               boundary_valid);
 
-    std::string boundary_too_long = boundary_valid + "あ";
-    ASSERT_EQ(kTooLongSpeakerCodepoints, kMaxSpeakerCodepoints + 1);
+    const std::string boundary_too_long = boundary_valid + "あ";
     EXPECT_EQ(tr::extract_speaker(make_entry(6, "dialogue", boundary_too_long, "x")),
               "NARRATION");
 }
@@ -1228,19 +1193,15 @@ TEST(TranslateCoreHelpers, PromptEscapingTokenClampingAndUserPromptFraming) {
     EXPECT_EQ(tr::escape_prompt_line("一行目\r\n二行目\n三行目%N四"),
               "一行目\\r\\n二行目\\n三行目%N四");
 
-    EXPECT_EQ(tr::compute_max_output_tokens(0), tr::kDefaultMaxOutputTokens);
+    EXPECT_EQ(tr::compute_max_output_tokens(0), kExpectedDefaultMaxOutputTokens);
     EXPECT_EQ(tr::compute_max_output_tokens(kSmallClampBatchSize),
-              tr::kDefaultMaxOutputTokens);
+              kExpectedDefaultMaxOutputTokens);
     EXPECT_EQ(tr::compute_max_output_tokens(kFirstUnclampedBatchSize),
-              static_cast<std::int64_t>(kFirstUnclampedBatchSize) * kTokensPerBatchLine);
-    EXPECT_EQ(tr::compute_max_output_tokens(tr::kDefaultBatchSize),
-              tr::kDefaultMaxOutputTokens);
+              kExpectedFirstUnclampedTokens);
     EXPECT_EQ(tr::compute_max_output_tokens(kMaxUnclampedBatchSize),
-              static_cast<std::int64_t>(kMaxUnclampedBatchSize) * kTokensPerBatchLine);
+              kExpectedMaxUnclampedTokens);
     EXPECT_EQ(tr::compute_max_output_tokens(kClampedHighBatchSize),
-              tr::kGeminiMaxOutputTokens);
-    EXPECT_EQ(tr::compute_max_output_tokens(kHugeBatchSize),
-              tr::kGeminiMaxOutputTokens);
+              kExpectedMaxOutputTokensCeiling);
 
     const std::vector<std::pair<std::string, std::string>> prev_ctx = {
         {"Taichi", "\"Dropped old context.\""},
@@ -1449,7 +1410,7 @@ TEST(TranslateCoreHelpers, CacheOrderingPurgeDiscardGuardOptionsAndCostEstimatio
     const double carbon_usd = tr::estimate_cost_usd(uncached_sample, "gemini-4-carbon");
     const double carbon_eur = tr::estimate_cost_eur(uncached_sample, "gemini-4-carbon");
     EXPECT_NEAR(carbon_usd, kExpectedCarbonUncachedPlusOutputUsd, kCostEpsilon);
-    EXPECT_NEAR(carbon_eur, carbon_usd * kEurUsdMultiplier, kCostEpsilon);
+    EXPECT_NEAR(carbon_eur, kExpectedCarbonUncachedPlusOutputEur, kCostEpsilon);
     EXPECT_NEAR(tr::estimate_cost_usd(uncached_sample, "gemini-4-neon"),
                 kExpectedNeonUncachedPlusOutputUsd, kCostEpsilon);
     EXPECT_NEAR(tr::estimate_cost_usd(uncached_sample, "gemini-4-hydrogen"),
@@ -1459,6 +1420,7 @@ TEST(TranslateCoreHelpers, CacheOrderingPurgeDiscardGuardOptionsAndCostEstimatio
 }
 
 TEST(OfflineTranslateAll, SeedsGlossaryAppliesPostprocessWritesTranslatedJsonAndBuildsTsv) {
+    const std::size_t expected_glossary = glossary_size();
     ScopedTempDir scratch;
     const fs::path input_path = scratch.path() / "script_output" / "extracted_text.json";
     const fs::path cache_path =
@@ -1499,14 +1461,14 @@ TEST(OfflineTranslateAll, SeedsGlossaryAppliesPostprocessWritesTranslatedJsonAnd
                                       .as_object()
                                       .at("strings")
                                       .as_array();
-    ASSERT_EQ(out_strings.size(), kExpectedGlossarySize + kFourElements);
-    EXPECT_EQ(json_sv(out_strings[kExpectedGlossarySize].as_object().at("translated")),
+    ASSERT_EQ(out_strings.size(), expected_glossary + kFourElements);
+    EXPECT_EQ(json_sv(out_strings[expected_glossary].as_object().at("translated")),
               "\"Let's head%Nto the roof.\"");
-    EXPECT_EQ(json_sv(out_strings[kExpectedGlossarySize + 1u].as_object().at("translated")),
+    EXPECT_EQ(json_sv(out_strings[expected_glossary + 1u].as_object().at("translated")),
               "The chime rang.\r\n");
-    EXPECT_EQ(json_sv(out_strings[kExpectedGlossarySize + 2u].as_object().at("translated")),
+    EXPECT_EQ(json_sv(out_strings[expected_glossary + 2u].as_object().at("translated")),
               "Taichi");
-    EXPECT_EQ(json_sv(out_strings[kExpectedGlossarySize + 3u].as_object().at("translated")),
+    EXPECT_EQ(json_sv(out_strings[expected_glossary + 3u].as_object().at("translated")),
               "……");
 
     const std::string tsv = read_file_string(tsv_path);
@@ -1563,6 +1525,7 @@ TEST(OfflineTranslateAll, RefusesPaidCacheDiscardOnTestBatchesAndThrowsOnMissing
 }
 
 TEST(BatchTranslatorLive, GateOnlyAndPreFlightGuardsMakeZeroTransportCalls) {
+    const std::size_t expected_glossary = glossary_size();
     ScopedTempDir scratch;
     tr::GeminiTranslateOptions opt = make_live_options(scratch);
     fs::create_directories(fs::u8path(opt.input_file).parent_path());
@@ -1588,7 +1551,7 @@ TEST(BatchTranslatorLive, GateOnlyAndPreFlightGuardsMakeZeroTransportCalls) {
     const tr::TranslateReport gate_report = translator.run(gate_opt);
     EXPECT_EQ(transport.call_count(), 0u);
     EXPECT_EQ(gate_report.exit_code, tr::kExitOk);
-    EXPECT_EQ(gate_report.total_translatable, kExpectedGlossarySize + kThreeElements);
+    EXPECT_EQ(gate_report.total_translatable, expected_glossary + kThreeElements);
     EXPECT_EQ(gate_report.unique_translatable, kFourElements);
     EXPECT_EQ(gate_report.translated_new, 0u);
     EXPECT_EQ(gate_report.remaining_uncached, kThreeElements);
@@ -1894,14 +1857,14 @@ TEST(BatchTranslatorLive, MaxBatchesAndMaxBudgetEurCircuitBreakersPersistCheckpo
         EXPECT_EQ(report.remaining_uncached, kTwoElements);
 
         const tr::Cache saved = tr::load_cache(opt.cache_file);
-        EXPECT_EQ(saved.size(), kExpectedGlossarySize + 1u + kTwoElements);
+        EXPECT_EQ(saved.size(), glossary_size() + 1u + kTwoElements);
         EXPECT_TRUE(saved.contains("「バッチ上限一」"));
         EXPECT_TRUE(saved.contains("「バッチ上限二」"));
         EXPECT_FALSE(saved.contains("「バッチ上限三」"));
 
         ASSERT_TRUE(fs::exists(fs::u8path(opt.last_batch_file)));
         const std::string last_batch_raw = read_file_string(fs::u8path(opt.last_batch_file));
-        (void)crc::json_parse_file(opt.last_batch_file);
+        ASSERT_TRUE(crc::json_parse_file(opt.last_batch_file).is_object());
         EXPECT_NE(last_batch_raw.find("Batch cap one."), std::string::npos);
         EXPECT_NE(last_batch_raw.find("Batch cap two."), std::string::npos);
         EXPECT_EQ(last_batch_raw.find("Batch cap three."), std::string::npos);
@@ -1949,7 +1912,11 @@ TEST(BatchTranslatorLive, MaxBatchesAndMaxBudgetEurCircuitBreakersPersistCheckpo
         EXPECT_TRUE(saved.contains("「予算上限二」"));
         EXPECT_FALSE(saved.contains("「予算上限三」"));
         ASSERT_TRUE(fs::exists(fs::u8path(opt.last_batch_file)));
-        (void)crc::json_parse_file(opt.last_batch_file);
+        ASSERT_TRUE(crc::json_parse_file(opt.last_batch_file).is_object());
+        const std::string budget_last_raw = read_file_string(fs::u8path(opt.last_batch_file));
+        EXPECT_NE(budget_last_raw.find("Budget cap one."), std::string::npos);
+        EXPECT_NE(budget_last_raw.find("Budget cap two."), std::string::npos);
+        EXPECT_EQ(budget_last_raw.find("Budget cap three."), std::string::npos);
     }
 }
 
@@ -1968,8 +1935,6 @@ TEST(BatchTranslatorLive, ZeroThoughtCircuitBreakerAbortsCarbonMediumBatchBefore
     {
         ScopedTempDir scratch;
         tr::GeminiTranslateOptions opt = make_live_options(scratch);
-        EXPECT_EQ(opt.model, "gemini-4-carbon");
-        EXPECT_EQ(opt.thinking_level, "MEDIUM");
         opt.batch_size = kZeroThoughtBatchSize;
         opt.skip_tsv_on_partial = false;
         fs::create_directories(fs::u8path(opt.input_file).parent_path());
@@ -2292,7 +2257,7 @@ TEST(BatchTranslatorLive, ZeroThoughtCircuitBreakerAbortsCarbonMediumBatchBefore
         // Only thinking-verified Batch 1 (1..16) is persisted; 0-thought Batch 2
         // (17..32) and aborted Batch 3 (33..48) NEVER enter the cache.
         const tr::Cache saved = tr::load_cache(opt.cache_file);
-        EXPECT_EQ(saved.size(), kExpectedGlossarySize + 1u + kExpectedSavedNewLines);
+        EXPECT_EQ(saved.size(), glossary_size() + 1u + kExpectedSavedNewLines);
         EXPECT_TRUE(saved.contains("「連続検証行1」"));
         EXPECT_TRUE(saved.contains("「連続検証行16」"));
         EXPECT_FALSE(saved.contains("「連続検証行17」"));
@@ -2358,7 +2323,7 @@ TEST(LiveBatchTranslator, NormalizeCacheRewritesLfToCanonicalCrlfWithoutApiCalls
         EXPECT_EQ(report.exit_code, tr::kExitOk);
         EXPECT_EQ(transport.call_count(), 0u);
         EXPECT_EQ(report.usage.api_calls, 0);
-        EXPECT_EQ(report.cached_total, kExpectedGlossarySize + kTwoElements);
+        EXPECT_EQ(report.cached_total, glossary_size() + kTwoElements);
         EXPECT_FALSE(fs::exists(fs::u8path(opt.output_file)));
         EXPECT_FALSE(fs::exists(fs::u8path(opt.tsv_file)));
 

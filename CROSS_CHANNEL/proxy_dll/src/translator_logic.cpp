@@ -609,6 +609,56 @@ bool FormatBacklogSlotText(const std::string& jp_cp932,
 // same strip here as a fallback: skip leading non-kept bytes and retry.
 namespace {
 
+constexpr unsigned char kCp932FullwidthSpaceLead = 0x81;
+constexpr unsigned char kCp932FullwidthSpaceTrail = 0x40;
+
+bool IsAsciiWhitespace(unsigned char b) noexcept {
+    return b == ' ' || b == '\t' || b == '\r' || b == '\n';
+}
+
+bool IsCp932FullwidthSpaceAt(const std::string& jp, std::size_t i) noexcept {
+    return i + 1 < jp.size() &&
+           static_cast<unsigned char>(jp[i]) == kCp932FullwidthSpaceLead &&
+           static_cast<unsigned char>(jp[i + 1]) == kCp932FullwidthSpaceTrail;
+}
+
+// Forward CP932-aware scan for the first and last non-whitespace byte span.
+// Walking forward prevents misinterpreting a 2-byte glyph's trail byte `0x81`
+// followed by `'@'` (`0x40`) as a trailing fullwidth space (`0x81 0x40`).
+bool FindTrimmedCp932Span(const std::string& jp,
+                          std::size_t& out_begin,
+                          std::size_t& out_end) noexcept {
+    out_begin = std::string::npos;
+    out_end = 0;
+
+    std::size_t i = 0;
+    while (i < jp.size()) {
+        if (IsCp932FullwidthSpaceAt(jp, i)) {
+            i += 2;
+            continue;
+        }
+        const unsigned char b = static_cast<unsigned char>(jp[i]);
+        if (IsCp932LeadByte(b) && i + 1 < jp.size()) {
+            if (out_begin == std::string::npos) {
+                out_begin = i;
+            }
+            i += 2;
+            out_end = i;
+            continue;
+        }
+        if (IsAsciiWhitespace(b)) {
+            ++i;
+            continue;
+        }
+        if (out_begin == std::string::npos) {
+            out_begin = i;
+        }
+        ++i;
+        out_end = i;
+    }
+    return out_begin != std::string::npos && out_end > out_begin;
+}
+
 std::size_t NonKeptCharByteLen(const std::string& jp, std::size_t i) {
     const unsigned char b0 = static_cast<unsigned char>(jp[i]);
     if (b0 < 0x80) return 1;
@@ -641,25 +691,48 @@ std::size_t NonKeptCharByteLen(const std::string& jp, std::size_t i) {
     return 0;
 }
 
+const std::string* LookupByLeadingDecoratorStrip(const TranslationMap& m,
+                                                 const std::string& key) {
+    constexpr std::size_t kMaxSkipBytes = 16;
+    std::size_t i = 0;
+    while (i < key.size() && i < kMaxSkipBytes) {
+        const std::size_t step = NonKeptCharByteLen(key, i);
+        if (step == 0) {
+            break;
+        }
+        i += step;
+    }
+    if (i == 0 || i >= key.size()) {
+        return nullptr;
+    }
+    const auto it = m.find(key.substr(i));
+    return it != m.end() ? &it->second : nullptr;
+}
+
 }  // namespace
 
 const std::string* LookupWithStrippedPrefix(const TranslationMap& m,
                                             const std::string& jp) {
     const auto it = m.find(jp);
-    if (it != m.end()) return &it->second;
-
-    constexpr std::size_t kMaxSkipBytes = 16;
-    std::size_t i = 0;
-    while (i < jp.size() && i < kMaxSkipBytes) {
-        const std::size_t step = NonKeptCharByteLen(jp, i);
-        if (step == 0) break;
-        i += step;
+    if (it != m.end()) {
+        return &it->second;
     }
-    if (i == 0 || i >= jp.size()) return nullptr;
 
-    const auto it2 = m.find(jp.substr(i));
-    if (it2 != m.end()) return &it2->second;
-    return nullptr;
+    std::size_t trim_begin = 0;
+    std::size_t trim_end = 0;
+    if (FindTrimmedCp932Span(jp, trim_begin, trim_end) &&
+        (trim_begin > 0 || trim_end < jp.size())) {
+        const std::string trimmed = jp.substr(trim_begin, trim_end - trim_begin);
+        const auto trimmed_it = m.find(trimmed);
+        if (trimmed_it != m.end()) {
+            return &trimmed_it->second;
+        }
+        if (const std::string* stripped_hit = LookupByLeadingDecoratorStrip(m, trimmed)) {
+            return stripped_hit;
+        }
+    }
+
+    return LookupByLeadingDecoratorStrip(m, jp);
 }
 
 PatchStats PatchTranslationsInPlace(unsigned char* begin, unsigned char* end,
@@ -695,7 +768,7 @@ PatchStats PatchTranslationsInPlace(unsigned char* begin, unsigned char* end,
                         ++avail;
                     }
                     if (avail >= need) {
-                        slotLen = jpLen + 1 + avail;
+                        slotLen = jpLen + avail;
                     }
                 }
 

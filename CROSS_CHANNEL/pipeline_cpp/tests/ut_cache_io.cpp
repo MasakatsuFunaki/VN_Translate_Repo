@@ -83,9 +83,10 @@ TEST(CacheIo, ACacheThatCannotBeReadNamesTheFile) {
     ScopedTempDir scratch;
     const std::string path = (scratch.path() / "corrupt_cache.json").u8string();
     for (const char* content : kNotACache) {
+        SCOPED_TRACE(content);
         crc::write_file(path, std::string(content));
         try {
-            tr::load_cache(path);
+            (void)tr::load_cache(path);
             ADD_FAILURE() << "loaded a file that is not a cache: [" << content << "]";
         } catch (const std::exception& e) {
             EXPECT_NE(std::string(e.what()).find(path), std::string::npos)
@@ -100,9 +101,10 @@ TEST(CacheIo, TheDiscardGuardRefusesACacheItCannotRead) {
     EXPECT_EQ(tr::cache_entry_count(path), 0u);
 
     for (const char* content : kNotACache) {
+        SCOPED_TRACE(content);
         crc::write_file(path, std::string(content));
         try {
-            tr::cache_entry_count(path);
+            (void)tr::cache_entry_count(path);
             ADD_FAILURE() << "counted a file that is not a cache: [" << content << "]";
         } catch (const std::exception& e) {
             EXPECT_NE(std::string(e.what()).find(path), std::string::npos)
@@ -122,10 +124,9 @@ TEST(CacheIo, TheDiscardGuardCountsTheFileOnDisk) {
     EXPECT_EQ(tr::cache_entry_count(path), static_cast<std::size_t>(kSampleEntryCount));
 }
 
-TEST(CacheIo, APurgeWritesBackEveryEntryItKeeps) {
+TEST(CacheIo, APurgeWritesBackEveryEntryItKeepsInInsertionOrder) {
     ScopedTempDir scratch;
     const std::string path = (scratch.path() / "purge_cache.json").u8string();
-    const std::string expected = (scratch.path() / "purge_cache.expected.json").u8string();
 
     tr::Cache seed;
     seed.set("朝が来た。", "Morning came.");
@@ -136,28 +137,29 @@ TEST(CacheIo, APurgeWritesBackEveryEntryItKeeps) {
     seed.set("雨が降る。", "It is raining.");
     tr::save_cache(seed, path);
 
-    const tr::Cache before = tr::load_cache(path);
-    ASSERT_EQ(before.size(), kExpectedSeedCount);
-
-    tr::Cache survivors;
-    for (const auto& [jp, en] : before.items()) {
-        if (!tr::is_failed_entry(jp, en)) {
-            survivors.set(jp, en);
-        }
-    }
-    tr::save_cache(survivors, expected);
-
     tr::Cache purged = tr::load_cache(path);
+    ASSERT_EQ(purged.size(), kExpectedSeedCount);
     EXPECT_EQ(tr::purge_failed_entries(purged), kExpectedPurgedCount);
     tr::save_cache(purged, path);
 
-    EXPECT_EQ(file_bytes(path), file_bytes(expected));
+    const std::vector<std::pair<std::string, std::string>> expected_items = {
+        {"朝が来た。", "Morning came."},
+        {"OK", "OK"},
+        {"bg152n", "bg152n"},
+        {"雨が降る。", "It is raining."},
+    };
+    const std::string expected_crlf =
+        "{\r\n"
+        " \"朝が来た。\": \"Morning came.\",\r\n"
+        " \"OK\": \"OK\",\r\n"
+        " \"bg152n\": \"bg152n\",\r\n"
+        " \"雨が降る。\": \"It is raining.\"\r\n"
+        "}";
+    EXPECT_EQ(file_bytes(path), expected_crlf);
 
     const tr::Cache reloaded = tr::load_cache(path);
     ASSERT_EQ(reloaded.size(), kExpectedSurvivorCount);
-    EXPECT_EQ(reloaded.items(), survivors.items());
-    ASSERT_TRUE(reloaded.get("朝が来た。"));
-    EXPECT_EQ(*reloaded.get("朝が来た。"), "Morning came.");
+    EXPECT_EQ(reloaded.items(), expected_items);
     EXPECT_FALSE(reloaded.contains("こんにちは"));
     EXPECT_FALSE(reloaded.contains("Eスbg152n"));
 }
@@ -178,14 +180,19 @@ TEST(CacheIo, JsonPrettyIndentOneWithWriteFileTextRoundTripsWithCrlf) {
     const std::string out_path = (scratch.path() / "synthetic_extracted.json").u8string();
     crc::write_file_text(out_path, crc::json_pretty(bj::value(root), kIndentOne));
 
-    const std::string raw = file_bytes(out_path);
-    EXPECT_EQ(raw.rfind("{\r\n \"sn.bin\": {\r\n  \"strings\": [\r\n   {\r\n", 0), 0u);
-    for (std::size_t i = 0; i < raw.size(); ++i) {
-        if (raw[i] == '\n') {
-            ASSERT_GT(i, 0u);
-            EXPECT_EQ(raw[i - 1], '\r');
-        }
-    }
-    const bj::value parsed = crc::json_parse_file(out_path);
-    EXPECT_EQ(parsed, bj::value(root));
+    const std::string expected_raw =
+        "{\r\n"
+        " \"sn.bin\": {\r\n"
+        "  \"strings\": [\r\n"
+        "   {\r\n"
+        "    \"offset\": 12345,\r\n"
+        "    \"type\": \"dialogue\",\r\n"
+        "    \"speaker\": \"太一\",\r\n"
+        "    \"text\": \"「おはよう」\"\r\n"
+        "   }\r\n"
+        "  ]\r\n"
+        " }\r\n"
+        "}";
+    EXPECT_EQ(file_bytes(out_path), expected_raw);
+    EXPECT_EQ(crc::json_parse_file(out_path), bj::value(root));
 }

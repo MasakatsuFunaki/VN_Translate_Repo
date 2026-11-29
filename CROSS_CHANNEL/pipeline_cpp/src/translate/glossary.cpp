@@ -149,6 +149,7 @@ const std::vector<std::pair<std::string, std::string>>& name_translations_ordere
         {"少年", "Boy"},
         {"女", "Woman"},
         {"声", "Voice"},
+        {"腹の虫", "Stomach"},
         {"老医師", "Old Doctor"},
         {"おばちゃん", "Auntie"},
         {"獣医", "Veterinarian"},

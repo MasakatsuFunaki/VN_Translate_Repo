@@ -5,186 +5,151 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// UT — translator_logic::LookupWithStrippedPrefix
+// UT — translator_logic::LookupWithStrippedPrefix contracts.
 //
-// The TSV is built from the extract step's control-prefix strip, which keeps
-// only 「」, …, ―, ～, and "real Japanese" chars at the start of a
-// string and drops everything else. The engine still emits the
-// un-stripped form at runtime, so a literal find() misses. The lookup
-// mirrors that strip as a fallback: walk past leading non-kept bytes
-// once, then retry. Tests both classes of field bug:
-//
-//   * "※男心を鷲掴む…"  (TSV key has no ※)
-//   * "A定食は三時間目…" (TSV key has no leading A)
-
+// Literal keys always win over stripped fallbacks; on a literal miss, leading
+// non-kept ASCII and 2-byte CP932 decorator bytes (up to the 16-byte cap) are
+// skipped before retrying.
 #include "translator_logic.h"
 
 #include <gtest/gtest.h>
 
+#include <cstddef>
 #include <string>
-
-using translator_logic::TranslationMap;
-using translator_logic::LookupWithStrippedPrefix;
 
 namespace {
 
-// Helper to build CP932 byte strings without escape clutter.
-std::string Bytes(std::initializer_list<unsigned char> bs) {
-    std::string s;
-    s.reserve(bs.size());
-    for (auto b : bs) s.push_back(static_cast<char>(b));
-    return s;
-}
+using translator_logic::LookupWithStrippedPrefix;
+using translator_logic::TranslationMap;
 
-// CP932 byte sequences taken as ground truth from real proxy_log MISS
-// lines (or the cp932 codec table), NEVER from memory. An earlier
-// version of this file used 0x81 0xA8 for ※, which is actually ★ —
-// both UT and CT happily passed while the game still showed raw JP.
-const std::string kAnnoMark      = Bytes({0x81, 0xA6});   // ※ (U+203B)
-const std::string kFullwidthA    = Bytes({0x82, 0x60});   // Ａ (U+FF21)
-const std::string kBracketL      = Bytes({0x81, 0x75});   // 「 (U+300C)
-const std::string kHiraganaA     = Bytes({0x82, 0xA0});   // あ (U+3042)
-const std::string kKanjiTei      = Bytes({0x92, 0xE8});   // 定 (U+5B9A)
+// Canonical CP932 byte sequences (never computed by a mirrored helper).
+constexpr char kAnnoMark[]       = "\x81\xA6";  // ※ (U+203B)
+constexpr char kFullwidthSpace[] = "\x81\x40";  // \u3000 (ideographic space)
+constexpr char kFullwidthA[]     = "\x82\x60";  // Ａ (U+FF21)
+constexpr char kBracketL[]       = "\x81\x75";  // 「 (U+300C)
+constexpr char kHiraganaA[]      = "\x82\xA0";  // あ (U+3042)
+constexpr char kKanjiTei[]       = "\x92\xE8";  // 定 (U+5B9A)
+constexpr char kKanjiSei[]       = "\x90\x81";  // 精 (U+7CBE, trail byte 0x81)
 
 }  // namespace
 
-TEST(FallbackLookup, LiteralKeyHitReturnsItsValue) {
-    TranslationMap m{ {"PLAIN_JP", "plain EN"} };
-    auto* en = LookupWithStrippedPrefix(m, "PLAIN_JP");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "plain EN");
-}
+TEST(FallbackLookup, ResolvesLiteralOverStrippedAndSkipsNonKeptPrefixesUpToCap) {
+    const std::string base_key = std::string(kKanjiTei) + "FOO";
+    const std::string literal_decorated = std::string(kAnnoMark) + kKanjiTei + "LIT";
+    const std::string stripped_of_lit = std::string(kKanjiTei) + "LIT";
 
-TEST(FallbackLookup, MissOnUnknownKeyReturnsNull) {
-    TranslationMap m{ {"PLAIN_JP", "plain EN"} };
-    EXPECT_EQ(LookupWithStrippedPrefix(m, "OTHER_JP"), nullptr);
-}
-
-TEST(FallbackLookup, AnnotationPrefixedKeyFallsBackToStrippedVariant_Regression) {
-    // Field bug: TSV stored "男心を鷲掴…" (no ※) but engine sends
-    // "※男心を鷲掴…". Literal find() missed → JP rendered raw.
-    TranslationMap m{ {kKanjiTei + "FOO", "the-translation"} };
-    auto* en = LookupWithStrippedPrefix(m, kAnnoMark + kKanjiTei + "FOO");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "the-translation");
-}
-
-TEST(FallbackLookup, AsciiLetterPrefixedKeyFallsBackToStrippedVariant_Regression) {
-    // Field bug: line "A定食は三時間目…" rendered as raw JP because
-    // strip_control_prefix dropped the leading 'A' at extract time, so
-    // the TSV key was "定食は三時間目…". The engine still emits the
-    // un-stripped form. The walk-past-non-kept fallback recovers it.
-    TranslationMap m{ {kKanjiTei + "FOO", "the-EN"} };
-    auto* en = LookupWithStrippedPrefix(m, std::string("A") + kKanjiTei + "FOO");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "the-EN");
-}
-
-TEST(FallbackLookup, FullwidthLetterPrefixedKeyFallsBackToStrippedVariant) {
-    // Same class as ASCII A, but the leading char is a 2-byte CP932
-    // fullwidth Ａ (0x82 0x60). Walk must advance by 2 bytes, not 1.
-    TranslationMap m{ {kKanjiTei + "FOO", "the-EN"} };
-    auto* en = LookupWithStrippedPrefix(m, kFullwidthA + kKanjiTei + "FOO");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "the-EN");
-}
-
-TEST(FallbackLookup, MultipleNonKeptCharsAtFrontAreAllStripped) {
-    // Engine sends "AB" + JP. The walk should skip BOTH leading ASCII
-    // bytes before finding the kept-char start at position 2.
-    TranslationMap m{ {kKanjiTei + "FOO", "the-EN"} };
-    auto* en = LookupWithStrippedPrefix(m, std::string("AB") + kKanjiTei + "FOO");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "the-EN");
-}
-
-TEST(FallbackLookup, LiteralBeatsStrippedWhenBothPresent) {
-    // If a TSV key happens to literally start with ※ AND a separate
-    // stripped variant also exists, the literal-key lookup must win.
-    // Keeps stripping safe — never overrides correct entries.
-    TranslationMap m{
-        {kAnnoMark + kKanjiTei + "X", "decorated value"},
-        {kKanjiTei + "X",              "stripped value"},
+    const TranslationMap map{
+        {"PLAIN_JP", "plain EN"},
+        {base_key, "stripped-hit"},
+        {literal_decorated, "literal-decorated-wins"},
+        {stripped_of_lit, "stripped-should-lose"},
     };
-    auto* en = LookupWithStrippedPrefix(m, kAnnoMark + kKanjiTei + "X");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "decorated value");
+
+    struct HitCase {
+        const char* label;
+        std::string query;
+        const char* expected;
+    };
+    const HitCase kHits[] = {
+        {"literal_plain", "PLAIN_JP", "plain EN"},
+        {"literal_beats_stripped", literal_decorated, "literal-decorated-wins"},
+        {"cp932_annotation_prefix", std::string(kAnnoMark) + base_key, "stripped-hit"},
+        {"ascii_letter_prefix", std::string("A") + base_key, "stripped-hit"},
+        {"cp932_fullwidth_letter_prefix", std::string(kFullwidthA) + base_key, "stripped-hit"},
+        {"multi_char_non_kept_prefix",
+         std::string("AB") + kAnnoMark + base_key,
+         "stripped-hit"},
+        {"exact_16_byte_skip_cap", std::string(16u, 'A') + base_key, "stripped-hit"},
+    };
+    for (const auto& tc : kHits) {
+        SCOPED_TRACE(tc.label);
+        const std::string* en = LookupWithStrippedPrefix(map, tc.query);
+        ASSERT_NE(en, nullptr);
+        EXPECT_EQ(*en, tc.expected);
+    }
+
+    // 17 non-kept bytes exceed the 16-byte skip cap and must miss.
+    EXPECT_EQ(LookupWithStrippedPrefix(map, std::string(17u, 'A') + base_key), nullptr);
 }
 
-TEST(FallbackLookup, LeadingBracketIsKeptNotStripped) {
-    // 「 (0x81 0x75) is in the extractor's kept set — quoted dialogue
-    // keeps its leading bracket. So the literal lookup is final; no
-    // strip-and-retry, no false hit on the inner JP.
-    TranslationMap m{ {kKanjiTei + "X", "should-not-leak"} };
-    auto* en = LookupWithStrippedPrefix(m, kBracketL + kKanjiTei + "X");
-    EXPECT_EQ(en, nullptr);
+TEST(FallbackLookup, PreservesKeptOpenersAndRejectsMalformedOrMissingKeys) {
+    const std::string base_key = std::string(kKanjiTei) + "X";
+    const TranslationMap map{
+        {"", "empty-must-not-leak-on-bare-decorator"},
+        {"X", "x-en"},
+        {base_key, "should-not-leak"},
+    };
+
+    struct MissCase {
+        const char* label;
+        std::string query;
+    };
+    const MissCase kMisses[] = {
+        {"unknown_key", "OTHER_JP"},
+        {"kept_leading_bracket", std::string(kBracketL) + base_key},
+        {"kept_leading_hiragana", std::string(kHiraganaA) + base_key},
+        {"non_lead_sign_bit_0x80", std::string("\x80", 1u) + base_key},
+        {"bare_decorator_no_payload", std::string(kAnnoMark)},
+        {"truncated_trailing_cp932_lead", std::string("\x81", 1u)},
+        {"single_unmapped_ascii", "Z"},
+    };
+    for (const auto& tc : kMisses) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(LookupWithStrippedPrefix(map, tc.query), nullptr);
+    }
+
+    // Verify single-byte literal key still resolves when actually present.
+    const std::string* single_hit = LookupWithStrippedPrefix(map, "X");
+    ASSERT_NE(single_hit, nullptr);
+    EXPECT_EQ(*single_hit, "x-en");
 }
 
-TEST(FallbackLookup, LeadingHiraganaIsKeptNotStripped) {
-    // あ (0x82 0xA0) is hiragana → kept. Literal miss is final.
-    TranslationMap m{ {kKanjiTei + "X", "should-not-leak"} };
-    auto* en = LookupWithStrippedPrefix(m, kHiraganaA + kKanjiTei + "X");
-    EXPECT_EQ(en, nullptr);
-}
+TEST(FallbackLookup, TrimsUnboundedCp932WhitespaceWithoutBreakingControlTokensOrTrailBytes) {
+    const std::string base_key = std::string(kKanjiTei) + "A";
+    const std::string pct_n_key = "%N" + base_key;
+    const std::string trail_81_at = std::string(kKanjiSei) + "@";
 
-TEST(FallbackLookup, BareDecoratorByteIsNotStripped) {
-    // jp == just the 2-byte decorator (no payload). Walk reaches end of
-    // string with i == 2, so the substr would be empty — we don't search.
-    TranslationMap m{ {"", "should not surface"} };
-    EXPECT_EQ(LookupWithStrippedPrefix(m, kAnnoMark), nullptr);
-}
+    const TranslationMap map{
+        {"", "empty-must-not-leak"},
+        {base_key, "base-hit"},
+        {pct_n_key, "%Npreserved-hit"},
+        {std::string("\x90", 1u), "corrupted-trail-must-not-hit"},
+    };
 
-TEST(FallbackLookup, KeyShorterThanPrefixIsNotMatched) {
-    // jp is 1 ASCII byte. Walk skips it (non-kept), reaches end → no
-    // retry. Just literal miss → null.
-    TranslationMap m{ {"X", "x-en"} };
-    EXPECT_EQ(LookupWithStrippedPrefix(m, "Z"), nullptr);
-    auto* en = LookupWithStrippedPrefix(m, "X");
-    ASSERT_NE(en, nullptr);
-    EXPECT_EQ(*en, "x-en");
-}
+    constexpr int kExcessFullwidthSpaceCount = 20;
+    std::string forty_byte_pad;
+    for (int i = 0; i < kExcessFullwidthSpaceCount; ++i) {
+        forty_byte_pad += kFullwidthSpace;
+    }
 
-TEST(FallbackLookup, SeededCaseFailureCardsBeatStrippedTsvFallback_Regression) {
-    // In translations.tsv, strip_control_prefix stripped leading "ＣＡＳＥ"
-    // so the TSV key became "　１　失敗" -> "1 - Failure". Seeding the full
-    // unstripped CP932 key must make LookupWithStrippedPrefix return
-    // "CASE 1 - Failure" while leaving the stripped TSV key intact.
-    const std::string stripped_key = translator_logic::Utf8ToCp932("　１　失敗");
-    const std::string full_key     = translator_logic::Utf8ToCp932("ＣＡＳＥ　１　失敗");
+    struct HitCase {
+        const char* label;
+        std::string query;
+        const char* expected;
+    };
+    const HitCase kHits[] = {
+        {"unbounded_40b_leading_fullwidth_spaces", forty_byte_pad + base_key, "base-hit"},
+        {"trailing_fullwidth_and_ascii_spaces",
+         base_key + kFullwidthSpace + " \t",
+         "base-hit"},
+        {"leading_fullwidth_space_before_pct_n_preserves_token",
+         std::string(kFullwidthSpace) + pct_n_key,
+         "%Npreserved-hit"},
+        {"leading_fullwidth_space_plus_decorator_fallback",
+         std::string(kFullwidthSpace) + kAnnoMark + base_key,
+         "base-hit"},
+    };
+    for (const auto& tc : kHits) {
+        SCOPED_TRACE(tc.label);
+        const std::string* en = LookupWithStrippedPrefix(map, tc.query);
+        ASSERT_NE(en, nullptr);
+        EXPECT_EQ(*en, tc.expected);
+    }
 
-    TranslationMap m{ {stripped_key, "1 - Failure"} };
-    ASSERT_GT(translator_logic::SeedScriptMenuTranslations(m), 0);
-
-    const std::string* hit = LookupWithStrippedPrefix(m, full_key);
-    ASSERT_NE(hit, nullptr);
-    EXPECT_EQ(*hit, "CASE 1 - Failure");
-    EXPECT_EQ(m.at(stripped_key), "1 - Failure");
-}
-
-TEST(FallbackLookup, SeededNumericAndAsciiPrefixedLinesPreserveSemanticPrefix) {
-    const std::string stripped_water = translator_logic::Utf8ToCp932("リットルの天然水。");
-    const std::string full_water     = translator_logic::Utf8ToCp932("２リットルの天然水。");
-    const std::string full_meal_a    = translator_logic::Utf8ToCp932(
-        "Ａ定食は三時間目には売り切れるから、確実に食べたい時は一時間目の終わりと同時に食堂に赴くことになる。");
-
-    TranslationMap m{ {stripped_water, "A liter of mineral water."} };
-    translator_logic::SeedScriptMenuTranslations(m);
-
-    const std::string* water_hit = LookupWithStrippedPrefix(m, full_water);
-    ASSERT_NE(water_hit, nullptr);
-    EXPECT_EQ(*water_hit, "Two liters of mineral water.");
-
-    const std::string* meal_hit = LookupWithStrippedPrefix(m, full_meal_a);
-    ASSERT_NE(meal_hit, nullptr);
-    EXPECT_NE(meal_hit->find("Set meal A"), std::string::npos);
-}
-
-TEST(FallbackLookup, SeedScriptMenuTranslationsDoesNotOverwriteExistingEntries) {
-    const std::string key = translator_logic::Utf8ToCp932("本編スタート");
-    TranslationMap m{ {key, "User Custom Start"} };
-    translator_logic::SeedScriptMenuTranslations(m);
-
-    const std::string* hit = LookupWithStrippedPrefix(m, key);
-    ASSERT_NE(hit, nullptr);
-    EXPECT_EQ(*hit, "User Custom Start");
+    // Pure whitespace must never resolve to "", and a 2-byte CP932 glyph ending
+    // in trail byte 0x81 followed by '@' (0x40) must not be trimmed as \u3000.
+    EXPECT_EQ(LookupWithStrippedPrefix(map, std::string(kFullwidthSpace) + kFullwidthSpace),
+              nullptr);
+    EXPECT_EQ(LookupWithStrippedPrefix(map, "   \t\r\n"), nullptr);
+    EXPECT_EQ(LookupWithStrippedPrefix(map, trail_81_at), nullptr);
 }

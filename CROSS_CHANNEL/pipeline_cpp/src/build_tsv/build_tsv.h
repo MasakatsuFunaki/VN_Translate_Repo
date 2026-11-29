@@ -14,12 +14,20 @@
 // archive rewriting and no byte-budget ceiling on the English.
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace crc::build_tsv {
 
 // ORDER IS LOAD-BEARING: backslash first, or every later escape doubles.
 std::string esc(const std::string& s);
+
+// Deterministically normalize a Japanese-punctuation / fullwidth-ASCII /
+// symbol-only line (containing zero hiragana, katakana, or kanji) into
+// printable 7-bit ASCII while preserving engine tokens (`%N`, `$&`).
+// Returns std::nullopt when `jp` contains real kana/kanji, private-use or
+// unmappable codepoints, control characters, or yields empty/unchanged text.
+std::optional<std::string> normalize_symbol_line_to_ascii(const std::string& jp);
 
 // out_tsv is written with bare LF row separators -- the one text artefact in
 // the pipeline that is NOT CRLF, because a real CR inside a field is carried
