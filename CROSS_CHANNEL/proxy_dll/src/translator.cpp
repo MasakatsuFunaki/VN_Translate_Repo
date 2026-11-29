@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -153,13 +154,13 @@ constexpr BYTE  CHOICE_STOLEN[CHOICE_STOLEN_LEN] = { 0xA1, 0x78, 0x2B, 0xD9, 0x0
 // first line only, then restore the full wrapped string for the character loop.
 constexpr DWORD  NARR_A0E0_RVA  = 0x8A0E0;   // Ghidra VA 0x0089a0e0, base 0x00810000
 
-// piVar10 base — runtime VA of the render-state array (piVar10 in Ghidra decompilation).
-// Derived at hook-install time from g_textPtrGlobal using the Ghidra-space delta.
-//   Ghidra VA of DAT_06d92b78 (text-ptr global) : 0x06D92B78
-//   Ghidra VA of DAT_06d922D0 (piVar10[0])       : 0x06D922D0
-//   delta = g_textPtrGlobal - 0x06D92B78
-//   g_piVar10Base = 0x06D922D0 + delta
-static DWORD g_piVar10Base        = 0;
+// Runtime VAs for dialogue/narration render state (0x06D922D0), speaker
+// nameplate render state (sub_opcode 0x0D, 0x06D92298), and speaker nameplate
+// rect (0x06D9224C), derived from g_textPtrGlobal and cross-verified via
+// bytecode_hooks::ValidateNarrSpeakerAnchors().
+static DWORD g_piVar10Base         = 0;
+static DWORD g_speakerStateBase    = 0;
+static DWORD g_speakerRectBase     = 0;
 static DWORD g_origCenteringCallVA = 0;   // runtime VA of FUN_0089a0e0
 static char* g_textWrapRestorePos  = nullptr;  // %N position to restore after centering
 static int   g_centeringCalls     = 0;
@@ -361,34 +362,83 @@ static void DoTextSubstitution() {
         g_renderSubs, jp_len, en.size(), en.c_str());
 }
 
-// Scale patch: write a smaller value to the engine's float scale factors
-// at piVar10 + 0x14 (X) and piVar10 + 0x18 (Y) before each render.  These
-// are stored as float (1.0f by default) and scale both the rendered glyph
-// size AND the per-character advance, so reducing them shrinks both the
-// text size and the wide CJK letter spacing in one knob.
-static constexpr float kRenderScale = 0.7f;  // 70% of original size
-
-static void TryScalePatch() {
-    // piVar10 is heap-allocated; its base differs per run depending on
-    // how much memory was committed before the engine allocated it (e.g.
-    // larger translations.tsv shifts the address).  Use the runtime-
-    // derived g_piVar10Base instead of hardcoded constants — those only
-    // worked by luck in early trial runs with small TSVs.
-    if (!g_piVar10Base) return;  // not derived yet (NARR-CENTER hook hasn't fired)
-    __try {
-        float* pX = reinterpret_cast<float*>(g_piVar10Base + 0x14);  // piVar10[+0x14]
-        float* pY = reinterpret_cast<float*>(g_piVar10Base + 0x18);  // piVar10[+0x18]
-        static int once = 0;
-        if (!once) {
-            Log("SCALE-PATCH: writing %.3f to [%p] and [%p] (was %.3f / %.3f)",
-                kRenderScale, pX, pY, *pX, *pY);
-            once = 1;
-        }
-        *pX = kRenderScale;
-        *pY = kRenderScale;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("SCALE-PATCH: AV");
+// SEH-guarded snapshot probe of FUN_0083bcc0, delegating anchor validation to
+// bytecode_hooks::ValidateNarrSpeakerAnchors().
+bool ProbeNarrSpeakerAnchors(const BYTE* nsite,
+                             DWORD textPtrGlobalVa,
+                             bytecode_hooks::NarrSpeakerAnchors& outAnchors) noexcept {
+    if (!nsite || textPtrGlobalVa == 0) {
+        return false;
     }
+    std::uint8_t snapshot[bytecode_hooks::kNarrSpeakerAnchorsMinBytes] = {};
+    __try {
+        std::memcpy(snapshot, nsite, sizeof(snapshot));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return bytecode_hooks::ValidateNarrSpeakerAnchors(
+        snapshot, sizeof(snapshot), static_cast<std::uint32_t>(textPtrGlobalVa), &outAnchors);
+}
+
+void TryPatchRenderScalePair(DWORD stateBase, const char* tag, bool& loggedOnce) noexcept {
+    if (stateBase == 0) {
+        return;
+    }
+    __try {
+        float* const pX = reinterpret_cast<float*>(
+            stateBase + bytecode_hooks::kRenderStateScaleXOffset);
+        float* const pY = reinterpret_cast<float*>(
+            stateBase + bytecode_hooks::kRenderStateScaleYOffset);
+        const float prevX = *pX;
+        const float prevY = *pY;
+        if (!bytecode_hooks::TryApplyRenderScale(pX, pY)) {
+            return;
+        }
+        if (!loggedOnce) {
+            Log("%s: writing %.3f to [%p] and [%p] (was %.3f / %.3f)",
+                tag, bytecode_hooks::kScaledTextRenderScale, pX, pY, prevX, prevY);
+            loggedOnce = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("%s: AV", tag);
+    }
+}
+
+void TryCenterSpeakerRectAt(DWORD rectBase, bool& loggedOnce) noexcept {
+    if (rectBase == 0) {
+        return;
+    }
+    __try {
+        auto* const rect =
+            reinterpret_cast<bytecode_hooks::EngineTextRect*>(rectBase);
+        if (!bytecode_hooks::TryCenterSpeakerRect(rect)) {
+            return;
+        }
+        if (!loggedOnce) {
+            Log("SPEAKER-RECT: centered top %d -> %d at [%p] (w=%d h=%d)",
+                bytecode_hooks::kDefaultSpeakerRectTop,
+                rect->top,
+                &rect->top,
+                rect->width,
+                rect->height);
+            loggedOnce = true;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("SPEAKER-RECT: AV");
+    }
+}
+
+// Scale patch: applies 0.7f scaling to both dialogue/narration (0x06D922D0)
+// and speaker nameplate (sub_opcode 0x0D, 0x06D92298) render states, and
+// vertically re-centers the 216x36 speaker rect (top 4 -> 9).
+void TryScalePatch() {
+    static bool dialogueScaleLogged = false;
+    static bool speakerScaleLogged = false;
+    static bool speakerRectLogged = false;
+
+    TryPatchRenderScalePair(g_piVar10Base, "SCALE-PATCH", dialogueScaleLogged);
+    TryPatchRenderScalePair(g_speakerStateBase, "SPEAKER-SCALE", speakerScaleLogged);
+    TryCenterSpeakerRectAt(g_speakerRectBase, speakerRectLogged);
 }
 
 // Choice-menu / UI font scale.  FUN_008360A0 / 00836500 / 00836AC0 / 00836EA0
@@ -623,6 +673,12 @@ extern "C" void __cdecl PatchScriptBuffer(BYTE* outBuf, BYTE* inPtr) {
     g_jpTooLong  += stats.too_long;
     Log("PATCH: applied %d in-place, skipped %d (EN too long for JP byte slot)",
         stats.hits, stats.too_long);
+
+    // Pre-apply dialogue and speaker scales once sn.bin unpacks so load-save /
+    // redraw (FUN_0083C210) renders scaled before the first FUN_0083BCC0 call.
+    // Skips cleanly and retries on render hooks if the engine has not yet
+    // initialized the render-state or rect structs.
+    TryScalePatch();
 }
 
 // CreateFontA hook — reduce font size to fit more text per line
@@ -1204,14 +1260,30 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
     // C_CenteringHook instead, which temporarily truncates the buffer at the first
     // %N so the engine centres only the first line's worth of text.
     if (g_textPtrGlobal) {
-        // Derive runtime piVar10 base from the text-ptr global we already know.
-        constexpr DWORD GHIDRA_TEXT_PTR = 0x06D92B78u;
-        constexpr DWORD GHIDRA_PIVAR10  = 0x06D922D0u;
-        DWORD delta = g_textPtrGlobal - GHIDRA_TEXT_PTR;
-        g_piVar10Base = GHIDRA_PIVAR10 + delta;
-        Log("NARR-CENTER: piVar10 base=%p", g_piVar10Base);
+        // Derive runtime render-state and speaker-rect VAs from g_textPtrGlobal
+        // and cross-verify the speaker globals against FUN_0083bcc0's relocated
+        // sub_opcode 0x0D instructions before enabling speaker patching.
+        const DWORD delta = g_textPtrGlobal - bytecode_hooks::kPreferredDialogueTextPtrVa;
+        g_piVar10Base = bytecode_hooks::kPreferredDialogueStateVa + delta;
+        Log("NARR-CENTER: piVar10 base=%p",
+            reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g_piVar10Base)));
 
-        BYTE* nsite = g_exeBase + NARR_RVA;
+        BYTE* const nsite = g_exeBase + NARR_RVA;
+        bytecode_hooks::NarrSpeakerAnchors speakerAnchors{};
+        if (ProbeNarrSpeakerAnchors(nsite, g_textPtrGlobal, speakerAnchors)) {
+            g_speakerStateBase = speakerAnchors.speaker_state_va;
+            g_speakerRectBase = speakerAnchors.speaker_rect_va;
+            Log("SPEAKER-SCALE: verified state=%p rect=%p from FUN_0083bcc0+%zu/+%zu",
+                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g_speakerStateBase)),
+                reinterpret_cast<const void*>(static_cast<std::uintptr_t>(g_speakerRectBase)),
+                bytecode_hooks::kNarrSpeakerStateMovOffset,
+                bytecode_hooks::kNarrSpeakerRectMovOffset);
+        } else {
+            Log("SPEAKER-SCALE: anchor mismatch at FUN_0083bcc0+%zu/+%zu — speaker scaling disabled",
+                bytecode_hooks::kNarrSpeakerStateMovOffset,
+                bytecode_hooks::kNarrSpeakerRectMovOffset);
+        }
+
         DWORD targetVA = (DWORD)(g_exeBase + NARR_A0E0_RVA);
         g_origCenteringCallVA = targetVA;
 

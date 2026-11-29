@@ -47,23 +47,6 @@ void AppendLe32(Bytes& out, std::uint32_t v) {
     out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
 }
 
-void AppendLe64(Bytes& out, std::uint64_t v) {
-    AppendLe32(out, static_cast<std::uint32_t>(v & 0xFFFFFFFFu));
-    AppendLe32(out, static_cast<std::uint32_t>((v >> 32) & 0xFFFFFFFFu));
-}
-
-std::uint32_t ReadBe32(const Bytes& b, std::size_t off) {
-    return (static_cast<std::uint32_t>(b[off]) << 24) |
-           (static_cast<std::uint32_t>(b[off + 1]) << 16) |
-           (static_cast<std::uint32_t>(b[off + 2]) << 8) |
-           static_cast<std::uint32_t>(b[off + 3]);
-}
-
-std::uint64_t ReadBe64(const Bytes& b, std::size_t off) {
-    return (static_cast<std::uint64_t>(ReadBe32(b, off)) << 32) |
-           static_cast<std::uint64_t>(ReadBe32(b, off + 4));
-}
-
 struct UtfColSpec {
     std::uint8_t type_flag = 0; // e.g. 0x52=u16, 0x54=u32, 0x56=u64, 0x5B=data
     std::string name;
@@ -270,28 +253,20 @@ Bytes BuildSyntheticSysCpk(const std::vector<Bytes>& outer_entries) {
 
 }  // namespace
 
-// --- MurmurHash2 ------------------------------------------------------------
+// MurmurHash2
 
-TEST(MenuPatchFormatMurmur, EmptyBufferMatchesCanonicalSeedZeroHash) {
-    const Bytes empty;
+TEST(MenuPatchFormatMurmur, MatchesHandComputedEmptySignBitBodyAndTailVectors) {
     EXPECT_EQ(menu_patch::ComputeMurmurHash2(nullptr, 0u), 0x00000000u);
-    EXPECT_EQ(menu_patch::ComputeMurmurHash2(empty), 0x00000000u);
-}
 
-TEST(MenuPatchFormatMurmur, MatchesHandComputedSignBitBodyAndTailVectors) {
     // Hand-computed from Austin Appleby's 32-bit MurmurHash2 specification
-    // (m = 0x5BD1E995, r = 24, h0 = len), covering tail lengths 1..3, full
-    // 4-byte body word, and sign-bit byte boundaries (0x00, 0x7F, 0x80, 0xFF):
-    //   {0x00}                   -> 0xE94E6EBD
-    //   {0x80}                   -> 0x9B891BB0 (catches signed char in tail case 1)
-    //   {0x7F, 0x80}             -> 0x14115A33 (catches signed char in tail case 2)
-    //   {0x00, 0x80, 0xFF}       -> 0x74C47957 (catches signed char in tail case 3)
-    //   {0x80, 0x7F, 0xFF, 0x80} -> 0xD47A921E (catches signed char in 4-byte word)
+    // (m = 0x5BD1E995, r = 24, h0 = len), covering empty, tail lengths 1..3,
+    // full 4-byte body word, and sign-bit byte boundaries (0x00, 0x7F, 0x80, 0xFF).
     struct Vector {
         Bytes input;
         std::uint32_t expected;
     };
     const Vector kVectors[] = {
+        {{},                        0x00000000u},
         {{0x00u},                   0xE94E6EBDu},
         {{0x80u},                   0x9B891BB0u},
         {{0x7Fu, 0x80u},            0x14115A33u},
@@ -305,7 +280,7 @@ TEST(MenuPatchFormatMurmur, MatchesHandComputedSignBitBodyAndTailVectors) {
     }
 }
 
-// --- Zero-Ring LZSS (RVA 0x45910) -------------------------------------------
+// Zero-Ring LZSS (RVA 0x45910)
 
 TEST(MenuPatchFormatLzss, DecompressesHandCraftedZeroRingWireStream) {
     // Uncompressed target (10 bytes): \0\0\0\0ABCABC
@@ -372,7 +347,7 @@ TEST(MenuPatchFormatLzss, RoundTripsEmptyZerosRleAndWrapAround4KiBWindow) {
     EXPECT_EQ(round_trip, original);
 }
 
-// --- Inner .pak Container ---------------------------------------------------
+// Inner .pak container
 
 TEST(MenuPatchFormatPak, ParsesAndRebuildsPakWithModifiedSubEntry) {
     const Bytes sub0 = {'x', 't', 'x', 0, 1, 2, 3, 4};
@@ -438,7 +413,7 @@ TEST(MenuPatchFormatPak, RejectsCorruptPakDirectoryAndOutOfRangeReplacement) {
         valid_pak, {{5u, Bytes{4, 5, 6}}}, out));
 }
 
-// --- Criware CPK + End-to-End CCMP v1 Keyless XOR-Delta Codec ---------------
+// Criware CPK + end-to-end CCMP v1 keyless XOR-delta codec
 
 TEST(MenuPatchFormatCpkAndPackage, IdentityRebuildPreservesSyntheticSysCpkByteForByte) {
     Bytes big_entry(70000u, 0x33u);

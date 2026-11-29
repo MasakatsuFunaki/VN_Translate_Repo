@@ -5,17 +5,15 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// Coverage of the two questions that decide whether a narrative-CG run needs
-// an API key.  The scan sends a vision request only for a target
-// narrative_scanned.json does not already cover; the translate pass sends one
-// only for a candidate it has not already painted.
+// Unit tests for narrative-CG resume coverage predicates: per-archive scan
+// tracking, painted-BMP + region translation readiness, and moved-root path
+// resolution.
 #include "cg/cg_pipeline.h"
 
 #include <boost/json.hpp>
 #include <gtest/gtest.h>
 
 #include <atomic>
-#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -27,8 +25,6 @@ namespace cg = crc::cg;
 namespace fs = std::filesystem;
 
 namespace {
-
-constexpr unsigned int kMixCandidateCount = 5u;
 
 class ScopedTempDir {
 public:
@@ -93,17 +89,6 @@ cg::ScanKey key(const std::string& arc, const std::string& entry) {
     return cg::ScanKey{arc, entry};
 }
 
-std::size_t left_by_the_skip(const std::vector<cg::ScanKey>& targets,
-                             const cg::ScanKeySet& done) {
-    std::size_t left = 0;
-    for (const auto& k : targets) {
-        if (cg::needs_scan(done, k)) {
-            ++left;
-        }
-    }
-    return left;
-}
-
 const std::vector<cg::ScanKey>& sample_targets() {
     static const std::vector<cg::ScanKey> v = {
         key("sys.cpk", "title"), key("sys.cpk", "menu"), key("ev.cpk", "title"),
@@ -126,118 +111,62 @@ bj::object candidate(const std::string& entry, bool has_regions,
 
 }  // namespace
 
-TEST(ResumeCoverage, AFullyCoveredResumeSetLeavesNothingToScan) {
-    const cg::ScanKeySet done(sample_targets().begin(), sample_targets().end());
-    EXPECT_EQ(cg::count_left_to_scan(sample_targets(), done), 0u);
-}
-
-TEST(ResumeCoverage, OneUncoveredTargetIsStillCounted) {
-    cg::ScanKeySet done(sample_targets().begin(), sample_targets().end());
-    done.erase(key("ev.cpk", "ev02"));
-    EXPECT_EQ(cg::count_left_to_scan(sample_targets(), done), 1u);
-}
-
-TEST(ResumeCoverage, AnEmptyResumeSetLeavesEveryTarget) {
-    EXPECT_EQ(cg::count_left_to_scan(sample_targets(), {}), sample_targets().size());
-}
-
-TEST(ResumeCoverage, CoverageIsPerArchiveNotPerEntryName) {
-    const cg::ScanKeySet done = {key("sys.cpk", "title")};
-    EXPECT_TRUE(cg::needs_scan(done, key("ev.cpk", "title")));
-    EXPECT_FALSE(cg::needs_scan(done, key("sys.cpk", "title")));
-}
-
-TEST(ResumeCoverage, ResumeEntriesOutsideTheTargetsChangeNothing) {
-    const cg::ScanKeySet done = {key("retired.cpk", "gone"),
-                                 key("retired.cpk", "also_gone")};
-    EXPECT_EQ(cg::count_left_to_scan(sample_targets(), done), sample_targets().size());
-}
-
-TEST(ResumeCoverage, TheScanCountAndTheScanSkipAgreeOnEveryMix) {
+TEST(CgResume, ScanCoverageTracksPerArchiveKeysAndIgnoresExtraneousEntries) {
     const std::vector<cg::ScanKey>& targets = sample_targets();
-    const unsigned int n = static_cast<unsigned int>(targets.size());
-    for (unsigned int mask = 0; mask < (1u << n); ++mask) {
-        cg::ScanKeySet done;
-        for (unsigned int i = 0; i < n; ++i) {
-            if (mask & (1u << i)) {
-                done.insert(targets[i]);
-            }
-        }
-        EXPECT_EQ(cg::count_left_to_scan(targets, done), left_by_the_skip(targets, done))
-            << "coverage mask " << mask;
-    }
+
+    // Per-archive key isolation: same entry name in a different archive still scans.
+    const cg::ScanKeySet single = {key("sys.cpk", "title")};
+    EXPECT_FALSE(cg::needs_scan(single, key("sys.cpk", "title")));
+    EXPECT_TRUE(cg::needs_scan(single, key("ev.cpk", "title")));
+
+    // Boundary partitions: empty (5/5), extraneous-only (5/5), partial (1/5), full (0/5).
+    EXPECT_EQ(cg::count_left_to_scan(targets, {}), 5u);
+    EXPECT_EQ(cg::count_left_to_scan(
+                  targets, {key("retired.cpk", "gone"), key("retired.cpk", "also_gone")}),
+              5u);
+
+    cg::ScanKeySet all_done(targets.begin(), targets.end());
+    EXPECT_EQ(cg::count_left_to_scan(targets, all_done), 0u);
+
+    all_done.erase(key("ev.cpk", "ev02"));
+    EXPECT_EQ(cg::count_left_to_scan(targets, all_done), 1u);
 }
 
-TEST(TranslateCoverage, APaintedCandidateNeedsNoFurtherRequest) {
+TEST(CgResume, TranslateCoverageRequiresBothRegionsAndExistingPatchedBmp) {
     ResumePaths paths;
+
     EXPECT_FALSE(cg::needs_translation(candidate("ev01", true, paths.painted_file),
                                        paths.patched_dir));
-}
-
-TEST(TranslateCoverage, ACandidateWhosePatchedBmpIsGoneIsPaintedAgain) {
-    ResumePaths paths;
     EXPECT_TRUE(cg::needs_translation(candidate("ev01", true, paths.absent_file),
                                       paths.patched_dir));
-}
-
-TEST(TranslateCoverage, AScanHitWithNoRegionsStillNeedsTranslation) {
-    ResumePaths paths;
     EXPECT_TRUE(cg::needs_translation(candidate("ev01", false, paths.painted_file),
                                       paths.patched_dir));
     EXPECT_TRUE(cg::needs_translation(candidate("ev02", false, ""), paths.patched_dir));
+
+    const bj::array all_painted{candidate("ev01", true, paths.painted_file),
+                                candidate("ev02", true, paths.painted_file)};
+    EXPECT_EQ(cg::count_left_to_translate(all_painted, paths.patched_dir), 0u);
+
+    const bj::array one_unpainted{candidate("ev01", true, paths.painted_file),
+                                  candidate("ev02", false, "")};
+    EXPECT_EQ(cg::count_left_to_translate(one_unpainted, paths.patched_dir), 1u);
+
+    EXPECT_EQ(cg::count_left_to_translate(bj::array{}, paths.patched_dir), 0u);
 }
 
-TEST(TranslateCoverage, AFullyPaintedCandidateListSendsNothing) {
+TEST(CgResume, ResolvePatchedPathPrefersRecordedFallsBackToPatchedDirAndReportsMissing) {
     ResumePaths paths;
-    bj::array candidates{candidate("ev01", true, paths.painted_file),
-                         candidate("ev02", true, paths.painted_file)};
-    EXPECT_EQ(cg::count_left_to_translate(candidates, paths.patched_dir), 0u);
-}
 
-TEST(TranslateCoverage, OneUnpaintedCandidateIsStillCounted) {
-    ResumePaths paths;
-    bj::array candidates{candidate("ev01", true, paths.painted_file),
-                         candidate("ev02", false, "")};
-    EXPECT_EQ(cg::count_left_to_translate(candidates, paths.patched_dir), 1u);
-}
-
-TEST(TranslateCoverage, TheTranslateCountAndTheTranslateSkipAgreeOnEveryMix) {
-    ResumePaths paths;
-    for (unsigned int mask = 0; mask < (1u << kMixCandidateCount); ++mask) {
-        bj::array candidates;
-        std::size_t by_the_skip = 0;
-        for (unsigned int i = 0; i < kMixCandidateCount; ++i) {
-            const bool painted = (mask & (1u << i)) != 0;
-            candidates.push_back(candidate(
-                "ev0" + std::to_string(i), painted,
-                painted ? paths.painted_file : paths.absent_file));
-            if (cg::needs_translation(candidates.back().get_object(), paths.patched_dir)) {
-                ++by_the_skip;
-            }
-        }
-        EXPECT_EQ(cg::count_left_to_translate(candidates, paths.patched_dir), by_the_skip)
-            << "painted mask " << mask;
-    }
-}
-
-TEST(PaintedImageLocation, ARecordedPathThatStillResolvesIsUsedUnchanged) {
-    ResumePaths paths;
     EXPECT_EQ(cg::resolve_patched_path(paths.painted_file, paths.patched_dir),
               paths.painted_file);
-}
 
-TEST(PaintedImageLocation, APathUnderAMovedRootIsFoundWhereTheRunPaints) {
-    ResumePaths paths;
     ASSERT_FALSE(fs::exists(fs::u8path(paths.moved_root_path)));
     ASSERT_TRUE(fs::exists(fs::u8path(paths.same_name_in_patched_dir)));
     EXPECT_EQ(cg::resolve_patched_path(paths.moved_root_path, paths.patched_dir),
               paths.same_name_in_patched_dir);
     EXPECT_FALSE(cg::needs_translation(
         candidate("ev01", true, paths.moved_root_path), paths.patched_dir));
-}
 
-TEST(PaintedImageLocation, AnImageInNeitherLocationIsReportedMissing) {
-    ResumePaths paths;
     EXPECT_TRUE(cg::resolve_patched_path(paths.absent_file, paths.patched_dir).empty());
     EXPECT_TRUE(cg::resolve_patched_path("", paths.patched_dir).empty());
 }

@@ -36,6 +36,12 @@ constexpr std::uint8_t kOp86BodyAnchor[kOp86BodyAnchorLen] = {
 constexpr std::uint8_t kMovEdiFromImm32Prefix[2] = {0x8Bu, 0x3Du};
 constexpr std::uint8_t kMovImm32FromEdiPrefix[2] = {0x89u, 0x3Du};
 
+constexpr std::uint8_t kOpMovEsiImm32             = 0xBEu;
+constexpr std::size_t  kNarrSpeakerStateImmOffset = kNarrSpeakerStateMovOffset + 1u;
+constexpr std::uint8_t kMovEbpM8Imm32Prefix[3]    = {0xC7u, 0x45u, 0xF8u};
+constexpr std::size_t  kNarrSpeakerRectImmOffset  =
+    kNarrSpeakerRectMovOffset + sizeof(kMovEbpM8Imm32Prefix);
+
 constexpr std::size_t kTrampolinePageBytes = 256u;
 constexpr std::size_t kPostTrampOffset     = 64u;
 constexpr std::size_t kMaxOp86SourceBytes  = 1024u;
@@ -215,6 +221,83 @@ bool ValidateOp86HandlerBytes(const std::uint8_t* fn_bytes,
     if (out_text_ptr_global_va) {
         *out_text_ptr_global_va = pre_global_va;
     }
+    return true;
+}
+
+bool ValidateNarrSpeakerAnchors(const std::uint8_t* fn_bytes,
+                                std::size_t avail_bytes,
+                                std::uint32_t expected_text_ptr_global_va,
+                                NarrSpeakerAnchors* out_anchors) noexcept {
+    if (!fn_bytes || avail_bytes < kNarrSpeakerAnchorsMinBytes ||
+        expected_text_ptr_global_va == 0u) {
+        return false;
+    }
+    if (fn_bytes[kNarrSpeakerStateMovOffset] != kOpMovEsiImm32) {
+        return false;
+    }
+    if (std::memcmp(fn_bytes + kNarrSpeakerRectMovOffset,
+                    kMovEbpM8Imm32Prefix,
+                    sizeof(kMovEbpM8Imm32Prefix)) != 0) {
+        return false;
+    }
+
+    const std::uint32_t delta =
+        expected_text_ptr_global_va - kPreferredDialogueTextPtrVa;
+    const std::uint32_t expected_state_va = kPreferredSpeakerStateVa + delta;
+    const std::uint32_t expected_rect_va  = kPreferredSpeakerRectVa + delta;
+    if (expected_state_va == 0u || expected_rect_va == 0u) {
+        return false;
+    }
+
+    std::uint32_t actual_state_va = 0u;
+    std::uint32_t actual_rect_va  = 0u;
+    std::memcpy(&actual_state_va,
+                fn_bytes + kNarrSpeakerStateImmOffset,
+                sizeof(actual_state_va));
+    std::memcpy(&actual_rect_va,
+                fn_bytes + kNarrSpeakerRectImmOffset,
+                sizeof(actual_rect_va));
+    if (actual_state_va != expected_state_va ||
+        actual_rect_va != expected_rect_va) {
+        return false;
+    }
+
+    if (out_anchors) {
+        out_anchors->speaker_state_va = actual_state_va;
+        out_anchors->speaker_rect_va  = actual_rect_va;
+    }
+    return true;
+}
+
+bool IsValidEngineRenderScale(float scale) noexcept {
+    return scale >= kMinValidEngineScale && scale <= kMaxValidEngineScale;
+}
+
+bool TryApplyRenderScale(float* scale_x,
+                         float* scale_y,
+                         float target_scale) noexcept {
+    if (!scale_x || !scale_y || !IsValidEngineRenderScale(target_scale)) {
+        return false;
+    }
+    if (!IsValidEngineRenderScale(*scale_x) ||
+        !IsValidEngineRenderScale(*scale_y)) {
+        return false;
+    }
+    *scale_x = target_scale;
+    *scale_y = target_scale;
+    return true;
+}
+
+bool TryCenterSpeakerRect(EngineTextRect* rect) noexcept {
+    if (!rect) {
+        return false;
+    }
+    if (rect->width != kDefaultSpeakerRectWidth ||
+        rect->height != kDefaultSpeakerRectHeight ||
+        rect->top != kDefaultSpeakerRectTop) {
+        return false;
+    }
+    rect->top = kScaledSpeakerRectTop;
     return true;
 }
 

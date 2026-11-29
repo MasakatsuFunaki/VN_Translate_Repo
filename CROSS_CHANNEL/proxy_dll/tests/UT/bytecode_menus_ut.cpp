@@ -5,11 +5,13 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// UT — sn.bin bytecode menu/choice/backlog logic & op 0x86 signature contracts:
+// UT — sn.bin bytecode menu/choice/backlog logic & hook anchor contracts:
 //   * translator_logic::SeedScriptMenuTranslations
 //   * translator_logic::BuildChoiceBuffer
 //   * translator_logic::FormatBacklogSlotText
 //   * bytecode_hooks::ValidateOp86HandlerBytes
+//   * bytecode_hooks::ValidateNarrSpeakerAnchors
+//   * bytecode_hooks::IsValidEngineRenderScale / TryApplyRenderScale / TryCenterSpeakerRect
 
 #include "bytecode_hooks.h"
 #include "translator_logic.h"
@@ -20,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -132,9 +135,7 @@ void AddRelocDelta(std::uint8_t* p, std::uint32_t delta) {
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
 // SeedScriptMenuTranslations contracts
-// ---------------------------------------------------------------------------
 
 TEST(SeedScriptMenuTranslations, IdempotentInsertPreservesExistingTsvAndWinsOverStrippedFallback) {
     TranslationMap fresh;
@@ -171,28 +172,25 @@ TEST(SeedScriptMenuTranslations, IdempotentInsertPreservesExistingTsvAndWinsOver
     EXPECT_EQ(*stripped_hit, "It's a breakup crisis.");
 }
 
-// ---------------------------------------------------------------------------
 // BuildChoiceBuffer contracts
-// ---------------------------------------------------------------------------
 
-TEST(BuildChoiceBuffer, TranslatesScript0MenuPreservingHeaderAndOptionMetadata) {
-    TranslationMap m;
-    SeedScriptMenuTranslations(m);
-
-    const std::vector<RawChoiceOption> src_opts = {
-        {{{0x00, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x4E, 0x04, 0x00, 0x00}},
-         Utf8ToCp932("本編スタート")},
-        {{{0x01, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x05, 0x00, 0x00}},
-         Utf8ToCp932("ファイル別実行")},
-        {{{0x02, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x50, 0x59, 0x01, 0x00}},
-         Utf8ToCp932("アナザーを始める")},
-        {{{0x03, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xA8, 0x04, 0x00, 0x00}},
-         Utf8ToCp932("ＸＢＯＸシナリオを始める")},
-        {{{0x04, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x76, 0x74, 0x01, 0x00}},
-         Utf8ToCp932("その他シナリオ／実験場")},
+TEST(BuildChoiceBuffer, TranslatesMultiOptionRecordPreservingHeaderAndMetadata) {
+    const std::string jp_opt0 = Utf8ToCp932("選択Ａ");
+    const std::string jp_opt1 = Utf8ToCp932("長い選択肢のテキスト");
+    const std::string jp_opt2 = Utf8ToCp932("移動");
+    const TranslationMap m{
+        {jp_opt0, "Go"},
+        {jp_opt1, "Pick the longer translated option text"},
+        {jp_opt2, "Move"},
     };
 
-    const std::vector<unsigned char> in_buf = EncodeChoiceRecord(5, 0, src_opts);
+    const std::vector<RawChoiceOption> src_opts = {
+        {{{0x00, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x4E, 0x04, 0x00, 0x00}}, jp_opt0},
+        {{{0x01, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0xC0, 0x05, 0x00, 0x00}}, jp_opt1},
+        {{{0x02, 0x80, 0xFF, 0xFF, 0xFF, 0xFF, 0x50, 0x59, 0x01, 0x00}}, jp_opt2},
+    };
+
+    const std::vector<unsigned char> in_buf = EncodeChoiceRecord(3, 1, src_opts);
     std::vector<unsigned char> out_buf(1024, 0xCCu);
 
     const std::size_t consumed = BuildChoiceBuffer(
@@ -200,19 +198,17 @@ TEST(BuildChoiceBuffer, TranslatesScript0MenuPreservingHeaderAndOptionMetadata) 
     ASSERT_EQ(consumed, in_buf.size());
 
     const ParsedChoiceRecord parsed = DecodeChoiceRecord(out_buf.data(), out_buf.size());
-    ASSERT_EQ(parsed.options.size(), 5u);
+    ASSERT_EQ(parsed.options.size(), 3u);
     EXPECT_EQ(std::memcmp(parsed.header.data(), in_buf.data(), 6), 0);
     for (std::size_t i = 0; i < src_opts.size(); ++i) {
         EXPECT_EQ(parsed.options[i].preamble, src_opts[i].preamble);
     }
-    EXPECT_EQ(parsed.options[0].text, "Start Main Story");
-    EXPECT_EQ(parsed.options[1].text, "Run by Script File");
-    EXPECT_EQ(parsed.options[2].text, "Start Another Story");
-    EXPECT_EQ(parsed.options[3].text, "Start Xbox Scenario");
-    EXPECT_EQ(parsed.options[4].text, "Other Scenarios / Test Room");
+    EXPECT_EQ(parsed.options[0].text, "Go");
+    EXPECT_EQ(parsed.options[1].text, "Pick the longer translated option text");
+    EXPECT_EQ(parsed.options[2].text, "Move");
 }
 
-TEST(BuildChoiceBuffer, ScansSourceOptionsBeyond64BytesUpTo512Bytes_Regression) {
+TEST(BuildChoiceBuffer, ScansSourceOptionsUpTo512ByteLimit) {
     const std::string opt_511(511, 'A');
     const std::string opt_512(512, 'B');
     TranslationMap m{
@@ -290,16 +286,21 @@ TEST(BuildChoiceBuffer, ClampsOverlongTranslatedOptionAtWordBoundaryAndHard255Li
 TEST(BuildChoiceBuffer, ResolvesStrippedPrefixSpacePaddedAndTruncatedPrefixOptions) {
     const std::string stripped_jp = Utf8ToCp932("選択肢テスト");
     const std::string decorated_jp = Utf8ToCp932("※選択肢テスト");
+    const std::string padded_hit_jp = Utf8ToCp932("選択");
     const std::string unmapped_jp_padded = Utf8ToCp932("未翻訳選択肢") + "   ";
-    TranslationMap m{ {stripped_jp, "Decorated Choice Hit"} };
+    TranslationMap m{
+        {stripped_jp, "Decorated Choice Hit"},
+        {padded_hit_jp, "Trimmed JP Hit"},
+    };
 
     const std::vector<RawChoiceOption> opts = {
         {{{0x00, 0x80, 0, 0, 0xFF, 0xFF, 1, 0, 0, 0}}, decorated_jp},
-        {{{0x01, 0x80, 1, 0, 0xFF, 0xFF, 2, 0, 0, 0}}, "Check out the   "},
-        {{{0x02, 0x80, 2, 0, 0xFF, 0xFF, 3, 0, 0, 0}}, "Already Clean EN    "},
-        {{{0x03, 0x80, 3, 0, 0xFF, 0xFF, 4, 0, 0, 0}}, unmapped_jp_padded},
+        {{{0x01, 0x80, 1, 0, 0xFF, 0xFF, 2, 0, 0, 0}}, padded_hit_jp + "   "},
+        {{{0x02, 0x80, 2, 0, 0xFF, 0xFF, 3, 0, 0, 0}}, "Check out the   "},
+        {{{0x03, 0x80, 3, 0, 0xFF, 0xFF, 4, 0, 0, 0}}, "Already Clean EN    "},
+        {{{0x04, 0x80, 4, 0, 0xFF, 0xFF, 5, 0, 0, 0}}, unmapped_jp_padded},
     };
-    const std::vector<unsigned char> in_buf = EncodeChoiceRecord(4, 0, opts);
+    const std::vector<unsigned char> in_buf = EncodeChoiceRecord(5, 0, opts);
     std::vector<unsigned char> out_buf(1024, 0);
 
     const std::size_t consumed = BuildChoiceBuffer(
@@ -308,12 +309,13 @@ TEST(BuildChoiceBuffer, ResolvesStrippedPrefixSpacePaddedAndTruncatedPrefixOptio
     ASSERT_EQ(consumed, in_buf.size());
 
     const ParsedChoiceRecord parsed = DecodeChoiceRecord(out_buf.data(), out_buf.size());
-    ASSERT_EQ(parsed.options.size(), 4u);
+    ASSERT_EQ(parsed.options.size(), 5u);
     EXPECT_EQ(parsed.options[0].text, "Decorated Choice Hit");
-    EXPECT_EQ(parsed.options[1].text, "Check out the shrine on the hill");
-    EXPECT_EQ(parsed.options[2].text, "Already Clean EN");
+    EXPECT_EQ(parsed.options[1].text, "Trimmed JP Hit");
+    EXPECT_EQ(parsed.options[2].text, "Check out the shrine on the hill");
+    EXPECT_EQ(parsed.options[3].text, "Already Clean EN");
     // Unmapped Japanese bytes retain their original CP932 payload verbatim.
-    EXPECT_EQ(parsed.options[3].text, unmapped_jp_padded);
+    EXPECT_EQ(parsed.options[4].text, unmapped_jp_padded);
 }
 
 TEST(BuildChoiceBuffer, RejectsMalformedCountsUnterminatedInputAndSmallOutCapacity) {
@@ -345,9 +347,7 @@ TEST(BuildChoiceBuffer, RejectsMalformedCountsUnterminatedInputAndSmallOutCapaci
     EXPECT_EQ(BuildChoiceBuffer(valid.data(), valid.size(), out_buf.data(), 24, m), valid.size());
 }
 
-// ---------------------------------------------------------------------------
 // FormatBacklogSlotText & op 0x86 contracts
-// ---------------------------------------------------------------------------
 
 TEST(FormatBacklogSlotText, WrapsAtColumnSeamAndNormalizesParagraphDelimiters) {
     const std::string k9  = Utf8ToCp932("行９");
@@ -474,4 +474,213 @@ TEST(Op86SignatureValidation, ValidatesPreferredBaseAslrRebaseAndRejectsCorrupte
     EXPECT_FALSE(bytecode_hooks::ValidateOp86HandlerBytes(
         bad_anchor.data(), bad_anchor.size(), &sentinel_va));
     EXPECT_EQ(sentinel_va, 0xDEADBEEFu);
+}
+
+namespace {
+
+std::array<std::uint8_t, 159u> MakeNarrSpeakerAnchorBytes(
+    std::uint32_t speaker_state_va,
+    std::uint32_t speaker_rect_va) {
+    std::array<std::uint8_t, 159u> buf{};
+    buf.fill(0x90u);
+    // +0x69 (105): BE <imm32>        mov esi, speaker_state_va
+    buf[0x69u] = 0xBEu;
+    std::memcpy(buf.data() + 0x6Au, &speaker_state_va, sizeof(speaker_state_va));
+    // +0x98 (152): C7 45 F8 <imm32>  mov dword ptr [ebp - 8], speaker_rect_va
+    buf[0x98u] = 0xC7u;
+    buf[0x99u] = 0x45u;
+    buf[0x9Au] = 0xF8u;
+    std::memcpy(buf.data() + 0x9Bu, &speaker_rect_va, sizeof(speaker_rect_va));
+    return buf;
+}
+
+}  // namespace
+
+TEST(NarrSpeakerAnchors, ValidatesPreferredAndAslrRebasedAnchorsAndRejectsInvalidInputs) {
+    // Preferred ImageBase (0x00810000): text_ptr=0x06D92B78, state=0x06D92298, rect=0x06D9224C.
+    const auto preferred = MakeNarrSpeakerAnchorBytes(0x06D92298u, 0x06D9224Cu);
+    bytecode_hooks::NarrSpeakerAnchors anchors{};
+    ASSERT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        preferred.data(), preferred.size(), 0x06D92B78u, &anchors));
+    EXPECT_EQ(anchors.speaker_state_va, 0x06D92298u);
+    EXPECT_EQ(anchors.speaker_rect_va, 0x06D9224Cu);
+    EXPECT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        preferred.data(), preferred.size(), 0x06D92B78u, nullptr));
+
+    // Positive ASLR delta (+0x01350000) and negative delta (-0x00410000, packed base 0x00400000).
+    const auto rebased_hi = MakeNarrSpeakerAnchorBytes(0x080E2298u, 0x080E224Cu);
+    ASSERT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        rebased_hi.data(), rebased_hi.size(), 0x080E2B78u, &anchors));
+    EXPECT_EQ(anchors.speaker_state_va, 0x080E2298u);
+    EXPECT_EQ(anchors.speaker_rect_va, 0x080E224Cu);
+
+    const auto rebased_lo = MakeNarrSpeakerAnchorBytes(0x06982298u, 0x0698224Cu);
+    ASSERT_TRUE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+        rebased_lo.data(), rebased_lo.size(), 0x06982B78u, &anchors));
+    EXPECT_EQ(anchors.speaker_state_va, 0x06982298u);
+    EXPECT_EQ(anchors.speaker_rect_va, 0x0698224Cu);
+
+    // Invalid inputs must return false without mutating caller's output struct.
+    constexpr bytecode_hooks::NarrSpeakerAnchors kSentinel{0xDEADBEEFu, 0xCAFEBABEu};
+    auto check_rejected = [&](const char* label,
+                              const std::uint8_t* bytes,
+                              std::size_t len,
+                              std::uint32_t text_ptr_va) {
+        SCOPED_TRACE(label);
+        bytecode_hooks::NarrSpeakerAnchors out = kSentinel;
+        EXPECT_FALSE(bytecode_hooks::ValidateNarrSpeakerAnchors(
+            bytes, len, text_ptr_va, &out));
+        EXPECT_EQ(out.speaker_state_va, kSentinel.speaker_state_va);
+        EXPECT_EQ(out.speaker_rect_va, kSentinel.speaker_rect_va);
+    };
+
+    check_rejected("null_buffer", nullptr, preferred.size(), 0x06D92B78u);
+    check_rejected("truncated_at_158_bytes", preferred.data(), 158u, 0x06D92B78u);
+    check_rejected("zero_text_ptr_global", preferred.data(), preferred.size(), 0u);
+
+    // Even when operands match a synthetic delta yielding 0x00000000 for either VA,
+    // zero resolved addresses must be rejected.
+    const auto zero_state_va = MakeNarrSpeakerAnchorBytes(0x00000000u, 0xFFFFFFB4u);
+    check_rejected("resolved_zero_state_va", zero_state_va.data(), zero_state_va.size(), 0x000008E0u);
+    const auto zero_rect_va = MakeNarrSpeakerAnchorBytes(0x0000004Cu, 0x00000000u);
+    check_rejected("resolved_zero_rect_va", zero_rect_va.data(), zero_rect_va.size(), 0x0000092Cu);
+
+    auto bad_state_opcode = preferred;
+    bad_state_opcode[0x69u] = 0xBFu;
+    check_rejected("bad_mov_esi_opcode", bad_state_opcode.data(), bad_state_opcode.size(), 0x06D92B78u);
+
+    for (std::size_t off : {0x98u, 0x99u, 0x9Au}) {
+        auto bad_rect_prefix = preferred;
+        bad_rect_prefix[off] ^= 0xFFu;
+        check_rejected("bad_rect_mov_prefix", bad_rect_prefix.data(), bad_rect_prefix.size(), 0x06D92B78u);
+    }
+
+    const auto bad_state_imm = MakeNarrSpeakerAnchorBytes(0x06D9229Cu, 0x06D9224Cu);
+    check_rejected("mismatched_state_imm", bad_state_imm.data(), bad_state_imm.size(), 0x06D92B78u);
+
+    const auto bad_rect_imm = MakeNarrSpeakerAnchorBytes(0x06D92298u, 0x06D92250u);
+    check_rejected("mismatched_rect_imm", bad_rect_imm.data(), bad_rect_imm.size(), 0x06D92B78u);
+}
+
+TEST(SpeakerScaleAndRect, EnforcesValidScaleBoundariesAndIdempotentRectCentering) {
+    const float kNan = std::numeric_limits<float>::quiet_NaN();
+    const float kInf = std::numeric_limits<float>::infinity();
+
+    struct ScaleValidityCase {
+        const char* label;
+        float value;
+        bool expected;
+    };
+    const ScaleValidityCase kValidityCases[] = {
+        {"zero_bss", 0.0f, false},
+        {"negative", -0.7f, false},
+        {"below_min_seam", 0.199f, false},
+        {"min_seam", 0.2f, true},
+        {"engine_default", 1.0f, true},
+        {"max_seam", 2.5f, true},
+        {"above_max_seam", 2.501f, false},
+        {"quiet_nan", kNan, false},
+        {"pos_inf", kInf, false},
+        {"neg_inf", -kInf, false},
+    };
+    for (const auto& tc : kValidityCases) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(bytecode_hooks::IsValidEngineRenderScale(tc.value), tc.expected);
+    }
+
+    // Normal 1.0f -> 0.7f, idempotent repeat, and valid -> failing -> valid state seam.
+    float sx = 1.0f;
+    float sy = 1.0f;
+    ASSERT_TRUE(bytecode_hooks::TryApplyRenderScale(&sx, &sy));
+    EXPECT_FLOAT_EQ(sx, 0.7f);
+    EXPECT_FLOAT_EQ(sy, 0.7f);
+    ASSERT_TRUE(bytecode_hooks::TryApplyRenderScale(&sx, &sy));
+    EXPECT_FLOAT_EQ(sx, 0.7f);
+    EXPECT_FLOAT_EQ(sy, 0.7f);
+    EXPECT_FALSE(bytecode_hooks::TryApplyRenderScale(&sx, &sy, 3.0f));
+    EXPECT_FLOAT_EQ(sx, 0.7f);
+    EXPECT_FLOAT_EQ(sy, 0.7f);
+
+    float min_x = 0.2f;
+    float max_y = 2.5f;
+    ASSERT_TRUE(bytecode_hooks::TryApplyRenderScale(&min_x, &max_y, 0.75f));
+    EXPECT_FLOAT_EQ(min_x, 0.75f);
+    EXPECT_FLOAT_EQ(max_y, 0.75f);
+
+    // Null pointer and invalid current/target seams leave non-null inputs untouched.
+    float untouched_x = 1.0f;
+    float untouched_y = 1.0f;
+    EXPECT_FALSE(bytecode_hooks::TryApplyRenderScale(nullptr, &untouched_y));
+    EXPECT_FALSE(bytecode_hooks::TryApplyRenderScale(&untouched_x, nullptr));
+    EXPECT_FLOAT_EQ(untouched_x, 1.0f);
+    EXPECT_FLOAT_EQ(untouched_y, 1.0f);
+
+    struct RejectedScaleCase {
+        const char* label;
+        float init_x;
+        float init_y;
+        float target;
+    };
+    const RejectedScaleCase kRejectedScaleCases[] = {
+        {"bss_zero_both", 0.0f, 0.0f, 0.7f},
+        {"half_init_y_zero", 1.0f, 0.0f, 0.7f},
+        {"half_init_x_zero", 0.0f, 1.0f, 0.7f},
+        {"x_below_min", 0.199f, 1.0f, 0.7f},
+        {"y_above_max", 1.0f, 2.501f, 0.7f},
+        {"x_nan", kNan, 1.0f, 0.7f},
+        {"y_inf", 1.0f, kInf, 0.7f},
+        {"target_zero", 1.0f, 1.0f, 0.0f},
+        {"target_below_min", 1.0f, 1.0f, 0.199f},
+        {"target_above_max", 1.0f, 1.0f, 2.501f},
+        {"target_nan", 1.0f, 1.0f, kNan},
+    };
+    for (const auto& tc : kRejectedScaleCases) {
+        SCOPED_TRACE(tc.label);
+        float x = tc.init_x;
+        float y = tc.init_y;
+        EXPECT_FALSE(bytecode_hooks::TryApplyRenderScale(&x, &y, tc.target));
+        EXPECT_EQ(std::memcmp(&x, &tc.init_x, sizeof(x)), 0);
+        EXPECT_EQ(std::memcmp(&y, &tc.init_y, sizeof(y)), 0);
+    }
+
+    // Speaker rect centering: {20, 4, 216, 36} -> {20, 9, 216, 36}, idempotent,
+    // and re-applies cleanly if the engine resets top back to 4.
+    EXPECT_FALSE(bytecode_hooks::TryCenterSpeakerRect(nullptr));
+
+    bytecode_hooks::EngineTextRect rect{20, 4, 216, 36};
+    ASSERT_TRUE(bytecode_hooks::TryCenterSpeakerRect(&rect));
+    EXPECT_EQ(rect.left, 20);
+    EXPECT_EQ(rect.top, 9);
+    EXPECT_EQ(rect.width, 216);
+    EXPECT_EQ(rect.height, 36);
+
+    EXPECT_FALSE(bytecode_hooks::TryCenterSpeakerRect(&rect));
+    EXPECT_EQ(rect.top, 9);
+
+    rect.top = 4;
+    ASSERT_TRUE(bytecode_hooks::TryCenterSpeakerRect(&rect));
+    EXPECT_EQ(rect.top, 9);
+
+    struct RejectedRectCase {
+        const char* label;
+        bytecode_hooks::EngineTextRect input;
+    };
+    constexpr RejectedRectCase kRejectedRectCases[] = {
+        {"bss_uninitialized", {0, 0, 0, 0}},
+        {"width_minus_1", {20, 4, 215, 36}},
+        {"width_plus_1", {20, 4, 217, 36}},
+        {"height_minus_1", {20, 4, 216, 35}},
+        {"height_plus_1", {20, 4, 216, 37}},
+        {"top_minus_1", {20, 3, 216, 36}},
+        {"top_plus_1", {20, 5, 216, 36}},
+    };
+    for (const auto& tc : kRejectedRectCases) {
+        SCOPED_TRACE(tc.label);
+        bytecode_hooks::EngineTextRect r = tc.input;
+        EXPECT_FALSE(bytecode_hooks::TryCenterSpeakerRect(&r));
+        EXPECT_EQ(r.left, tc.input.left);
+        EXPECT_EQ(r.top, tc.input.top);
+        EXPECT_EQ(r.width, tc.input.width);
+        EXPECT_EQ(r.height, tc.input.height);
+    }
 }

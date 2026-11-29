@@ -49,6 +49,10 @@ double japanese_density(const std::string& utf8);
 // Offsets of the name bytes following each `47 0D 00` speaker opcode.
 std::unordered_set<std::size_t> find_speaker_offsets(const Bytes& data);
 
+// Offsets of CP932 text payloads following `45 FF FF <u16>` (textbox) and
+// `47 FF FF <u16>` (fullscreen narration) opcodes.
+std::unordered_set<std::size_t> find_text_opcode_offsets(const Bytes& data);
+
 // AGENTS.md §6.  Strip a leading run only when it actually contains a control
 // byte; a pure-printable prefix (`※`, `Ａ`, `（`, `FLOWER'S`) is legitimate
 // content and dropping it produced TSV keys the engine never emits.
@@ -62,10 +66,16 @@ struct RawString {
     std::size_t offset;
     std::string text;
     bool is_speaker;
+    bool is_text_opcode = false;
 };
 
 std::vector<RawString> extract_strings(const Bytes& data,
                                        const std::unordered_set<std::size_t>& speaker_offsets);
+
+std::vector<RawString> extract_strings(
+    const Bytes& data,
+    const std::unordered_set<std::size_t>& speaker_offsets,
+    const std::unordered_set<std::size_t>& text_opcode_offsets);
 
 struct Entry {
     std::size_t offset;

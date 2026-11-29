@@ -122,20 +122,18 @@ bool FormatBacklogSlotText(const std::string& jp_cp932,
 
 // --- Lookup with leading-decorator fallback --------------------------
 
-// Look up `jp` in `translations`. If absent, retry after walking past
-// any leading bytes the TSV build pipeline would have stripped (the
-// extractor's strip_control_prefix keeps only 「」, …, ―, ～, and CJK
-// chars — everything else at the front gets stripped).  Mirrors that
-// strip exactly so engine-runtime forms like "A定食…" or "※男心を…"
-// still resolve against TSV keys "定食…" / "男心を…".  Returns pointer
-// to the EN string in the map, or nullptr if neither variant hits. The
-// pointer is owned by `translations` and is valid as long as the map
+// Look up `jp` in `translations` using a three-stage fallback:
+//   1. Exact literal key match.
+//   2. CP932-safe trim of unbounded leading/trailing ASCII whitespace and
+//      fullwidth ideographic space (`\u3000` = `0x81 0x40`), preserving tokens
+//      such as `%N` immediately following the trimmed space.
+//   3. Leading-decorator strip mirroring the extractor's `strip_control_prefix`
+//      (walking past up to 16 leading bytes that are not 「」, …, ―, ～, or
+//      Japanese chars) so engine-runtime forms like "A定食…" or "※男心を…"
+//      still resolve against TSV keys "定食…" / "男心を…".
+// Returns pointer to the EN string in the map, or nullptr if no variant hits.
+// The pointer is owned by `translations` and is valid as long as the map
 // doesn't mutate.
-//
-// Why a fallback rather than always-strip: a TSV key MAY legitimately
-// start with a decorator byte sequence (rare but possible). We try the
-// literal key first to preserve correct lookups, only falling back when
-// the literal misses.
 const std::string* LookupWithStrippedPrefix(const TranslationMap& translations,
                                              const std::string& jp);
 

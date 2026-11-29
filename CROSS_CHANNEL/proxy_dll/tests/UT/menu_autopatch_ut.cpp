@@ -12,6 +12,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -150,13 +151,20 @@ Bytes BuildUtf(const std::string& tname,
     return out;
 }
 
-Bytes BuildFixtureCpk(const Bytes& sub0_payload) {
+Bytes BuildFixtureCpkWithSubs(const std::vector<Bytes>& subs) {
+    const auto dir_bytes = static_cast<std::uint32_t>(subs.size() * 16u);
     Bytes pak;
-    AppendLe32(pak, 16u);
-    AppendLe32(pak, static_cast<std::uint32_t>(sub0_payload.size()));
-    AppendLe32(pak, 0u);
-    AppendLe32(pak, 0u);
-    pak.insert(pak.end(), sub0_payload.begin(), sub0_payload.end());
+    std::uint32_t cur_off = dir_bytes;
+    for (const auto& sub : subs) {
+        AppendLe32(pak, cur_off);
+        AppendLe32(pak, static_cast<std::uint32_t>(sub.size()));
+        AppendLe32(pak, 0u);
+        AppendLe32(pak, 0u);
+        cur_off += static_cast<std::uint32_t>(sub.size());
+    }
+    for (const auto& sub : subs) {
+        pak.insert(pak.end(), sub.begin(), sub.end());
+    }
 
     Bytes comp;
     menu_patch::LzssCompressZeroRing(pak, comp);
@@ -237,6 +245,10 @@ Bytes BuildFixtureCpk(const Bytes& sub0_payload) {
     return cpk;
 }
 
+Bytes BuildFixtureCpk(const Bytes& sub0_payload) {
+    return BuildFixtureCpkWithSubs({sub0_payload});
+}
+
 }  // namespace
 
 TEST(MenuAutoPatch, MissingPatchOrMissingSysCpkIsGracefulSkip) {
@@ -291,32 +303,46 @@ TEST(MenuAutoPatch, FirstLaunchCreatesBackupAndSentinelSecondLaunchHitsFastPath)
     const auto launch2 = menu_autopatch::ApplyMenuPatchDetailed(dir.path());
     EXPECT_EQ(launch2.status, menu_autopatch::PatchStatus::kAlreadyUpToDate);
     EXPECT_TRUE(menu_autopatch::ApplyMenuPatch(dir.path()));
+    EXPECT_EQ(ReadBinaryFile(dir.path() / "data" / "sys.cpk.bak"), orig_cpk);
+    EXPECT_EQ(ReadBinaryFile(dir.path() / "data" / "sys.cpk"), expected_cpk_v1);
 }
 
-TEST(MenuAutoPatch, UpdatedPatchBlobCleanlyReAppliesFromOriginalBackup) {
+TEST(MenuAutoPatch, UpdatedShrinkingPatchCleanlyReAppliesFromOriginalBackup) {
     ScopedTempGameDir dir;
 
-    Bytes orig_sub(4096u);
-    for (std::size_t i = 0; i < orig_sub.size(); ++i) {
-        orig_sub[i] = static_cast<std::uint8_t>((i * 53u + 7u) & 0xFFu);
+    Bytes orig_sub0(4096u);
+    for (std::size_t i = 0; i < orig_sub0.size(); ++i) {
+        orig_sub0[i] = static_cast<std::uint8_t>((i * 53u + 7u) & 0xFFu);
     }
-    Bytes en_sub_v1 = orig_sub;
-    std::fill_n(en_sub_v1.begin() + 32, 64, static_cast<std::uint8_t>(0xAAu));
+    Bytes orig_sub1(2048u);
+    for (std::size_t i = 0; i < orig_sub1.size(); ++i) {
+        orig_sub1[i] = static_cast<std::uint8_t>((i * 29u + 3u) & 0xFFu);
+    }
 
-    Bytes en_sub_v2 = orig_sub;
+    Bytes en_sub0_v1 = orig_sub0;
+    std::fill_n(en_sub0_v1.begin() + 32, 64, static_cast<std::uint8_t>(0xAAu));
+    Bytes en_sub1_v1 = orig_sub1;
+    std::fill_n(en_sub1_v1.begin() + 16, 48, static_cast<std::uint8_t>(0xBBu));
+
+    Bytes en_sub0_v2 = orig_sub0;
     for (std::size_t i = 100; i < 600; ++i) {
-        en_sub_v2[i] = static_cast<std::uint8_t>((i * 97u) & 0xFFu);
+        en_sub0_v2[i] = static_cast<std::uint8_t>((i * 97u) & 0xFFu);
     }
 
-    const Bytes orig_cpk = BuildFixtureCpk(orig_sub);
+    const Bytes orig_cpk = BuildFixtureCpkWithSubs({orig_sub0, orig_sub1});
     Bytes patch_v1;
     Bytes expected_v1;
     Bytes patch_v2;
     Bytes expected_v2;
+    // Pass 1 patches {sub0, sub1}; Pass 2 shrinks to {sub0} only, proving
+    // sub1 reverts byte-for-byte to orig_sub1 from the immutable .bak.
     ASSERT_TRUE(menu_patch::MenuPatchPackage::BuildPatchBlob(
-        orig_cpk, {{0u, 0u, orig_sub, en_sub_v1}}, patch_v1, &expected_v1));
+        orig_cpk,
+        {{0u, 0u, orig_sub0, en_sub0_v1}, {0u, 1u, orig_sub1, en_sub1_v1}},
+        patch_v1,
+        &expected_v1));
     ASSERT_TRUE(menu_patch::MenuPatchPackage::BuildPatchBlob(
-        orig_cpk, {{0u, 0u, orig_sub, en_sub_v2}}, patch_v2, &expected_v2));
+        orig_cpk, {{0u, 0u, orig_sub0, en_sub0_v2}}, patch_v2, &expected_v2));
 
     WriteBinaryFile(dir.path() / "data" / "sys.cpk", orig_cpk);
     WriteBinaryFile(dir.path() / "menu_patch.bin", patch_v1);
@@ -324,8 +350,8 @@ TEST(MenuAutoPatch, UpdatedPatchBlobCleanlyReAppliesFromOriginalBackup) {
               menu_autopatch::PatchStatus::kApplied);
     ASSERT_EQ(ReadBinaryFile(dir.path() / "data" / "sys.cpk"), expected_v1);
 
-    // Replace menu_patch.bin with v2 -> must detect stale .applied, preserve
-    // original .bak, and rebuild expected_v2 from .bak.
+    // Replace menu_patch.bin with shrinking v2 -> must detect stale .applied,
+    // preserve original .bak, and rebuild expected_v2 cleanly from .bak.
     WriteBinaryFile(dir.path() / "menu_patch.bin", patch_v2);
     const auto upgrade = menu_autopatch::ApplyMenuPatchDetailed(dir.path());
     EXPECT_EQ(upgrade.status, menu_autopatch::PatchStatus::kApplied);
@@ -368,5 +394,7 @@ TEST(MenuAutoPatch, RecoversMissingSysCpkFromExistingBackupAndRejectsCorruptPatc
 
     const auto failed = menu_autopatch::ApplyMenuPatchDetailed(dir.path());
     EXPECT_EQ(failed.status, menu_autopatch::PatchStatus::kFailed);
+    EXPECT_FALSE(fs::exists(dir.path() / "data" / "sys.cpk.tmp"));
+    EXPECT_EQ(ReadBinaryFile(dir.path() / "data" / "sys.cpk.bak"), orig_cpk);
     EXPECT_EQ(ReadBinaryFile(dir.path() / "data" / "sys.cpk"), expected_cpk);
 }

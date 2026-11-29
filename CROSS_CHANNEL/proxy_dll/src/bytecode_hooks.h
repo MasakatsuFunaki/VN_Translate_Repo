@@ -77,6 +77,88 @@ bool ValidateOp86HandlerBytes(const std::uint8_t* fn_bytes,
                               std::size_t avail_bytes,
                               std::uint32_t* out_text_ptr_global_va = nullptr) noexcept;
 
+// --- RVA & layout constants for FUN_0083bcc0 (op 0x47, speaker nameplate) ---
+//
+// Disassembly at RVA 0x2BCC0 (preferred ImageBase = 0x00810000):
+//   +0x69 (105): BE <speaker_state_va>       mov esi, 0x06D92298 (sub_opcode 0x0D)
+//   +0x98 (152): C7 45 F8 <speaker_rect_va>  mov dword ptr [ebp - 8], 0x06D9224C
+//
+// Speaker nameplate inner rect layout (4 x int32_t at 0x06D9224C):
+//   {left = 20, top = 4, width = 216, height = 36}
+// Render-state float scale factors (dialogue 0x06D922D0, speaker 0x06D92298):
+//   +0x14: scale_x (default 1.0f -> patched to 0.7f)
+//   +0x18: scale_y (default 1.0f -> patched to 0.7f)
+constexpr std::uint32_t kNarrRendererRva            = 0x2BCC0u;
+constexpr std::size_t   kNarrSpeakerStateMovOffset  = 0x69u;  // 105
+constexpr std::size_t   kNarrSpeakerStateInsnLen    = 5u;
+constexpr std::size_t   kNarrSpeakerRectMovOffset   = 0x98u;  // 152
+constexpr std::size_t   kNarrSpeakerRectInsnLen     = 7u;
+constexpr std::size_t   kNarrSpeakerAnchorsMinBytes =
+    kNarrSpeakerRectMovOffset + kNarrSpeakerRectInsnLen;  // 159 (0x9F)
+
+constexpr std::uint32_t kPreferredDialogueStateVa   = 0x06D922D0u;
+constexpr std::uint32_t kPreferredSpeakerStateVa    = 0x06D92298u;
+constexpr std::uint32_t kPreferredSpeakerRectVa     = 0x06D9224Cu;
+
+constexpr std::size_t   kRenderStateScaleXOffset    = 0x14u;
+constexpr std::size_t   kRenderStateScaleYOffset    = 0x18u;
+
+constexpr float         kScaledTextRenderScale      = 0.7f;
+constexpr float         kMinValidEngineScale        = 0.2f;
+constexpr float         kMaxValidEngineScale        = 2.5f;
+
+constexpr std::int32_t  kDefaultSpeakerRectTop      = 4;
+constexpr std::int32_t  kScaledSpeakerRectTop       = 9;
+constexpr std::int32_t  kDefaultSpeakerRectWidth    = 216;
+constexpr std::int32_t  kDefaultSpeakerRectHeight   = 36;
+
+struct NarrSpeakerAnchors {
+    std::uint32_t speaker_state_va = 0u;
+    std::uint32_t speaker_rect_va  = 0u;
+};
+
+struct EngineTextRect {
+    std::int32_t left   = 0;
+    std::int32_t top    = 0;
+    std::int32_t width  = 0;
+    std::int32_t height = 0;
+};
+
+static_assert(sizeof(EngineTextRect) == 16u,
+              "EngineTextRect must match cc.exe's 4 x int32_t rect layout");
+
+// Pure ASLR-tolerant byte validator for FUN_0083bcc0's sub_opcode 0x0D
+// (speaker nameplate) anchors. Verifies the instruction opcodes at +0x69
+// (`BE <imm32>`) and +0x98 (`C7 45 F8 <imm32>`) and confirms both relocated
+// operands match `kPreferredSpeakerStateVa + delta` and
+// `kPreferredSpeakerRectVa + delta`, where
+// `delta = expected_text_ptr_global_va - kPreferredDialogueTextPtrVa`, with
+// non-zero expected/resolved VAs. Writes `*out_anchors` only on success.
+bool ValidateNarrSpeakerAnchors(const std::uint8_t* fn_bytes,
+                                std::size_t avail_bytes,
+                                std::uint32_t expected_text_ptr_global_va,
+                                NarrSpeakerAnchors* out_anchors = nullptr) noexcept;
+
+// True when `scale` is inside `[kMinValidEngineScale, kMaxValidEngineScale]`
+// (rejects uninitialized 0.0f BSS, NaN, infinities, and out-of-range values).
+bool IsValidEngineRenderScale(float scale) noexcept;
+
+// Idempotently writes `target_scale` to `*scale_x` and `*scale_y` iff both
+// pointers are non-null, `target_scale` is valid, and both current values are
+// already valid engine scales. On failure returns false without mutating
+// either output.
+bool TryApplyRenderScale(float* scale_x,
+                         float* scale_y,
+                         float target_scale = kScaledTextRenderScale) noexcept;
+
+// Idempotently centers the speaker nameplate inner rect vertically for scaled
+// (`0.7f`) glyphs: transitions `rect->top` from `kDefaultSpeakerRectTop` (4)
+// to `kScaledSpeakerRectTop` (9) iff `rect != nullptr`, `width == 216`,
+// `height == 36`, and `top == 4`. Returns true iff `rect->top` changed;
+// returns false without mutating `rect` when uninitialized, already centered,
+// or a non-default custom rect.
+bool TryCenterSpeakerRect(EngineTextRect* rect) noexcept;
+
 // RAII / PIMPL controller owning the executable trampoline page and original
 // stolen instruction bytes for bytecode menu/backlog hooks.
 class BytecodeHookController {
