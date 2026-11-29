@@ -61,6 +61,11 @@ jobs:
             if ($leaked) {
               throw "$($g.Name): raw script, .enc, or key helper leaked into staged release: $($leaked.FullName -join ', ')"
             }
+            $routes = Join-Path $g.FullName 'routes.md'
+            if (-not (Test-Path $routes -PathType Leaf) -or (Get-Item $routes).Length -le 0) {
+              throw "$($g.Name): missing or empty staged routes.md"
+            }
+            $routesKb = [math]::Round((Get-Item $routes).Length / 1KB, 1)
             $mb = [math]::Round((Get-Item $plain).Length / 1MB, 1)
             $gameDir = Join-Path $g.FullName 'game'
             if ($g.Name -eq 'EXTRAVAGANZA_01_CE') {
@@ -69,7 +74,7 @@ jobs:
                 throw "$($g.Name): missing or empty game/extravaganza_patch.bin"
               }
               $patchMb = [math]::Round((Get-Item $patchBin).Length / 1MB, 1)
-              Write-Host "$($g.Name): source translation $mb MB, extravaganza_patch.bin ($patchMb MB)"
+              Write-Host "$($g.Name): source translation $mb MB, extravaganza_patch.bin ($patchMb MB), routes.md ($routesKb KB)"
             } elseif ($g.Name -eq 'kishin_hisho') {
               foreach ($req in @('0script.pak', 'alpharom_helper.dll', 'launch.exe')) {
                 $reqPath = Join-Path $gameDir $req
@@ -90,7 +95,7 @@ jobs:
                 throw "$($g.Name): game/0script.pak is older than script_output/translated_text.json"
               }
               $pakMb = [math]::Round($pakItem.Length / 1MB, 2)
-              Write-Host "$($g.Name): source translation $mb MB, 0script.pak ($pakMb MB), $($nps.Count) .nps scripts"
+              Write-Host "$($g.Name): source translation $mb MB, 0script.pak ($pakMb MB), $($nps.Count) .nps scripts, routes.md ($routesKb KB)"
             } else {
               $tsv = Get-ChildItem -Path $gameDir -Filter '*.tsv' -File -ErrorAction SilentlyContinue
               if (-not $tsv -or $tsv[0].Length -eq 0) {
@@ -103,16 +108,16 @@ jobs:
                   throw "$($g.Name): missing or empty game/cgsys_patch.bin"
                 }
                 $patchMb = [math]::Round((Get-Item $patchBin).Length / 1MB, 1)
-                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB), cgsys_patch.bin ($patchMb MB)"
+                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB), cgsys_patch.bin ($patchMb MB), routes.md ($routesKb KB)"
               } elseif ($g.Name -in @('amakano2pe', 'CROSS_CHANNEL', 'shingakkou', 'EXTRAVAGANZA_02_MUSHIGURUI_HD10', 'EXTRAVAGANZA_03_MATSURO_CE', 'EXTRAVAGANZA_04_AGEHA_CE', 'EXTRAVAGANZA_05_ANZU_CE', 'EXTRAVAGANZA_06_YUMEMI_CE', 'EXTRAVAGANZA_07_REN_MUSHI_CE', 'EXTRAVAGANZA_08_MIZUNA_CE', 'Adieu', 'SakuraNoUta')) {
                 $patchBin = Join-Path $gameDir 'menu_patch.bin'
                 if (-not (Test-Path $patchBin) -or (Get-Item $patchBin).Length -le 0) {
                   throw "$($g.Name): missing or empty game/menu_patch.bin"
                 }
                 $patchMb = [math]::Round((Get-Item $patchBin).Length / 1MB, 1)
-                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB), menu_patch.bin ($patchMb MB)"
+                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB), menu_patch.bin ($patchMb MB), routes.md ($routesKb KB)"
               } else {
-                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB)"
+                Write-Host "$($g.Name): source translation $mb MB, runtime table $($tsv[0].Name) ($tsvMb MB), routes.md ($routesKb KB)"
               }
             }
           }

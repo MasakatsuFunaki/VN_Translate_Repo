@@ -19,6 +19,7 @@ build -- two architectures, its own presets, its own install target -- behind
 
     install/<game>/bin            the executables you run
     install/<game>/game           drop into the game folder: proxy + table
+    install/<game>/routes.md      route walkthrough guide
 
 `bin` and `game` must stay apart because the proxy is 32-bit and carries a
 system DLL's name; flattened beside the x64 executables the loader would pick
@@ -107,10 +108,11 @@ def build_game(game, do_test):
 def collect(game):
     """Assemble install/<game> from what the game built and its runtime artifacts.
 
-    Two folders land there: bin/ and game/ as the game's own install target
-    staged them (with the runtime TSV table or patch archive copied beside the
-    proxy so game/ is a drop-in patch).  Raw script_output/*.json(.enc) script
-    dumps are never copied into install/<game>/.
+    Two folders and the route guide land there: bin/ and game/ as the game's
+    own install target staged them (with the runtime TSV table or patch archive
+    copied beside the proxy so game/ is a drop-in patch), plus routes.md copied
+    from <game>/routes.md.  Raw script_output/*.json(.enc) script dumps are
+    never copied into install/<game>/.
     """
     src = os.path.join(ROOT, game, "build", "install")
     dst = os.path.join(INSTALL_DIR, game)
@@ -149,6 +151,13 @@ def collect(game):
         print(f"  [ERROR] {game}: forbidden script/key files leaked into staged install: "
               f"{', '.join(os.path.relpath(p, ROOT) for p in leaks)}")
         return False
+
+    src_routes = os.path.join(ROOT, game, "routes.md")
+    if not os.path.isfile(src_routes) or os.path.getsize(src_routes) == 0:
+        print(f"  [ERROR] {game}: missing or empty routes.md at "
+              f"{os.path.relpath(src_routes, ROOT)}")
+        return False
+    shutil.copy2(src_routes, os.path.join(dst, "routes.md"))
 
     # Verify that <game>/build.py staged the runtime table into game/ and that
     # it is at least as new as script_output/translated_text.json(.enc).
