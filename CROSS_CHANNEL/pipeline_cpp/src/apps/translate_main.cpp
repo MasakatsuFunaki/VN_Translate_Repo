@@ -9,7 +9,7 @@
 // and translations.tsv generation for CROSS†CHANNEL -FINAL COMPLETE-.
 //
 //   02_translate --gate-only
-//   02_translate --max-batches 1
+//   02_translate --max-batches 1 --batch 40
 //   02_translate --game-dir <install>
 #include "apps/paths.h"
 #include "common/util.h"
@@ -38,7 +38,7 @@ int main() {
         std::string game;
         std::string out_tsv;
         std::string model{tr::kDefaultModel};
-        std::string thinking_level;
+        std::string thinking_level{tr::kDefaultThinkingLevel};
         int batch_size = tr::kDefaultBatchSize;
         int context_window = tr::kDefaultContextWindow;
         int context_after_window = tr::kDefaultContextAfterWindow;
@@ -46,6 +46,7 @@ int main() {
         int max_batches = kUnlimitedBatches;
         double max_budget_eur = kDefaultMaxBudgetEur;
         bool gate_only = false;
+        bool normalize_cache = false;
         bool retranslate = false;
         bool discard_cache = false;
         bool build_partial_tsv = false;
@@ -66,9 +67,10 @@ int main() {
              "lookahead context lines after each batch")
             ("thinking-budget",
              po::value(&thinking_budget)->default_value(tr::kDefaultThinkingBudget),
-             "Gemini thinkingBudget tokens (<0 disables)")
-            ("thinking-level", po::value(&thinking_level),
-             "optional discrete thinkingLevel (LOW, MEDIUM, HIGH)")
+             "fallback Gemini thinkingBudget tokens when --thinking-level is empty (<0 disables)")
+            ("thinking-level",
+             po::value(&thinking_level)->default_value(std::string(tr::kDefaultThinkingLevel)),
+             "Gemini discrete thinkingLevel (MEDIUM default on gemini-4-carbon for active reasoning; empty uses --thinking-budget)")
             ("max-batches", po::value(&max_batches)->default_value(kUnlimitedBatches),
              "stop after N top-level batches (0 = unlimited)")
             ("max-budget-eur",
@@ -76,6 +78,8 @@ int main() {
              "hard cumulative EUR budget cap (<=0 disables)")
             ("gate-only", po::bool_switch(&gate_only),
              "run speaker gate and corpus summary without API calls or writes")
+            ("normalize-cache", po::bool_switch(&normalize_cache),
+             "rewrite existing cache into canonical insertion-ordered CRLF JSON without API calls")
             ("retranslate", po::bool_switch(&retranslate),
              "discard existing cache and translate from scratch")
             ("discard-cache", po::bool_switch(&discard_cache),
@@ -108,6 +112,7 @@ int main() {
         opt.max_batches = max_batches;
         opt.max_budget_eur = max_budget_eur;
         opt.gate_only = gate_only;
+        opt.normalize_cache = normalize_cache;
         opt.retranslate = retranslate;
         opt.discard_cache = discard_cache;
         opt.skip_tsv_on_partial = !build_partial_tsv;

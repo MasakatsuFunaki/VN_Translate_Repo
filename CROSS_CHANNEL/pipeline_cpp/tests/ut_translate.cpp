@@ -92,7 +92,9 @@ constexpr std::int64_t kExpensiveOutputTokens = 100'000;
 
 constexpr std::int64_t kOneMillionTokens = 1'000'000;
 constexpr std::int64_t kHalfMillionTokens = 500'000;
-constexpr double kExpectedArgonUncachedPlusOutputUsd = 12.0;
+constexpr double kExpectedCarbonUncachedPlusOutputUsd = 12.0;
+constexpr double kExpectedNeonUncachedPlusOutputUsd = 18.0;
+constexpr double kExpectedHydrogenUncachedPlusOutputUsd = 9.0;
 constexpr double kExpectedPro31UncachedPlusOutputUsd = 14.0;
 constexpr double kEurUsdMultiplier = 0.95;
 constexpr double kCostEpsilon = 1e-6;
@@ -434,6 +436,10 @@ public:
         output_tokens_per_call_ = tokens;
     }
 
+    void set_thought_tokens_per_call(std::int64_t tokens) noexcept {
+        thought_tokens_per_call_ = tokens;
+    }
+
     void set_custom_hook(
         std::function<std::optional<tr::GeminiResponse>(
             std::size_t call_index, const tr::GeminiRequest& req,
@@ -478,7 +484,7 @@ public:
         ok.content_blocked = false;
         ok.prompt_tokens = kDefaultFakePromptTokens;
         ok.output_tokens = output_tokens_per_call_;
-        ok.thought_tokens = kDefaultFakeThoughtTokens;
+        ok.thought_tokens = thought_tokens_per_call_;
         return ok;
     }
 
@@ -490,6 +496,7 @@ private:
     std::unordered_set<std::string> blocked_escaped_jps_;
     std::vector<tr::GeminiRequest> requests_;
     std::int64_t output_tokens_per_call_ = kDefaultFakeOutputTokens;
+    std::int64_t thought_tokens_per_call_ = kDefaultFakeThoughtTokens;
     std::function<std::optional<tr::GeminiResponse>(
         std::size_t, const tr::GeminiRequest&, const std::vector<std::string>&)>
         custom_hook_;
@@ -528,7 +535,7 @@ tr::GeminiTranslateOptions make_live_options(const ScopedTempDir& scratch) {
 
 }  // namespace
 
-TEST(GeminiWireCodec, BuildRequestSerializesPromptsSafetyAndDefaultThinkingBudget) {
+TEST(GeminiWireCodec, BuildRequestSerializesPromptsSafetyAndDefaultMediumThinkingLevel) {
     tr::GeminiRequest req;
     req.system_prompt = "Translate visual novel lines accurately.";
     req.user_prompt = "「今、何時だ？」";
@@ -579,8 +586,9 @@ TEST(GeminiWireCodec, BuildRequestSerializesPromptsSafetyAndDefaultThinkingBudge
     EXPECT_EQ(json_i64(gen_cfg.at("maxOutputTokens")), tr::kDefaultMaxOutputTokens);
     ASSERT_TRUE(gen_cfg.contains("thinkingConfig"));
     const bj::object& thinking_cfg = gen_cfg.at("thinkingConfig").as_object();
-    EXPECT_EQ(json_i64(thinking_cfg.at("thinkingBudget")), tr::kDefaultThinkingBudget);
-    EXPECT_FALSE(thinking_cfg.contains("thinkingLevel"));
+    EXPECT_EQ(json_sv(thinking_cfg.at("thinkingLevel")), tr::kDefaultThinkingLevel);
+    EXPECT_EQ(json_sv(thinking_cfg.at("thinkingLevel")), "MEDIUM");
+    EXPECT_FALSE(thinking_cfg.contains("thinkingBudget"));
 }
 
 TEST(GeminiWireCodec, BuildRequestHandlesOptionalFieldsAndThinkingModes) {
@@ -588,6 +596,7 @@ TEST(GeminiWireCodec, BuildRequestHandlesOptionalFieldsAndThinkingModes) {
         tr::GeminiRequest minimal;
         minimal.user_prompt = "「おはよう」";
         minimal.safety_block_none = false;
+        minimal.thinking_level.clear();
         minimal.thinking_budget = kDisabledThinkingBudget;
 
         const bj::object root =
@@ -601,6 +610,7 @@ TEST(GeminiWireCodec, BuildRequestHandlesOptionalFieldsAndThinkingModes) {
     {
         tr::GeminiRequest zero_budget;
         zero_budget.user_prompt = "「テスト」";
+        zero_budget.thinking_level.clear();
         zero_budget.thinking_budget = kZeroThinkingBudget;
 
         const bj::object root =
@@ -608,6 +618,20 @@ TEST(GeminiWireCodec, BuildRequestHandlesOptionalFieldsAndThinkingModes) {
         const bj::object& thinking_cfg =
             root.at("generationConfig").as_object().at("thinkingConfig").as_object();
         EXPECT_EQ(json_i64(thinking_cfg.at("thinkingBudget")), kZeroThinkingBudget);
+        EXPECT_FALSE(thinking_cfg.contains("thinkingLevel"));
+    }
+
+    {
+        tr::GeminiRequest explicit_budget;
+        explicit_budget.user_prompt = "「テスト」";
+        explicit_budget.thinking_level.clear();
+        explicit_budget.thinking_budget = tr::kDefaultThinkingBudget;
+
+        const bj::object root =
+            bj::parse(tr::build_gemini_request_json(explicit_budget)).as_object();
+        const bj::object& thinking_cfg =
+            root.at("generationConfig").as_object().at("thinkingConfig").as_object();
+        EXPECT_EQ(json_i64(thinking_cfg.at("thinkingBudget")), tr::kDefaultThinkingBudget);
         EXPECT_FALSE(thinking_cfg.contains("thinkingLevel"));
     }
 
@@ -1184,11 +1208,19 @@ TEST(TranslateCoreHelpers, SanitizeAsciiPostprocessAndCleanTranslatedLine) {
             "Calling [senpai|upperclassman].",
             "Calling upperclassman.",
         },
+        {
+            "folds_latin1_diacritics_ligatures_and_bullets_to_cp932_ascii",
+            "「素朴な外観」",
+            "\"A naïve façade vis-à-vis señor's über • hors d'œuvre.\"",
+            "\"A naive facade vis-a-vis senor's uber * hors d'oeuvre.\"",
+        },
     };
     for (const LinePairTransformCase& tc : kCleanCases) {
         SCOPED_TRACE(tc.label);
-        EXPECT_EQ(tr::clean_translated_line(std::string(tc.jp), std::string(tc.raw_en)),
-                  tc.expected);
+        const std::string cleaned =
+            tr::clean_translated_line(std::string(tc.jp), std::string(tc.raw_en));
+        EXPECT_EQ(cleaned, tc.expected);
+        EXPECT_TRUE(crc::utf8_to_cp932_strict(cleaned).has_value()) << cleaned;
     }
 }
 
@@ -1202,7 +1234,7 @@ TEST(TranslateCoreHelpers, PromptEscapingTokenClampingAndUserPromptFraming) {
     EXPECT_EQ(tr::compute_max_output_tokens(kFirstUnclampedBatchSize),
               static_cast<std::int64_t>(kFirstUnclampedBatchSize) * kTokensPerBatchLine);
     EXPECT_EQ(tr::compute_max_output_tokens(tr::kDefaultBatchSize),
-              static_cast<std::int64_t>(tr::kDefaultBatchSize) * kTokensPerBatchLine);
+              tr::kDefaultMaxOutputTokens);
     EXPECT_EQ(tr::compute_max_output_tokens(kMaxUnclampedBatchSize),
               static_cast<std::int64_t>(kMaxUnclampedBatchSize) * kTokensPerBatchLine);
     EXPECT_EQ(tr::compute_max_output_tokens(kClampedHighBatchSize),
@@ -1327,6 +1359,8 @@ TEST(TranslateCoreHelpers, ValidateLineTranslationRejectsEmptyEchoJapaneseLeakAn
         {"reject_kanji_leak", "「太一、行こう」", "\"Let's go, 太一.\"", false},
         {"reject_dropped_percent_n", "「一%N二」", "\"One Two\"", false},
         {"reject_extra_percent_n", "「一%N二」", "\"One%NTwo%NThree\"", false},
+        {"reject_non_cp932_emoji", "「笑顔」", "\"Smile 😊\"", false},
+        {"reject_non_cp932_euro_and_hebrew", "「価格」", "\"€10 א\"", false},
     };
     for (const ValidationCase& tc : kCases) {
         SCOPED_TRACE(tc.label);
@@ -1338,6 +1372,11 @@ TEST(TranslateCoreHelpers, ValidateLineTranslationRejectsEmptyEchoJapaneseLeakAn
             EXPECT_FALSE(reason.empty());
         }
     }
+
+    std::string cp932_reason;
+    EXPECT_FALSE(tr::validate_line_translation(
+        "「笑顔」", "\"Smile 😊\"", &cp932_reason));
+    EXPECT_EQ(cp932_reason, "contains non-CP932 characters");
 }
 
 TEST(TranslateCoreHelpers, CacheOrderingPurgeDiscardGuardOptionsAndCostEstimation) {
@@ -1382,10 +1421,24 @@ TEST(TranslateCoreHelpers, CacheOrderingPurgeDiscardGuardOptionsAndCostEstimatio
     tr::GeminiTranslateOptions bad_ctx = opt;
     bad_ctx.context_window = -1;
     EXPECT_TRUE(tr::validate_gemini_options(bad_ctx).has_value());
+    for (std::string_view banned_model : {"gemini-4-argon", "GEMINI-4-ARGON"}) {
+        SCOPED_TRACE(banned_model);
+        tr::GeminiTranslateOptions bad_model = opt;
+        bad_model.model = std::string(banned_model);
+        const auto model_err = tr::validate_gemini_options(bad_model);
+        ASSERT_TRUE(model_err.has_value());
+        EXPECT_NE(model_err->find("argon"), std::string::npos) << *model_err;
+
+        FakeTranslationTransport rejected_transport;
+        tr::BatchTranslator rejected_translator(&rejected_transport);
+        const tr::TranslateReport rejected_report = rejected_translator.run(bad_model);
+        EXPECT_EQ(rejected_report.exit_code, tr::kExitFailure);
+        EXPECT_EQ(rejected_transport.call_count(), 0u);
+    }
 
     const tr::TokenUsage zero_usage{};
-    EXPECT_DOUBLE_EQ(tr::estimate_cost_usd(zero_usage, "gemini-4-argon"), 0.0);
-    EXPECT_DOUBLE_EQ(tr::estimate_cost_eur(zero_usage, "gemini-4-argon"), 0.0);
+    EXPECT_DOUBLE_EQ(tr::estimate_cost_usd(zero_usage, "gemini-4-carbon"), 0.0);
+    EXPECT_DOUBLE_EQ(tr::estimate_cost_eur(zero_usage, "gemini-4-carbon"), 0.0);
 
     tr::TokenUsage uncached_sample;
     uncached_sample.api_calls = 1;
@@ -1393,10 +1446,14 @@ TEST(TranslateCoreHelpers, CacheOrderingPurgeDiscardGuardOptionsAndCostEstimatio
     uncached_sample.cached_tokens = 0;
     uncached_sample.output_tokens = kHalfMillionTokens;
     uncached_sample.thought_tokens = kHalfMillionTokens;
-    const double argon_usd = tr::estimate_cost_usd(uncached_sample, "gemini-4-argon");
-    const double argon_eur = tr::estimate_cost_eur(uncached_sample, "gemini-4-argon");
-    EXPECT_NEAR(argon_usd, kExpectedArgonUncachedPlusOutputUsd, kCostEpsilon);
-    EXPECT_NEAR(argon_eur, argon_usd * kEurUsdMultiplier, kCostEpsilon);
+    const double carbon_usd = tr::estimate_cost_usd(uncached_sample, "gemini-4-carbon");
+    const double carbon_eur = tr::estimate_cost_eur(uncached_sample, "gemini-4-carbon");
+    EXPECT_NEAR(carbon_usd, kExpectedCarbonUncachedPlusOutputUsd, kCostEpsilon);
+    EXPECT_NEAR(carbon_eur, carbon_usd * kEurUsdMultiplier, kCostEpsilon);
+    EXPECT_NEAR(tr::estimate_cost_usd(uncached_sample, "gemini-4-neon"),
+                kExpectedNeonUncachedPlusOutputUsd, kCostEpsilon);
+    EXPECT_NEAR(tr::estimate_cost_usd(uncached_sample, "gemini-4-hydrogen"),
+                kExpectedHydrogenUncachedPlusOutputUsd, kCostEpsilon);
     EXPECT_NEAR(tr::estimate_cost_usd(uncached_sample, "gemini-3.1-pro-preview"),
                 kExpectedPro31UncachedPlusOutputUsd, kCostEpsilon);
 }
@@ -1751,6 +1808,17 @@ TEST(BatchTranslatorLive, FourStageContentBlockedCascadeIsolatesSingleBadLineWit
                                              : json_sv(blocked_item.at("text"));
     EXPECT_EQ(recorded_jp, kBlockedJp);
     EXPECT_FALSE(json_sv(blocked_item.at("reason")).empty());
+
+    // Full run (`max_batches = 0`, `skip_tsv_on_partial = true`) with 1 blocked
+    // leaf line MUST still write `translated_text.json` and `translations.tsv`
+    // (skipping only the untranslated passthrough row in `translations.tsv`).
+    EXPECT_EQ(report.exit_code, tr::kExitOk);
+    ASSERT_TRUE(fs::exists(fs::u8path(opt.output_file)));
+    ASSERT_TRUE(fs::exists(fs::u8path(opt.tsv_file)));
+    const std::string built_tsv = read_file_string(fs::u8path(opt.tsv_file));
+    EXPECT_NE(built_tsv.find("「無実の隣人ライン一」\t\"Innocent neighbor one.\"\n"),
+              std::string::npos);
+    EXPECT_EQ(built_tsv.find(kBlockedJp), std::string::npos);
 }
 
 TEST(BatchTranslatorLive, SecondRunResumesIdempotentlyWithZeroDuplicateTransportCalls) {
@@ -1882,5 +1950,439 @@ TEST(BatchTranslatorLive, MaxBatchesAndMaxBudgetEurCircuitBreakersPersistCheckpo
         EXPECT_FALSE(saved.contains("「予算上限三」"));
         ASSERT_TRUE(fs::exists(fs::u8path(opt.last_batch_file)));
         (void)crc::json_parse_file(opt.last_batch_file);
+    }
+}
+
+TEST(BatchTranslatorLive, ZeroThoughtCircuitBreakerAbortsCarbonMediumBatchBeforeSubsequentBatches) {
+    constexpr int kZeroThoughtBatchSize = 4;
+    constexpr int kBelowSeamBatchSize = 3;
+    constexpr std::size_t kTwoBatchesLineCount = 8u;
+    constexpr std::int64_t kZeroThoughtTokens = 0;
+    constexpr std::string_view kExpectedZeroThoughtError =
+        "[ERROR] Model returned 0 thought tokens despite thinkingLevel=MEDIUM -- "
+        "refusing to continue in non-thinking mode.";
+
+    // 1. Default `gemini-4-carbon` + `thinkingLevel=MEDIUM` on a 4-line unblocked
+    //    Batch 1 with `thought_tokens == 0` aborts immediately (`kExitFailure`)
+    //    before calling Batch 2 or persisting non-thinking translations.
+    {
+        ScopedTempDir scratch;
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        EXPECT_EQ(opt.model, "gemini-4-carbon");
+        EXPECT_EQ(opt.thinking_level, "MEDIUM");
+        opt.batch_size = kZeroThoughtBatchSize;
+        opt.skip_tsv_on_partial = false;
+        fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+        const bj::object extracted = make_corpus_with_all_speakers({
+            make_entry(0, "dialogue", "太一", "「思考ゼロ検証一」"),
+            make_entry(0, "dialogue", "美希", "「思考ゼロ検証二」"),
+            make_entry(0, "dialogue", "見里", "「思考ゼロ検証三」"),
+            make_entry(0, "dialogue", "曜子", "「思考ゼロ検証四」"),
+            make_entry(0, "dialogue", "霧", "「思考ゼロ検証五」"),
+            make_entry(0, "dialogue", "冬子", "「思考ゼロ検証六」"),
+            make_entry(0, "narration", "", "思考ゼロ検証七。"),
+        });
+        crc::write_file_text(opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        FakeTranslationTransport transport;
+        transport.set_thought_tokens_per_call(kZeroThoughtTokens);
+        transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
+        transport.register_translation("「思考ゼロ検証一」", "\"Zero thought one.\"");
+        transport.register_translation("「思考ゼロ検証二」", "\"Zero thought two.\"");
+        transport.register_translation("「思考ゼロ検証三」", "\"Zero thought three.\"");
+        transport.register_translation("「思考ゼロ検証四」", "\"Zero thought four.\"");
+        transport.register_translation("「思考ゼロ検証五」", "\"Zero thought five.\"");
+        transport.register_translation("「思考ゼロ検証六」", "\"Zero thought six.\"");
+        transport.register_translation("思考ゼロ検証七。", "Zero thought seven.");
+
+        tr::BatchTranslator translator(&transport);
+        testing::internal::CaptureStdout();
+        const tr::TranslateReport report = translator.run(opt);
+        const std::string stdout_log = testing::internal::GetCapturedStdout();
+
+        EXPECT_EQ(report.exit_code, tr::kExitFailure);
+        ASSERT_EQ(transport.call_count(), kSingleElementCount);
+        EXPECT_TRUE(transport.requests()[0].retry_on_zero_thoughts);
+        EXPECT_EQ(report.usage.api_calls, 1);
+        EXPECT_EQ(report.usage.thought_tokens, kZeroThoughtTokens);
+        EXPECT_EQ(report.translated_new, 0u);
+        EXPECT_EQ(report.remaining_uncached, kTwoBatchesLineCount);
+        EXPECT_NE(stdout_log.find(kExpectedZeroThoughtError), std::string::npos)
+            << stdout_log;
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.cache_file)));
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.output_file)));
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.tsv_file)));
+    }
+
+    // 2. Boundary seam `slice.size() == 3` (`< 4`) does NOT trip the circuit breaker
+    //    and disables `retry_on_zero_thoughts`.
+    {
+        ScopedTempDir scratch;
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        opt.batch_size = kBelowSeamBatchSize;
+        fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+        const bj::object extracted = make_corpus_with_all_speakers({
+            make_entry(0, "dialogue", "太一", "「境界三行目一」"),
+            make_entry(0, "dialogue", "美希", "「境界三行目二」"),
+        });
+        crc::write_file_text(opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        FakeTranslationTransport transport;
+        transport.set_thought_tokens_per_call(kZeroThoughtTokens);
+        transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
+        transport.register_translation("「境界三行目一」", "\"Short slice one.\"");
+        transport.register_translation("「境界三行目二」", "\"Short slice two.\"");
+
+        tr::BatchTranslator translator(&transport);
+        const tr::TranslateReport report = translator.run(opt);
+        EXPECT_EQ(report.exit_code, tr::kExitOk);
+        ASSERT_EQ(transport.call_count(), kSingleElementCount);
+        EXPECT_FALSE(transport.requests()[0].retry_on_zero_thoughts);
+        EXPECT_EQ(report.translated_new, kThreeElements);
+        EXPECT_EQ(report.remaining_uncached, 0u);
+    }
+
+    // 3. Explicit cleared `thinking_level` (`""`) and non-Gemini-4 model
+    //    (`gemini-3.1-pro-preview`) do NOT trip on `thought_tokens == 0`.
+    {
+        ScopedTempDir scratch;
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        opt.batch_size = kZeroThoughtBatchSize;
+        opt.thinking_level.clear();
+        opt.thinking_budget = kZeroThinkingBudget;
+        fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+        const bj::object extracted = make_corpus_with_all_speakers({
+            make_entry(0, "dialogue", "太一", "「明示オフ一」"),
+            make_entry(0, "dialogue", "美希", "「明示オフ二」"),
+            make_entry(0, "dialogue", "見里", "「明示オフ三」"),
+        });
+        crc::write_file_text(opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        FakeTranslationTransport transport;
+        transport.set_thought_tokens_per_call(kZeroThoughtTokens);
+        transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
+        transport.register_translation("「明示オフ一」", "\"Explicit off one.\"");
+        transport.register_translation("「明示オフ二」", "\"Explicit off two.\"");
+        transport.register_translation("「明示オフ三」", "\"Explicit off three.\"");
+
+        tr::BatchTranslator translator(&transport);
+        const tr::TranslateReport non_high_report = translator.run(opt);
+        EXPECT_EQ(non_high_report.exit_code, tr::kExitOk);
+        EXPECT_EQ(non_high_report.translated_new, kFourElements);
+        EXPECT_EQ(non_high_report.remaining_uncached, 0u);
+
+        tr::GeminiTranslateOptions non_gemini4_opt = opt;
+        non_gemini4_opt.retranslate = true;
+        non_gemini4_opt.discard_cache = true;
+        non_gemini4_opt.model = "gemini-3.1-pro-preview";
+        non_gemini4_opt.thinking_level = "MEDIUM";
+        const tr::TranslateReport non_gemini4_report = translator.run(non_gemini4_opt);
+        EXPECT_EQ(non_gemini4_report.exit_code, tr::kExitOk);
+        EXPECT_EQ(non_gemini4_report.translated_new, kFourElements);
+        EXPECT_EQ(non_gemini4_report.remaining_uncached, 0u);
+
+        // `gemini-4-carbon` with `thinkingLevel=HIGH` is ALSO guarded: a 0-thought
+        // Batch 1 aborts immediately with `kExitFailure` and writes 0 lines.
+        ScopedTempDir carbon_scratch;
+        tr::GeminiTranslateOptions carbon_opt = make_live_options(carbon_scratch);
+        carbon_opt.batch_size = kZeroThoughtBatchSize;
+        carbon_opt.model = "gemini-4-carbon";
+        carbon_opt.thinking_level = "HIGH";
+        fs::create_directories(fs::u8path(carbon_opt.input_file).parent_path());
+        crc::write_file_text(carbon_opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        FakeTranslationTransport carbon_zero_transport;
+        carbon_zero_transport.set_thought_tokens_per_call(kZeroThoughtTokens);
+        carbon_zero_transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
+        carbon_zero_transport.register_translation("「明示オフ一」", "\"Explicit off one.\"");
+        carbon_zero_transport.register_translation("「明示オフ二」", "\"Explicit off two.\"");
+        carbon_zero_transport.register_translation("「明示オフ三」", "\"Explicit off three.\"");
+
+        tr::BatchTranslator carbon_translator(&carbon_zero_transport);
+        testing::internal::CaptureStdout();
+        const tr::TranslateReport carbon_report = carbon_translator.run(carbon_opt);
+        const std::string carbon_stdout = testing::internal::GetCapturedStdout();
+        EXPECT_EQ(carbon_report.exit_code, tr::kExitFailure);
+        ASSERT_EQ(carbon_zero_transport.call_count(), kSingleElementCount);
+        EXPECT_TRUE(carbon_zero_transport.requests()[0].retry_on_zero_thoughts);
+        EXPECT_EQ(carbon_report.translated_new, 0u);
+        EXPECT_NE(carbon_stdout.find("thinkingLevel=HIGH"), std::string::npos)
+            << carbon_stdout;
+        EXPECT_FALSE(fs::exists(fs::u8path(carbon_opt.cache_file)));
+    }
+
+    // 4. Deep H-scene sub-batch bisection returning `thought_tokens == 0` on a
+    //    4-line sub-slice in Batch 2 MUST NOT trigger `aborted_zero_thoughts`
+    //    and MUST disable `retry_on_zero_thoughts` on every `!is_top_level` slice.
+    {
+        constexpr int kBisectBatchSize = 8;
+        constexpr std::size_t kTotalBisectTestLines =
+            static_cast<std::size_t>(kBisectBatchSize * 2);
+        constexpr std::size_t kExpectedUnblockedTranslatedLines =
+            kTotalBisectTestLines - kSingleElementCount;
+        constexpr const char* kPersistentBlockedJp = "「あ……駄目っ！」";
+
+        ScopedTempDir scratch;
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        opt.batch_size = kBisectBatchSize;
+        fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+        std::vector<bj::object> rows;
+        for (int i = 1; i <= kBisectBatchSize; ++i) {
+            rows.push_back(make_entry(
+                0, "dialogue", "太一", "「通常バッチ一行" + std::to_string(i) + "」"));
+        }
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息一」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息二」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息三」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息四」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", kPersistentBlockedJp));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息六」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息七」"));
+        rows.push_back(make_entry(0, "dialogue", "冬子", "「吐息八」"));
+
+        const bj::object extracted = make_corpus_with_all_speakers(rows);
+        crc::write_file_text(opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        tr::Cache seed;
+        seed_glossary_and_coverage_line(seed);
+        tr::save_cache(seed, opt.cache_file);
+
+        FakeTranslationTransport transport;
+        for (int i = 1; i <= kBisectBatchSize; ++i) {
+            transport.register_translation(
+                "「通常バッチ一行" + std::to_string(i) + "」",
+                "\"Normal batch one line " + std::to_string(i) + ".\"");
+        }
+        transport.register_translation("「吐息一」", "\"Breath one.\"");
+        transport.register_translation("「吐息二」", "\"Breath two.\"");
+        transport.register_translation("「吐息三」", "\"Breath three.\"");
+        transport.register_translation("「吐息四」", "\"Breath four.\"");
+        transport.register_translation("「吐息六」", "\"Breath six.\"");
+        transport.register_translation("「吐息七」", "\"Breath seven.\"");
+        transport.register_translation("「吐息八」", "\"Breath eight.\"");
+        transport.block_jp(kPersistentBlockedJp);
+
+        // Force `thought_tokens = 0` on the unblocked 4-line left sub-slice of Batch 2.
+        bool saw_four_line_zero_thought_subslice = false;
+        std::size_t top_level_request_count = 0u;
+        std::size_t subslice_request_count = 0u;
+        transport.set_custom_hook(
+            [&](std::size_t, const tr::GeminiRequest& req,
+                const std::vector<std::string>& jps) -> std::optional<tr::GeminiResponse> {
+                if (jps.size() == static_cast<std::size_t>(kBisectBatchSize)) {
+                    ++top_level_request_count;
+                    EXPECT_TRUE(req.retry_on_zero_thoughts);
+                } else {
+                    ++subslice_request_count;
+                    EXPECT_FALSE(req.retry_on_zero_thoughts);
+                }
+                if (jps.size() == static_cast<std::size_t>(kZeroThoughtBatchSize) &&
+                    jps[0] == "「吐息一」") {
+                    saw_four_line_zero_thought_subslice = true;
+                    tr::GeminiResponse sub_ok;
+                    sub_ok.finish_reason = "STOP";
+                    sub_ok.text =
+                        "1. \"Breath one.\"\n2. \"Breath two.\"\n"
+                        "3. \"Breath three.\"\n4. \"Breath four.\"\n";
+                    sub_ok.prompt_tokens = kDefaultFakePromptTokens;
+                    sub_ok.output_tokens = kDefaultFakeOutputTokens;
+                    sub_ok.thought_tokens = kZeroThoughtTokens;
+                    return sub_ok;
+                }
+                return std::nullopt;
+            });
+
+        tr::BatchTranslator translator(&transport);
+        const tr::TranslateReport report = translator.run(opt);
+        EXPECT_TRUE(saw_four_line_zero_thought_subslice);
+        EXPECT_GT(top_level_request_count, 0u);
+        EXPECT_GT(subslice_request_count, 0u);
+        EXPECT_EQ(report.exit_code, tr::kExitOk);
+        EXPECT_EQ(report.blocked_count, kSingleElementCount);
+        EXPECT_EQ(report.translated_new, kExpectedUnblockedTranslatedLines);
+        EXPECT_TRUE(fs::exists(fs::u8path(opt.output_file)));
+        EXPECT_TRUE(fs::exists(fs::u8path(opt.tsv_file)));
+    }
+
+    // 5. Two consecutive top-level batches (`slice.size() >= 16`) with
+    //    `thought_tokens == 0` after Batch 1 reject caching Strike 1 (`Batch 2`)
+    //    and abort on Strike 2 (`Batch 3`) before Batch 4, preserving ONLY
+    //    thinking-verified Batch 1 in `translation_cache_gemini.json`.
+    {
+        constexpr int kSubsequentGateBatchSize = 16;
+        constexpr int kTotalTopBatches = 4;
+        constexpr std::size_t kExpectedCallsBeforeAbort = 3u;
+        constexpr std::size_t kExpectedSavedNewLines =
+            static_cast<std::size_t>(kSubsequentGateBatchSize);
+
+        ScopedTempDir scratch;
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        opt.batch_size = kSubsequentGateBatchSize;
+        fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+        std::vector<bj::object> rows;
+        const int total_lines = kSubsequentGateBatchSize * kTotalTopBatches;
+        for (int i = 1; i <= total_lines; ++i) {
+            rows.push_back(make_entry(
+                0, "dialogue", "太一", "「連続検証行" + std::to_string(i) + "」"));
+        }
+        const bj::object extracted = make_corpus_with_all_speakers(rows);
+        crc::write_file_text(opt.input_file,
+                             crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+        tr::Cache seed;
+        seed_glossary_and_coverage_line(seed);
+        tr::save_cache(seed, opt.cache_file);
+
+        FakeTranslationTransport transport;
+        for (int i = 1; i <= total_lines; ++i) {
+            transport.register_translation(
+                "「連続検証行" + std::to_string(i) + "」",
+                "\"Consecutive test line " + std::to_string(i) + ".\"");
+        }
+
+        // Call 0 (Batch 1, lines 1..16): thought_tokens = 30 (active -> cached).
+        // Call 1 (Batch 2, lines 17..32): thought_tokens = 0 (Strike 1 -> NOT cached).
+        // Call 2 (Batch 3, lines 33..48): thought_tokens = 0 (Strike 2 -> aborts!).
+        // Call 3 (Batch 4, lines 49..64): NEVER invoked.
+        transport.set_custom_hook(
+            [&](std::size_t call_idx, const tr::GeminiRequest&,
+                const std::vector<std::string>& jps) -> std::optional<tr::GeminiResponse> {
+                if (call_idx == 0u) {
+                    return std::nullopt;
+                }
+                std::string text;
+                for (std::size_t i = 0; i < jps.size(); ++i) {
+                    text += std::to_string(i + 1u) + ". \"Consecutive line " +
+                            std::to_string(i + 1u) + ".\"\n";
+                }
+                tr::GeminiResponse zero_resp;
+                zero_resp.finish_reason = "STOP";
+                zero_resp.text = std::move(text);
+                zero_resp.prompt_tokens = kDefaultFakePromptTokens;
+                zero_resp.output_tokens = kDefaultFakeOutputTokens;
+                zero_resp.thought_tokens = kZeroThoughtTokens;
+                return zero_resp;
+            });
+
+        tr::BatchTranslator translator(&transport);
+        testing::internal::CaptureStdout();
+        const tr::TranslateReport report = translator.run(opt);
+        const std::string stdout_log = testing::internal::GetCapturedStdout();
+
+        EXPECT_EQ(report.exit_code, tr::kExitFailure);
+        EXPECT_EQ(transport.call_count(), kExpectedCallsBeforeAbort);
+        EXPECT_EQ(report.translated_new, kExpectedSavedNewLines);
+        EXPECT_NE(stdout_log.find(
+                      "Refusing to cache 0-thought top-level MEDIUM batch (strike 1/2)"),
+                  std::string::npos)
+            << stdout_log;
+        EXPECT_NE(stdout_log.find(kExpectedZeroThoughtError), std::string::npos)
+            << stdout_log;
+
+        // Only thinking-verified Batch 1 (1..16) is persisted; 0-thought Batch 2
+        // (17..32) and aborted Batch 3 (33..48) NEVER enter the cache.
+        const tr::Cache saved = tr::load_cache(opt.cache_file);
+        EXPECT_EQ(saved.size(), kExpectedGlossarySize + 1u + kExpectedSavedNewLines);
+        EXPECT_TRUE(saved.contains("「連続検証行1」"));
+        EXPECT_TRUE(saved.contains("「連続検証行16」"));
+        EXPECT_FALSE(saved.contains("「連続検証行17」"));
+        EXPECT_FALSE(saved.contains("「連続検証行33」"));
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.output_file)));
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.tsv_file)));
+    }
+}
+
+TEST(LiveBatchTranslator, NormalizeCacheRewritesLfToCanonicalCrlfWithoutApiCalls) {
+    ScopedTempDir scratch;
+
+    // Partition 1: Mutually exclusive flags and empty cache_file rejected by option validation.
+    {
+        tr::GeminiTranslateOptions bad = make_live_options(scratch);
+        bad.normalize_cache = true;
+        bad.gate_only = true;
+        EXPECT_TRUE(tr::validate_gemini_options(bad).has_value());
+
+        bad.gate_only = false;
+        bad.retranslate = true;
+        EXPECT_TRUE(tr::validate_gemini_options(bad).has_value());
+
+        bad.retranslate = false;
+        bad.cache_file.clear();
+        EXPECT_TRUE(tr::validate_gemini_options(bad).has_value());
+    }
+
+    // Partition 2: Missing cache_file fails cleanly without creating a file or calling API.
+    {
+        FakeTranslationTransport transport;
+        tr::BatchTranslator translator(&transport);
+        tr::GeminiTranslateOptions missing = make_live_options(scratch);
+        missing.input_file.clear();
+        missing.normalize_cache = true;
+        missing.cache_file = (scratch.path() / "nonexistent_cache.json").u8string();
+
+        const tr::TranslateReport report = translator.run(missing);
+        EXPECT_EQ(report.exit_code, tr::kExitFailure);
+        EXPECT_EQ(transport.call_count(), 0u);
+        EXPECT_FALSE(fs::exists(fs::u8path(missing.cache_file)));
+    }
+
+    // Partition 3: LF-only cache with a failed JP echo is rewritten in-place into
+    // canonical insertion-ordered CRLF JSON with 0 API calls and seeded glossary.
+    {
+        FakeTranslationTransport transport;
+        tr::BatchTranslator translator(&transport);
+        tr::GeminiTranslateOptions opt = make_live_options(scratch);
+        opt.input_file.clear();
+        opt.normalize_cache = true;
+        opt.cache_file = (scratch.path() / "lf_cache.json").u8string();
+
+        const std::string lf_json =
+            "{\n"
+            "  \"「最初」\": \"\\\"First.\\\"\",\n"
+            "  \"「未翻訳」\": \"「未翻訳」\",\n"
+            "  \"「二番目」\": \"\\\"Second.\\\"\"\n"
+            "}\n";
+        crc::write_file(opt.cache_file, lf_json);
+
+        const tr::TranslateReport report = translator.run(opt);
+        EXPECT_EQ(report.exit_code, tr::kExitOk);
+        EXPECT_EQ(transport.call_count(), 0u);
+        EXPECT_EQ(report.usage.api_calls, 0);
+        EXPECT_EQ(report.cached_total, kExpectedGlossarySize + kTwoElements);
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.output_file)));
+        EXPECT_FALSE(fs::exists(fs::u8path(opt.tsv_file)));
+
+        const crc::Bytes raw = crc::read_file(opt.cache_file);
+        const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
+        const std::string expected_prefix =
+            "{\r\n"
+            " \"「最初」\": \"\\\"First.\\\"\",\r\n"
+            " \"「二番目」\": \"\\\"Second.\\\"\",\r\n";
+        ASSERT_GE(text.size(), expected_prefix.size());
+        EXPECT_EQ(text.substr(0u, expected_prefix.size()), expected_prefix);
+        ASSERT_GE(text.size(), 3u);
+        EXPECT_EQ(text.substr(text.size() - 3u), "\r\n}");
+
+        std::size_t bare_lf_count = 0u;
+        for (std::size_t i = 0u; i < text.size(); ++i) {
+            if (text[i] == '\n' && (i == 0u || text[i - 1u] != '\r')) {
+                ++bare_lf_count;
+            }
+        }
+        EXPECT_EQ(bare_lf_count, 0u);
+
+        const fs::path roundtrip = scratch.path() / "roundtrip.json";
+        tr::save_cache(tr::load_cache(opt.cache_file), roundtrip.u8string());
+        EXPECT_EQ(crc::read_file(roundtrip.u8string()), raw);
     }
 }
