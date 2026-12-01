@@ -8,10 +8,12 @@
 // Black-box component tests spanning bytecode extraction (`fav::extract`),
 // cast-roster gating, batched LLM translation (`fav::translate::translate_all`),
 // persistent resume cache & TSV generation (`fav::build_tsv`), and the proxy
-// DLL's runtime CP932 lookup + 58-column word-wrap consumer (`translator_logic`).
+// DLL's runtime CP932 lookup + 2D GDI text-layout consumer (`translator_logic`
+// & `fvp_text_layout`).
 #include "build_tsv/build_tsv.h"
 #include "common/util.h"
 #include "extract/extractor.h"
+#include "fvp_text_layout.h"
 #include "translate/gemini_client.h"
 #include "translate/translate_core.h"
 #include "translator_logic.h"
@@ -211,9 +213,125 @@ bool has_any_tmp_files(const fs::path& root) {
     return false;
 }
 
-std::string to_cp932_str(const std::string& utf8) {
-    const fav::Bytes b = fav::utf8_to_cp932_replace(utf8);
-    return std::string(reinterpret_cast<const char*>(b.data()), b.size());
+std::string escape_tildes_to_cp932_wave_dash(std::string_view en_text) {
+    std::string out;
+    out.reserve(en_text.size());
+    for (const char ch : en_text) {
+        if (ch == translator_logic::kFvpNewlineChar) {
+            out.push_back(static_cast<char>(translator_logic::kCp932WaveDashLead));
+            out.push_back(static_cast<char>(translator_logic::kCp932WaveDashTrail));
+            continue;
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+std::size_t count_cp932_wave_dashes(std::string_view cp932_text) noexcept {
+    std::size_t count = 0u;
+    for (std::size_t i = 0u; i + 1u < cp932_text.size(); ++i) {
+        const auto lead = static_cast<unsigned char>(cp932_text[i]);
+        const auto trail = static_cast<unsigned char>(cp932_text[i + 1u]);
+        if (lead == translator_logic::kCp932WaveDashLead &&
+            trail == translator_logic::kCp932WaveDashTrail) {
+            ++count;
+            ++i;
+        }
+    }
+    return count;
+}
+
+std::size_t count_raw_fvp_newlines(std::string_view cp932_text) noexcept {
+    std::size_t count = 0u;
+    for (std::size_t i = 0u; i < cp932_text.size(); ++i) {
+        const auto b = static_cast<unsigned char>(cp932_text[i]);
+        if (i + 1u < cp932_text.size() &&
+            b == translator_logic::kCp932WaveDashLead &&
+            static_cast<unsigned char>(cp932_text[i + 1u]) ==
+                translator_logic::kCp932WaveDashTrail) {
+            ++i;
+            continue;
+        }
+        if (cp932_text[i] == translator_logic::kFvpNewlineChar) {
+            ++count;
+        }
+    }
+    return count;
+}
+
+std::string unwrap_fvp_newlines_to_spaces(std::string_view wrapped_cp932) {
+    std::string out;
+    out.reserve(wrapped_cp932.size());
+    for (std::size_t i = 0u; i < wrapped_cp932.size(); ++i) {
+        if (i + 1u < wrapped_cp932.size() &&
+            static_cast<unsigned char>(wrapped_cp932[i]) ==
+                translator_logic::kCp932WaveDashLead &&
+            static_cast<unsigned char>(wrapped_cp932[i + 1u]) ==
+                translator_logic::kCp932WaveDashTrail) {
+            out.push_back(wrapped_cp932[i]);
+            out.push_back(wrapped_cp932[i + 1u]);
+            ++i;
+            continue;
+        }
+        out.push_back(wrapped_cp932[i] == translator_logic::kFvpNewlineChar
+                          ? ' '
+                          : wrapped_cp932[i]);
+    }
+    return out;
+}
+
+bool wrapped_preserves_all_source_chars(std::string_view en_text,
+                                        std::string_view wrapped_cp932,
+                                        int row_count) {
+    if (en_text.empty()) {
+        return wrapped_cp932.empty();
+    }
+    if (row_count < 1) {
+        return false;
+    }
+    const std::size_t expected_newlines = static_cast<std::size_t>(row_count - 1);
+    if (count_raw_fvp_newlines(wrapped_cp932) != expected_newlines) {
+        return false;
+    }
+    const std::size_t src_tildes = static_cast<std::size_t>(
+        std::count(en_text.begin(), en_text.end(), translator_logic::kFvpNewlineChar));
+    if (count_cp932_wave_dashes(wrapped_cp932) != src_tildes) {
+        return false;
+    }
+
+    const std::string src_escaped = escape_tildes_to_cp932_wave_dash(en_text);
+    std::size_t s = 0u;
+    std::size_t w = 0u;
+    while (w < wrapped_cp932.size()) {
+        if (wrapped_cp932[w] == translator_logic::kFvpNewlineChar) {
+            ++w;
+            while (s < src_escaped.size() && src_escaped[s] == ' ') {
+                ++s;
+            }
+            continue;
+        }
+        if (wrapped_cp932[w] == ' ') {
+            if (s >= src_escaped.size() || src_escaped[s] != ' ') {
+                return false;
+            }
+            ++w;
+            ++s;
+            if (w >= wrapped_cp932.size() ||
+                (wrapped_cp932[w] != ' ' &&
+                 wrapped_cp932[w] != translator_logic::kFvpNewlineChar)) {
+                while (s < src_escaped.size() && src_escaped[s] == ' ') {
+                    ++s;
+                }
+            }
+            continue;
+        }
+        if (s >= src_escaped.size() || wrapped_cp932[w] != src_escaped[s]) {
+            return false;
+        }
+        ++w;
+        ++s;
+    }
+    return s == src_escaped.size();
 }
 
 }  // namespace
@@ -471,13 +589,14 @@ TEST(TranslatePipelineCt,
 
     ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
 
-    // Pass 1 response: Lines 1-2 fold cleanly to 7-bit ASCII; Lines 3-6 contain
-    // post-sanitize_ascii non-ASCII UTF-8 (`ō`, `€`, emoji) or leaked kanji and
-    // must be rejected before entering cache.json or translation_table.tsv.
+    // Pass 1 response: Lines 1-3 fold cleanly to 7-bit ASCII (including macrons,
+    // NBSP, Japanese corner quotes, and degree symbols); Lines 4-6 contain
+    // unmappable UTF-8 (`€`, emoji) or leaked kanji and must be rejected before
+    // entering cache.json or translation_table.tsv.
     const std::string pass1_visible =
         "1. [Kuro] It’s okay. I promise, I promise. I won’t ever let you be alone.\n"
         "2. <Cherry blossoms|さくら> drifted quietly past the café window.\n"
-        "3. Tōya was waiting in front of the school gate all along.\n"
+        "3. [十夜] 「Tōya\u00A0waited at 18°C in front of the school gate.」\n"
         "4. It says tonight's train ticket costs 100€.\n"
         "5. Pale pink petals swayed gently on the night breeze 🌸\n"
         "6. It is a quiet 夜, Taiga.\n";
@@ -509,7 +628,9 @@ TEST(TranslatePipelineCt,
     ASSERT_NE(pass1_cache.get(kJpLine2NarrationCafe), nullptr);
     EXPECT_EQ(*pass1_cache.get(kJpLine2NarrationCafe),
               "Cherry blossoms drifted quietly past the cafe window.");
-    EXPECT_FALSE(pass1_cache.contains(kJpLine3ToyaGate));
+    ASSERT_NE(pass1_cache.get(kJpLine3ToyaGate), nullptr);
+    EXPECT_EQ(*pass1_cache.get(kJpLine3ToyaGate),
+              "\"Toya waited at 18 deg C in front of the school gate.\"");
     EXPECT_FALSE(pass1_cache.contains(kJpLine4TicketPrice));
     EXPECT_FALSE(pass1_cache.contains(kJpLine5NightPetals));
     EXPECT_FALSE(pass1_cache.contains(kJpLine6QuietNight));
@@ -518,12 +639,13 @@ TEST(TranslatePipelineCt,
     const fav::Bytes pass1_tsv_raw = fav::read_file(tsv_path);
     const std::string pass1_tsv(
         reinterpret_cast<const char*>(pass1_tsv_raw.data()), pass1_tsv_raw.size());
-    EXPECT_EQ(pass1_tsv.find(kJpLine3ToyaGate), std::string::npos);
+    EXPECT_NE(pass1_tsv.find(kJpLine3ToyaGate), std::string::npos);
     EXPECT_EQ(pass1_tsv.find(kJpLine4TicketPrice), std::string::npos);
     EXPECT_EQ(pass1_tsv.find(kJpLine5NightPetals), std::string::npos);
     EXPECT_EQ(pass1_tsv.find(kJpLine6QuietNight), std::string::npos);
 
     std::size_t pos = 0u;
+    std::size_t pass1_tsv_rows = 0u;
     while (pos < pass1_tsv.size()) {
         const std::size_t nl = pass1_tsv.find('\n', pos);
         std::string row = pass1_tsv.substr(
@@ -535,6 +657,7 @@ TEST(TranslatePipelineCt,
         if (row.empty()) {
             continue;
         }
+        ++pass1_tsv_rows;
         const std::size_t tab = row.find('\t');
         ASSERT_NE(tab, std::string::npos) << row;
         ASSERT_EQ(static_cast<std::size_t>(std::count(row.begin(), row.end(), '\t')),
@@ -546,14 +669,14 @@ TEST(TranslatePipelineCt,
             EXPECT_LT(b, kAsciiCeiling) << "Non-ASCII byte in TSV English column: " << en_col;
         }
     }
+    ASSERT_GE(pass1_tsv_rows, 3u);
 
-    // Pass 2 (Resume): only the 4 rejected lines must be re-requested, and clean
+    // Pass 2 (Resume): only the 3 rejected lines must be re-requested, and clean
     // ASCII replacements complete the runtime TSV.
     const std::string pass2_visible =
-        "1. Toya was waiting in front of the school gate all along.\n"
-        "2. It says tonight's train ticket costs 100 EUR.\n"
-        "3. Pale pink petals swayed gently on the night breeze.\n"
-        "4. It is a quiet night, Taiga.\n";
+        "1. It says tonight's train ticket costs 100 EUR.\n"
+        "2. Pale pink petals swayed gently on the night breeze.\n"
+        "3. It is a quiet night, Taiga.\n";
     endpoint.enqueue(make_wire_response(
         "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass2_visible));
 
@@ -565,15 +688,17 @@ TEST(TranslatePipelineCt,
         second_wire.at("contents").as_array().at(0u).as_object()
             .at("parts").as_array().at(0u).as_object()
             .at("text").as_string());
-    EXPECT_NE(second_prompt.find("Output EXACTLY 4 numbered translations"), std::string::npos)
+    EXPECT_NE(second_prompt.find("Output EXACTLY 3 numbered translations"), std::string::npos)
         << second_prompt;
-    EXPECT_NE(second_prompt.find(kJpLine3ToyaGate), std::string::npos);
+    EXPECT_NE(second_prompt.find(kJpLine4TicketPrice), std::string::npos);
+    EXPECT_EQ(second_prompt.find(kJpLine3ToyaGate), std::string::npos);
     EXPECT_EQ(second_prompt.find("1. [Kuro] 「大丈夫。"), std::string::npos);
 
     // Producer -> Real Proxy Consumer (`translator_logic`) verification:
-    // Load the generated TSV, re-key JP UTF-8 -> CP932 just like `LoadTranslations()`
-    // in `translator_favorite.cpp`, and verify exact/normalized lookup + 58-column
-    // space-padded wrapping on FVP runtime strings.
+    // Load the generated TSV, re-key JP UTF-8 -> CP932 using `Utf8ToCp932Strict`
+    // just like `LoadTranslationsFromPath()` in `translator_favorite.cpp`, and
+    // verify exact/normalized lookup + 58-column space-padded wrapping on FVP
+    // runtime strings.
     translator_logic::TranslationMap utf8_map;
     ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
     ASSERT_FALSE(utf8_map.empty());
@@ -585,11 +710,15 @@ TEST(TranslatePipelineCt,
             ASSERT_NE(b, kNullByte);
             ASSERT_LT(b, kAsciiCeiling) << en_ascii;
         }
-        cp932_map.emplace(to_cp932_str(jp_utf8), en_ascii);
+        std::string jp_cp932;
+        ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(jp_utf8, jp_cp932))
+            << "TSV key failed strict CP932 re-keying: " << jp_utf8;
+        cp932_map.emplace(std::move(jp_cp932), en_ascii);
     }
 
     // 1. Padded speaker nameplate `　クロ　` normalizes to `クロ` -> `"Kuro"`.
-    const std::string runtime_kuro_plate = to_cp932_str("　クロ　");
+    std::string runtime_kuro_plate;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict("　クロ　", runtime_kuro_plate));
     const std::string norm_kuro = translator_logic::NormalizeCp932LookupKey(
         runtime_kuro_plate.data(), runtime_kuro_plate.size());
     const std::string* kuro_en = translator_logic::FindTranslation(cp932_map, norm_kuro);
@@ -598,7 +727,8 @@ TEST(TranslatePipelineCt,
 
     // 2. Spoken line hits exact CP932 key and wraps cleanly on FVP's 58-col grid
     //    (56 chars + 2 spaces to reach col 58, then "alone." at col 0 of Row 2).
-    const std::string runtime_spoken = to_cp932_str(kJpLine1KuroPromise);
+    std::string runtime_spoken;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(kJpLine1KuroPromise, runtime_spoken));
     const std::string* promise_en =
         translator_logic::FindTranslation(cp932_map, runtime_spoken);
     ASSERT_NE(promise_en, nullptr);
@@ -606,7 +736,8 @@ TEST(TranslatePipelineCt,
               "It's okay. I promise, I promise. I won't ever let you be  alone.");
 
     // 3. Narration with leading `　` (`0x81 0x40`) normalizes to trimmed TSV key.
-    const std::string runtime_narration = to_cp932_str(kJpLine2NarrationCafe);
+    std::string runtime_narration;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(kJpLine2NarrationCafe, runtime_narration));
     const std::string norm_narration = translator_logic::NormalizeCp932LookupKey(
         runtime_narration.data(), runtime_narration.size());
     const std::string* narration_en =
@@ -614,9 +745,998 @@ TEST(TranslatePipelineCt,
     ASSERT_NE(narration_en, nullptr);
     EXPECT_EQ(*narration_en, "Cherry blossoms drifted quietly past the cafe window.");
 
-    // 4. Recovered Pass 2 line (`Toya`) is now present in the consumer table.
-    const std::string runtime_toya = to_cp932_str(kJpLine3ToyaGate);
+    // 4. Folded macron/degree Pass 1 line (`Toya`) and recovered Pass 2 line (`100 EUR`)
+    //    are both present in the consumer table.
+    std::string runtime_toya;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(kJpLine3ToyaGate, runtime_toya));
     const std::string* toya_en = translator_logic::FindTranslation(cp932_map, runtime_toya);
     ASSERT_NE(toya_en, nullptr);
-    EXPECT_EQ(*toya_en, "Toya was waiting in front of the school gate all along.");
+    EXPECT_EQ(*toya_en, "\"Toya waited at 18 deg C in front of the school gate.\"");
+
+    std::string runtime_ticket;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(kJpLine4TicketPrice, runtime_ticket));
+    const std::string* ticket_en = translator_logic::FindTranslation(cp932_map, runtime_ticket);
+    ASSERT_NE(ticket_en, nullptr);
+    EXPECT_EQ(*ticket_en, "It says tonight's train ticket costs 100 EUR.");
+}
+
+TEST(TranslatePipelineCt,
+     RecoversMaxTokensTruncationCountShiftAndRateLimitRewindWithoutCorruptingCache) {
+    constexpr int kFourLineBatch = 4;
+    constexpr int kTotalTwelveLines = 12;
+    constexpr std::size_t kExpectedEightCalls = 8u;
+
+    const ScopedTempDir sandbox("fav_ct_max_tokens_shift_and_429_rewind");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "translation_cache_gemini.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    std::vector<std::string> jp_lines;
+    jp_lines.reserve(static_cast<std::size_t>(kTotalTwelveLines));
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        const std::uint32_t haru_sub = append_speaker_subroutine(body, "　ハル　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (int i = 0; i < kTotalTwelveLines; ++i) {
+            const std::string jp =
+                "「桜の夜道を歩く台詞番号" + std::to_string(i + 1) + "」";
+            jp_lines.push_back(jp);
+            append_spoken_line(body, (i % 2 == 0) ? kuro_sub : haru_sub, jp);
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    class ScriptedEndpoint final : public gm::Endpoint {
+    public:
+        bj::value generate_content(std::string_view /*model*/,
+                                   const bj::object& /*wire_request*/,
+                                   int /*timeout_sec*/) override {
+            const std::size_t call = calls_++;
+            switch (call) {
+            case 0u:
+                // Batch 1 (4 lines): hits MAX_TOKENS mid-sentence on line 3 ->
+                // salvages lines 1-2, drops truncated line 3, and retries tail 3-4!
+                return make_wire_response(
+                    "MAX_TOKENS", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Walk line 1.\"\n"
+                    "2. \"Walk line 2.\"\n"
+                    "3. \"Cut off mid-sent");
+            case 1u:
+                // Batch 1 tail recovery (lines 3-4): completes cleanly.
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Walk line 3.\"\n"
+                    "2. \"Walk line 4.\"\n");
+            case 2u:
+                // Batch 2 (4 lines): merges two lines and returns only 3/4 ->
+                // rejected to prevent numbering shift; triggers no-context retry.
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Shifted 1.\"\n2. \"Shifted 2.\"\n3. \"Shifted 3.\"\n");
+            case 3u:
+                // Batch 2 no-context retry: still 3/4 -> bisects into 2 + 2.
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Still shifted 1.\"\n2. \"Still shifted 2.\"\n3. \"Still shifted 3.\"\n");
+            case 4u:
+                // Batch 2 left half (lines 5-6).
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Walk line 5.\"\n2. \"Walk line 6.\"\n");
+            case 5u:
+                // Batch 2 right half (lines 7-8).
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Walk line 7.\"\n2. \"Walk line 8.\"\n");
+            case 6u:
+                // Batch 3 (lines 9-12): hits HTTP 429 rate limit -> rewinds batch!
+                throw gm::RateLimitError("HTTP 429 rate limit reached");
+            default:
+                // Batch 3 retry after rewind (lines 9-12): succeeds with zero skipped lines.
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Walk line 9.\"\n"
+                    "2. \"Walk line 10.\"\n"
+                    "3. \"Walk line 11.\"\n"
+                    "4. \"Walk line 12.\"\n");
+            }
+        }
+
+        std::size_t calls() const noexcept { return calls_; }
+
+    private:
+        std::size_t calls_ = 0u;
+    };
+
+    ScriptedEndpoint endpoint;
+    tr::TranslateOptions opt;
+    opt.batch_size = kFourLineBatch;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    EXPECT_EQ(endpoint.calls(), kExpectedEightCalls);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    const tr::Cache cache = tr::load_cache(cache_path);
+    ASSERT_EQ(jp_lines.size(), static_cast<std::size_t>(kTotalTwelveLines));
+    for (int i = 0; i < kTotalTwelveLines; ++i) {
+        const std::string* en = cache.get(jp_lines[static_cast<std::size_t>(i)]);
+        ASSERT_NE(en, nullptr) << "Missing recovered line " << (i + 1);
+        EXPECT_EQ(*en, "\"Walk line " + std::to_string(i + 1) + ".\"");
+    }
+
+    translator_logic::TranslationMap utf8_map;
+    ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
+    for (int i = 0; i < kTotalTwelveLines; ++i) {
+        const std::string* tsv_en = translator_logic::FindTranslation(
+            utf8_map, jp_lines[static_cast<std::size_t>(i)]);
+        ASSERT_NE(tsv_en, nullptr) << "Missing TSV row for line " << (i + 1);
+        EXPECT_EQ(*tsv_en, "\"Walk line " + std::to_string(i + 1) + ".\"");
+    }
+}
+
+TEST(TranslatePipelineCt, RefusedSpeakerGateStopsBeforeSpendingOrMutatingExistingFiles) {
+    constexpr int kRefusedGateExitCode = 2;
+
+    const ScopedTempDir sandbox("fav_ct_refused_gate");
+    const fs::path& dir = sandbox.path();
+    const std::string cache = (dir / "cache.json").u8string();
+    const std::string out = (dir / "translated.json").u8string();
+    const std::string tsv = (dir / "translation_table.tsv").u8string();
+    const std::string sentinel = "{\"朝が来た。\": \"Morning came.\"}";
+    fav::write_file(cache, sentinel);
+    fav::write_file(out, sentinel);
+
+    QueuedEndpoint endpoint;
+    tr::TranslateOptions opt;
+    opt.hcb_file = (dir / "missing_Sakura.hcb").u8string();
+    opt.input_file = (dir / "extracted.json").u8string();
+    opt.cache_file = cache;
+    opt.output_file = out;
+    opt.tsv_file = tsv;
+    opt.last_translate_dir = (dir / "last").u8string();
+    opt.endpoint = &endpoint;
+    opt.fresh_run = true;
+
+    EXPECT_EQ(tr::translate_all(opt), kRefusedGateExitCode);
+    EXPECT_EQ(endpoint.call_count(), 0u);
+    const fav::Bytes cache_after = fav::read_file(cache);
+    const fav::Bytes out_after = fav::read_file(out);
+    EXPECT_EQ(std::string(cache_after.begin(), cache_after.end()), sentinel);
+    EXPECT_EQ(std::string(out_after.begin(), out_after.end()), sentinel);
+    EXPECT_FALSE(fs::exists(fs::u8path(tsv)));
+}
+
+TEST(TranslatePipelineCt, BatchOneZeroThoughtAbortsWithoutMutatingCacheOrCallingNextBatch) {
+    constexpr int kBatchSize = 4;
+
+    const ScopedTempDir sandbox("fav_ct_batch1_zero_thought_abort");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (int i = 0; i < 8; ++i) {
+            append_spoken_line(
+                body, kuro_sub, "「夜の桜が揺れる場面番号" + std::to_string(i + 1) + "」");
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    const std::string initial_cache = "{\"朝が来た。\": \"Morning came.\"}";
+    fav::write_file(cache_path, initial_cache);
+
+    QueuedEndpoint endpoint;
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kZeroTokens,
+        make_numbered_block("ZeroThought", kBatchSize)));
+
+    tr::TranslateOptions opt;
+    opt.batch_size = kBatchSize;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    EXPECT_EQ(tr::translate_all(opt), kFatalRuntimeExitCode);
+    EXPECT_EQ(endpoint.call_count(), 1u);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    const fav::Bytes disk_cache = fav::read_file(cache_path);
+    EXPECT_EQ(std::string(disk_cache.begin(), disk_cache.end()), initial_cache);
+    EXPECT_FALSE(fs::exists(fs::u8path(output_path)));
+    EXPECT_FALSE(fs::exists(fs::u8path(tsv_path)));
+}
+
+TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZeroThoughtBreaker) {
+    constexpr int kBatchSize = 4;
+
+    const ScopedTempDir sandbox("fav_ct_refusal_bisection");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    constexpr const char* kLines[] = {
+        "「窓の外で桜が揺れている」",
+        "「静かな夜の風が頬を撫でた」",
+        "「二人の影が廊下に重なった」",
+        "「禁則対象の台詞がここにある」",
+    };
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (const char* jp : kLines) {
+            append_spoken_line(body, kuro_sub, jp);
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    QueuedEndpoint endpoint;
+    endpoint.enqueue(make_wire_response(
+        "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, ""));
+    endpoint.enqueue(make_wire_response(
+        "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, ""));
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kZeroTokens,
+        "1. \"Cherry blossoms sway outside the window.\"\n"
+        "2. \"A quiet night breeze brushed my cheek.\"\n"));
+    endpoint.enqueue(make_wire_response(
+        "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, ""));
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kZeroTokens,
+        "1. \"Our shadows overlapped in the hallway.\"\n"));
+    endpoint.enqueue(make_wire_response(
+        "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, ""));
+
+    tr::TranslateOptions opt;
+    opt.batch_size = kBatchSize;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    EXPECT_EQ(endpoint.call_count(), 6u);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    const tr::Cache saved = tr::load_cache(cache_path);
+    ASSERT_NE(saved.get(kLines[0]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[0]), "\"Cherry blossoms sway outside the window.\"");
+    ASSERT_NE(saved.get(kLines[1]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[1]), "\"A quiet night breeze brushed my cheek.\"");
+    ASSERT_NE(saved.get(kLines[2]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[2]), "\"Our shadows overlapped in the hallway.\"");
+    EXPECT_FALSE(saved.contains(kLines[3]));
+}
+
+TEST(TranslatePipelineCt,
+     EmptyCandidateApiErrorSplitsImmediatelyRescuesSiblingsAndRecordsNoTextLeaf) {
+    constexpr int kBatchSize = 4;
+    constexpr std::size_t kExpectedFiveCalls = 5u;
+
+    const ScopedTempDir sandbox("fav_ct_empty_candidate_bisection");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+    const std::string log_dir = (dir / "last_gemini_translate").u8string();
+
+    constexpr const char* kLines[] = {
+        "「桜の花びらが窓辺を舞った」",
+        "「静かな夜に時計の音が響いた」",
+        "「二人の約束は今も胸に残っている」",
+        "「思考暴走を引き起こす難解な一行」",
+    };
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (const char* jp : kLines) {
+            append_spoken_line(body, kuro_sub, jp);
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    auto make_thought_only_wire_response = []() {
+        bj::object thought_part;
+        thought_part["thought"] = true;
+        thought_part["text"] = "internal reasoning exhausted token ceiling...";
+        bj::array parts;
+        parts.emplace_back(std::move(thought_part));
+
+        bj::object content;
+        content["role"] = "model";
+        content["parts"] = std::move(parts);
+
+        bj::object candidate;
+        candidate["content"] = std::move(content);
+        candidate["finishReason"] = "MAX_TOKENS";
+
+        bj::array candidates;
+        candidates.emplace_back(std::move(candidate));
+
+        bj::object usage;
+        usage["promptTokenCount"] = kPromptTokens;
+        usage["candidatesTokenCount"] = kZeroTokens;
+        usage["thoughtsTokenCount"] = 16384;
+        usage["cachedContentTokenCount"] = kZeroTokens;
+
+        bj::object response;
+        response["candidates"] = std::move(candidates);
+        response["usageMetadata"] = std::move(usage);
+        return response;
+    };
+
+    QueuedEndpoint endpoint;
+    // Call 1 (top-level 4 lines): thought-only MAX_TOKENS -> parse_gemini_response_json
+    // throws "response candidate contains no non-thought text output". Must split
+    // immediately into 2 + 2 without re-running size 4!
+    endpoint.enqueue(make_thought_only_wire_response());
+    // Call 2 (left half: lines 1-2): succeeds cleanly.
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        "1. \"Cherry blossom petals danced by the window.\"\n"
+        "2. \"The clock ticked through the quiet night.\"\n"));
+    // Call 3 (right half: lines 3-4): thought-only again -> splits to 1 + 1.
+    endpoint.enqueue(make_thought_only_wire_response());
+    // Call 4 (line 3): succeeds cleanly.
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        "1. \"Our promise still lingers in my heart.\"\n"));
+    // Call 5 (line 4, size 1): thought-only even at size 1 -> isolated to blocked_lines.json.
+    endpoint.enqueue(make_thought_only_wire_response());
+
+    tr::TranslateOptions opt;
+    opt.batch_size = kBatchSize;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = log_dir;
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    ASSERT_EQ(endpoint.call_count(), kExpectedFiveCalls);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    // Verify Call 2 immediately split to 2 lines (no redundant 4-line retry).
+    const std::string call2_prompt(
+        endpoint.recorded_requests().at(1u)
+            .at("contents").as_array().at(0u).as_object()
+            .at("parts").as_array().at(0u).as_object()
+            .at("text").as_string());
+    EXPECT_NE(call2_prompt.find("Output EXACTLY 2 numbered translations"),
+              std::string::npos) << call2_prompt;
+
+    const tr::Cache saved = tr::load_cache(cache_path);
+    ASSERT_NE(saved.get(kLines[0]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[0]), "\"Cherry blossom petals danced by the window.\"");
+    ASSERT_NE(saved.get(kLines[1]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[1]), "\"The clock ticked through the quiet night.\"");
+    ASSERT_NE(saved.get(kLines[2]), nullptr);
+    EXPECT_EQ(*saved.get(kLines[2]), "\"Our promise still lingers in my heart.\"");
+    EXPECT_FALSE(saved.contains(kLines[3]));
+
+    const fs::path blocked_path = fs::u8path(log_dir) / "blocked_lines.json";
+    ASSERT_TRUE(fs::exists(blocked_path));
+    const bj::array blocked = fav::json_parse_file(blocked_path.u8string()).as_array();
+    ASSERT_EQ(blocked.size(), 1u);
+    EXPECT_EQ(std::string(blocked[0].as_object().at("jp").as_string()), kLines[3]);
+    EXPECT_EQ(std::string(blocked[0].as_object().at("reason").as_string()), "NO_TEXT_OUTPUT");
+}
+
+TEST(TranslatePipelineCt, ConsecutiveApiErrorsAbortWithCacheFlushAndResetOnProgress) {
+    constexpr int kBatchSize = 2;
+    constexpr int kTotalBatches = 12;
+    constexpr int kTotalLines = kBatchSize * kTotalBatches;
+    constexpr std::size_t kExpectedCallsBeforeAbort = 11u;
+
+    const ScopedTempDir sandbox("fav_ct_consecutive_api_error_breaker");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    std::vector<std::string> jp_lines;
+    jp_lines.reserve(static_cast<std::size_t>(kTotalLines));
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (int i = 0; i < kTotalLines; ++i) {
+            const std::string jp = "「連続障害検証の台詞番号" + std::to_string(i + 1) + "」";
+            jp_lines.push_back(jp);
+            append_spoken_line(body, kuro_sub, jp);
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    class FaultingEndpoint final : public gm::Endpoint {
+    public:
+        bj::value generate_content(std::string_view /*model*/,
+                                   const bj::object& /*wire_request*/,
+                                   int /*timeout_sec*/) override {
+            const std::size_t idx = calls_++;
+            // Batch 1 (idx 0): OK -> progress
+            // Batches 2..5 (idx 1..4): 4 consecutive ApiErrors (below limit 5) -> continue
+            // Batch 6 (idx 5): OK -> progress resets consecutive_api_errors to 0
+            // Batches 7..11 (idx 6..10): 5 consecutive ApiErrors -> must flush cache and abort!
+            if (idx == 0u) {
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Batch one line one.\"\n2. \"Batch one line two.\"\n");
+            }
+            if (idx == 5u) {
+                return make_wire_response(
+                    "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+                    "1. \"Batch six line one.\"\n2. \"Batch six line two.\"\n");
+            }
+            throw gm::ApiError("HTTP 503 upstream overloaded");
+        }
+
+        std::size_t calls() const noexcept { return calls_; }
+
+    private:
+        std::size_t calls_ = 0u;
+    };
+
+    FaultingEndpoint endpoint;
+    tr::TranslateOptions opt;
+    opt.batch_size = kBatchSize;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    ASSERT_EQ(tr::translate_all(opt), kFatalRuntimeExitCode);
+    ASSERT_EQ(endpoint.calls(), kExpectedCallsBeforeAbort);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    // Cache must be atomically flushed with Batch 1 and Batch 6 preserved,
+    // and Batch 12 never reached.
+    const tr::Cache saved = tr::load_cache(cache_path);
+    ASSERT_NE(saved.get(jp_lines[0]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[0]), "\"Batch one line one.\"");
+    ASSERT_NE(saved.get(jp_lines[1]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[1]), "\"Batch one line two.\"");
+    ASSERT_NE(saved.get(jp_lines[10]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[10]), "\"Batch six line one.\"");
+    ASSERT_NE(saved.get(jp_lines[11]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[11]), "\"Batch six line two.\"");
+    EXPECT_FALSE(saved.contains(jp_lines[2]));
+    EXPECT_FALSE(saved.contains(jp_lines[22]));
+}
+
+TEST(TranslatePipelineCt, MaxBudgetEurCapStopsCleanlyAfterFirstBatchAndFlushesCache) {
+    constexpr int kBatchSize = 4;
+    constexpr std::int64_t kHighPromptTokens = 5000;
+    constexpr std::int64_t kHighCandidateTokens = 1000;
+    constexpr std::int64_t kHighThoughtTokens = 1000;
+    constexpr double kTightBudgetEur = 0.01;
+
+    const ScopedTempDir sandbox("fav_ct_budget_cap");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    std::vector<std::string> lines;
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (int i = 0; i < 8; ++i) {
+            const std::string jp = "「予算上限テストの台詞" + std::to_string(i + 1) + "」";
+            lines.push_back(jp);
+            append_spoken_line(body, kuro_sub, jp);
+        }
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    QueuedEndpoint endpoint;
+    endpoint.enqueue(make_wire_response(
+        "STOP", kHighPromptTokens, kHighCandidateTokens, kHighThoughtTokens,
+        make_numbered_block("Budget", kBatchSize)));
+
+    tr::TranslateOptions opt;
+    opt.batch_size = kBatchSize;
+    opt.max_budget_eur = kTightBudgetEur;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    EXPECT_EQ(endpoint.call_count(), 1u);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    const tr::Cache saved = tr::load_cache(cache_path);
+    ASSERT_NE(saved.get(lines[0]), nullptr);
+    EXPECT_EQ(*saved.get(lines[0]), "Budget line 1.");
+    EXPECT_FALSE(saved.contains(lines[4]));
+}
+
+TEST(TranslatePipelineCt, NonDialogueAssetPathsAndSpriteTagsBypassLlmCacheAndTsv) {
+    const ScopedTempDir sandbox("fav_ct_asset_immunity");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "cache.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    constexpr const char* kAssetStrings[] = {
+        "graph_bs/CHR_クロ_基_私服ネコU",
+        "graph_bg/BG01_夜",
+        "_制服_吹出L",
+        "_私服めがね_吹出R",
+    };
+    constexpr const char* kDialogue1 = "「今夜も桜が綺麗だね」";
+    constexpr const char* kDialogue2 = "「ずっと隣にいてくれる？」";
+
+    {
+        fav::Bytes body;
+        const std::uint32_t kuro_sub = append_speaker_subroutine(body, "　クロ　");
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        for (const char* asset : kAssetStrings) {
+            append_hcb_push_string(body, asset);
+        }
+        append_spoken_line(body, kuro_sub, kDialogue1);
+        append_spoken_line(body, kuro_sub, kDialogue2);
+        body.push_back(kReturnOp);
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    QueuedEndpoint endpoint;
+    endpoint.enqueue(make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        "1. \"The cherry blossoms are lovely tonight.\"\n"
+        "2. \"Will you stay right beside me?\"\n"));
+
+    tr::TranslateOptions opt;
+    opt.batch_size = 10;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    ASSERT_EQ(endpoint.call_count(), 1u);
+
+    // Verify ZERO asset/sprite strings entered the LLM request prompt.
+    const std::string sent_prompt(
+        endpoint.recorded_requests().at(0u)
+            .at("contents").as_array().at(0u).as_object()
+            .at("parts").as_array().at(0u).as_object()
+            .at("text").as_string());
+    EXPECT_NE(sent_prompt.find("Output EXACTLY 2 numbered translations"), std::string::npos)
+        << sent_prompt;
+    for (const char* asset : kAssetStrings) {
+        EXPECT_EQ(sent_prompt.find(asset), std::string::npos) << asset;
+    }
+
+    // Verify ZERO asset/sprite strings entered cache.json or translation_table.tsv.
+    const tr::Cache cache = tr::load_cache(cache_path);
+    translator_logic::TranslationMap utf8_map;
+    ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
+    for (const char* asset : kAssetStrings) {
+        EXPECT_FALSE(cache.contains(asset)) << asset;
+        EXPECT_EQ(translator_logic::FindTranslation(utf8_map, asset), nullptr) << asset;
+    }
+
+    ASSERT_NE(translator_logic::FindTranslation(utf8_map, kDialogue1), nullptr);
+    EXPECT_EQ(*translator_logic::FindTranslation(utf8_map, kDialogue1),
+              "\"The cherry blossoms are lovely tonight.\"");
+    ASSERT_NE(translator_logic::FindTranslation(utf8_map, kDialogue2), nullptr);
+    EXPECT_EQ(*translator_logic::FindTranslation(utf8_map, kDialogue2),
+              "\"Will you stay right beside me?\"");
+}
+
+TEST(TranslatePipelineCt, RebuildTableShrinkingSetAndCachePurgeRemovesStaleCorruptEntries) {
+    const ScopedTempDir sandbox("fav_ct_rebuild_shrinking_set");
+    const fs::path& dir = sandbox.path();
+    const std::string translated_path = (dir / "translated_text.json").u8string();
+    const std::string cache_path = (dir / "translation_cache_gemini.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    auto make_doc = [](bj::array lines) {
+        bj::object script;
+        script["lines"] = std::move(lines);
+        bj::object root;
+        root["Sakura.hcb"] = std::move(script);
+        return bj::serialize(bj::value(std::move(root)));
+    };
+    auto row = [](const char* jp, const char* en) {
+        bj::object o;
+        o["content"] = jp;
+        o["translated"] = en;
+        return o;
+    };
+
+    // Pass 1: dirty cache & translated_text.json containing valid dialogue, sprite tag,
+    // asset path, and non-ASCII/leaked-JP rows.
+    fav::write_file(translated_path, make_doc(bj::array{
+        row("「おはよう」", "\"Good morning.\""),
+        row("「また明日」", "\"See you tomorrow.\""),
+        row("「十夜」", "「十夜」"),
+        row("_制服_吹出L", "_Uniform_Bubble L"),
+        row("graph_bs/CHR_クロ_基_私服ネコU", "CHR Kuro U"),
+    }));
+    tr::Cache dirty_cache;
+    dirty_cache.set("「おはよう」", "\"Good morning.\"");
+    dirty_cache.set("「また明日」", "\"See you tomorrow.\"");
+    dirty_cache.set("_制服_吹出L", "_Uniform_Bubble L");
+    dirty_cache.set("graph_bs/CHR_クロ_基_私服ネコU", "CHR Kuro U");
+    dirty_cache.set("「十夜」", "Tōya");
+    tr::save_cache(dirty_cache, cache_path);
+
+    ASSERT_EQ(fav::build_tsv::run_build(translated_path, cache_path, tsv_path),
+              kSuccessExitCode);
+    {
+        translator_logic::TranslationMap pass1_map;
+        ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, pass1_map));
+        ASSERT_EQ(pass1_map.size(), 2u);
+        EXPECT_EQ(translator_logic::FindTranslation(pass1_map, "「十夜」"), nullptr);
+    }
+
+    // Purge dirty cache and shrink translated_text.json to only line 1 -> Pass 2 rebuild
+    // must drop the removed line and keep zero stale/corrupt/asset rows.
+    tr::Cache cleaned = tr::load_cache(cache_path);
+    EXPECT_EQ(tr::purge_failed_entries(cleaned), 3u);
+    tr::save_cache(cleaned, cache_path);
+
+    fav::write_file(translated_path, make_doc(bj::array{
+        row("「おはよう」", "\"Good morning.\""),
+    }));
+    ASSERT_EQ(fav::build_tsv::run_build(translated_path, cache_path, tsv_path),
+              kSuccessExitCode);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    translator_logic::TranslationMap utf8_map;
+    ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
+    ASSERT_EQ(utf8_map.size(), 1u);
+    ASSERT_NE(translator_logic::FindTranslation(utf8_map, "「おはよう」"), nullptr);
+    EXPECT_EQ(*translator_logic::FindTranslation(utf8_map, "「おはよう」"),
+              "\"Good morning.\"");
+    EXPECT_EQ(translator_logic::FindTranslation(utf8_map, "「また明日」"), nullptr);
+    EXPECT_EQ(translator_logic::FindTranslation(utf8_map, "_制服_吹出L"), nullptr);
+    EXPECT_EQ(translator_logic::FindTranslation(utf8_map, "graph_bs/CHR_クロ_基_私服ネコU"),
+              nullptr);
+}
+
+TEST(TranslatePipelineCt, UpperTailTranslatedLinesFitFvpDialogueAndBacklogBoxes) {
+    constexpr std::size_t kExpectedScreenshotLen = 198u;
+    constexpr std::size_t kExpectedCorpusMaxLen = 292u;
+    constexpr std::size_t kExpectedProjectedWorstLen = 346u;
+    constexpr std::size_t kExpectedTildeCount = 3u;
+
+    static constexpr std::string_view kEnScreenshot198 =
+        "Just like someone speaking to another person for the first time after shutting "
+        "themselves away for a long, long while, she sometimes stumbles over her words "
+        "here and there until her tongue warms up.";
+    static constexpr std::string_view kEnCorpusMax292 =
+        "Even though the final evening train had already vanished beyond the distant "
+        "crossing, she kept watching the pale pink cherry blossom petals drift silently "
+        "across the moonlit platform as if waiting for a promise that neither of them "
+        "had ever dared to speak aloud before the quiet winter ended.";
+    static constexpr std::string_view kEnProjectedWorst346 =
+        "\"Whenever the warm night wind carries the faint scent of cherry blossoms through "
+        "the open classroom window, I remember how we used to walk down the cobblestone "
+        "slope together after dusk, trading silly stories about the shining stars and "
+        "swearing that no matter how many seasons passed us by, we would always find our "
+        "way back to this quiet hill.\"";
+    static constexpr std::string_view kEnTildePunctuation =
+        "\"Ehh~? You call that perfect, Taiga~? Even after staying up all night listening "
+        "to the spring breeze under the cherry trees~?\"";
+    static constexpr std::string_view kEnControlDelimiters =
+        "\"The signpost listed <North Gate>, [East Stairs], and {Midnight Bell} together, "
+        "warning travelers not to miss the last lantern before dawn.\"";
+
+    static_assert(kEnScreenshot198.size() == kExpectedScreenshotLen);
+    static_assert(kEnCorpusMax292.size() == kExpectedCorpusMaxLen);
+    static_assert(kEnProjectedWorst346.size() == kExpectedProjectedWorstLen);
+
+    struct UpperTailSample {
+        const char* label;
+        const char* jp_runtime;
+        std::string_view expected_en;
+        std::size_t expected_tildes;
+    };
+
+    static constexpr UpperTailSample kSamples[] = {
+        {
+            "screenshot_198",
+            "　まるで長いながい間引きこもっていて、久しぶりに人と会話をするのだというふうに、舌先が暖まるまでは言葉を所々詰まらせたりもする。",
+            kEnScreenshot198,
+            0u,
+        },
+        {
+            "corpus_max_292",
+            "　最終電車が遠くの踏切を越えて消えたあとも、彼女はまるで長い冬が終わる前に口にできなかった約束を待つかのように、月明かりのホームを舞う桜を見つめ続けていた。",
+            kEnCorpusMax292,
+            0u,
+        },
+        {
+            "projected_worst_346",
+            "「開け放した教室の窓から夜の風が桜の香りを運んでくるたび、夕暮れの石畳の坂道を二人で歩きながら、いくつ季節が巡ってもまたこの静かな丘へ戻ってこようと誓った夜を思い出すんだ」",
+            kEnProjectedWorst346,
+            0u,
+        },
+        {
+            "tilde_escape",
+            "「えへへ～、大雅ったら、そんな顔してどうしたの～？　まさか完璧だなんて言うつもり～？」",
+            kEnTildePunctuation,
+            kExpectedTildeCount,
+        },
+        {
+            "fvp_delimiters",
+            "「案内板には北門と東階段と真夜中の鐘の合図が全部まとめて書かれていて、夜明け前に最後の灯りを見落とさないよう警告していたんだ」",
+            kEnControlDelimiters,
+            0u,
+        },
+    };
+
+    const ScopedTempDir sandbox("fav_ct_upper_tail_2d_gdi_layout");
+    const fs::path& dir = sandbox.path();
+    const std::string translated_path = (dir / "translated_text.json").u8string();
+    const std::string cache_path = (dir / "translation_cache_gemini.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+
+    bj::array lines;
+    tr::Cache cache;
+    for (const auto& sample : kSamples) {
+        bj::object entry;
+        entry["content"] = sample.jp_runtime;
+        entry["translated"] = std::string(sample.expected_en);
+        lines.emplace_back(std::move(entry));
+        cache.set(sample.jp_runtime, std::string(sample.expected_en));
+    }
+    bj::object script;
+    script["lines"] = std::move(lines);
+    bj::object root;
+    root["Sakura.hcb"] = std::move(script);
+    fav::write_file(translated_path, bj::serialize(bj::value(std::move(root))));
+    tr::save_cache(cache, cache_path);
+
+    const fav::Bytes orig_translated = fav::read_file(translated_path);
+    const fav::Bytes orig_cache = fav::read_file(cache_path);
+
+    ASSERT_EQ(fav::build_tsv::run_build(translated_path, cache_path, tsv_path),
+              kSuccessExitCode);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+    EXPECT_EQ(fav::read_file(translated_path), orig_translated);
+    EXPECT_EQ(fav::read_file(cache_path), orig_cache);
+
+    translator_logic::TranslationMap utf8_map;
+    ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
+    ASSERT_EQ(utf8_map.size(), std::size(kSamples));
+
+    translator_logic::TranslationMap cp932_map;
+    for (const auto& [jp_utf8, en_ascii] : utf8_map) {
+        std::string jp_cp932;
+        ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(jp_utf8, jp_cp932))
+            << "TSV key failed strict CP932 conversion: " << jp_utf8;
+        cp932_map.emplace(std::move(jp_cp932), en_ascii);
+    }
+    ASSERT_EQ(cp932_map.size(), std::size(kSamples));
+
+    std::string meiryo_cp932;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict("メイリオ", meiryo_cp932));
+
+    struct FaceProfile {
+        const char* name;
+        std::string_view probe_face;
+        std::string_view global_face;
+        std::int16_t font_id;
+        bool expect_ms_pgothic_upgrade;
+    };
+
+    const FaceProfile profiles[] = {
+        {
+            "default_ms_pgothic",
+            translator_logic::kCp932FaceMsPGothic,
+            translator_logic::kCp932FaceMsGothic,
+            translator_logic::kFvpFontIdGlobalDefault,
+            true,
+        },
+        {
+            "explicit_ms_gothic",
+            translator_logic::kCp932FaceMsGothic,
+            translator_logic::kCp932FaceMsGothic,
+            translator_logic::kFvpFontIdMsGothic,
+            false,
+        },
+        {
+            "explicit_meiryo",
+            meiryo_cp932,
+            meiryo_cp932,
+            translator_logic::kFvpFontIdGlobalDefault,
+            false,
+        },
+    };
+
+    translator_logic::GdiFvpGlyphMeasurer measurer;
+    const auto& primary_tier = translator_logic::kEnglishStyleTiers[0];
+
+    for (const auto& profile : profiles) {
+        const std::string resolved_face = measurer.ResolveActiveFontFaceA(
+            profile.probe_face, primary_tier.font_size,
+            primary_tier.outline_size, primary_tier.shadow_dist);
+        ASSERT_FALSE(resolved_face.empty()) << profile.name;
+        const std::string resolved_face_utf8 = fav::cp932_to_utf8_replace(
+            reinterpret_cast<const std::uint8_t*>(resolved_face.data()),
+            resolved_face.size());
+
+        translator_logic::FvpTextBoxMetrics dialogue_box =
+            translator_logic::MakeDialogueBoxMetrics(profile.global_face);
+        dialogue_box.style.font_id = profile.font_id;
+
+        translator_logic::FvpTextBoxMetrics backlog_box =
+            translator_logic::MakeBacklogBoxMetrics(profile.global_face);
+        backlog_box.style.font_id = profile.font_id;
+
+        struct SurfaceTarget {
+            const char* name;
+            const translator_logic::FvpTextBoxMetrics* box;
+            int expected_usable_w;
+            int expected_effective_h;
+        };
+        const SurfaceTarget surfaces[] = {
+            {
+                "dialogue",
+                &dialogue_box,
+                translator_logic::kFvpDialogueUsableWidthPx,
+                translator_logic::kFvpDialogueSafeHeightPx,
+            },
+            {
+                "backlog",
+                &backlog_box,
+                translator_logic::kFvpBacklogBufWidthPx,
+                translator_logic::kFvpBacklogSafeHeightPx,
+            },
+        };
+
+        for (const auto& sample : kSamples) {
+            std::string runtime_cp932;
+            ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(sample.jp_runtime, runtime_cp932))
+                << sample.label;
+            const std::string* en_ptr =
+                translator_logic::FindTranslation(cp932_map, runtime_cp932);
+            if (en_ptr == nullptr) {
+                const std::string norm_key = translator_logic::NormalizeCp932LookupKey(
+                    runtime_cp932.data(), runtime_cp932.size());
+                en_ptr = translator_logic::FindTranslation(cp932_map, norm_key);
+            }
+            ASSERT_NE(en_ptr, nullptr) << "Lookup missed for " << sample.label;
+            EXPECT_EQ(*en_ptr, sample.expected_en) << sample.label;
+
+            for (const auto& surface : surfaces) {
+                SCOPED_TRACE(std::string(profile.name) + "/" + resolved_face_utf8 + "/" +
+                             surface.name + "/" + sample.label);
+
+                const translator_logic::FvpLayoutResult res =
+                    translator_logic::LayoutEnglishForFvpBox(*en_ptr, *surface.box, measurer);
+
+                EXPECT_TRUE(res.fits_box);
+                EXPECT_GE(res.row_count, 1);
+                EXPECT_EQ(res.usable_width_px, surface.expected_usable_w);
+                EXPECT_EQ(res.effective_height_px, surface.expected_effective_h);
+                EXPECT_LE(res.max_line_width_px,
+                          res.usable_width_px - translator_logic::kFvpHorizontalWrapGuardPx);
+                EXPECT_LE(res.total_height_px, res.effective_height_px);
+                EXPECT_EQ(res.chosen_style.ruby_mode, translator_logic::kFvpModeDisabled);
+                EXPECT_EQ(res.chosen_style.gaiji_mode, translator_logic::kFvpModeDisabled);
+                EXPECT_EQ(res.chosen_style.wait_mode, translator_logic::kFvpModeDisabled);
+                EXPECT_EQ(res.chosen_style.char_space,
+                          translator_logic::ComputeNaturalEnglishCharSpace(
+                              res.chosen_style.outline_size, res.chosen_style.shadow_dist));
+
+                if (profile.expect_ms_pgothic_upgrade) {
+                    EXPECT_EQ(res.chosen_style.font_id,
+                              translator_logic::kFvpFontIdMsPGothic);
+                }
+
+                EXPECT_TRUE(wrapped_preserves_all_source_chars(
+                    *en_ptr, res.wrapped_cp932_text, res.row_count))
+                    << "wrapped=" << res.wrapped_cp932_text;
+                EXPECT_EQ(count_cp932_wave_dashes(res.wrapped_cp932_text),
+                          sample.expected_tildes);
+                EXPECT_EQ(count_raw_fvp_newlines(res.wrapped_cp932_text),
+                          static_cast<std::size_t>(res.row_count - 1));
+
+                if (std::string_view(sample.label) == "fvp_delimiters") {
+                    const std::string unwrapped =
+                        unwrap_fvp_newlines_to_spaces(res.wrapped_cp932_text);
+                    EXPECT_NE(unwrapped.find("<North Gate>"), std::string::npos);
+                    EXPECT_NE(unwrapped.find("[East Stairs]"), std::string::npos);
+                    EXPECT_NE(unwrapped.find("{Midnight Bell}"), std::string::npos);
+                }
+            }
+        }
+    }
 }

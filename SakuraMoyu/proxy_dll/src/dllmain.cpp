@@ -21,6 +21,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
         break;
 
     case DLL_PROCESS_DETACH:
+        if (lpReserved == nullptr) {
+            favorite_runtime::ReleaseRuntimeGdiResources();
+        }
         TranslatorShutdown();
         ProxyShutdown();
         Log("=== FAVORITE Proxy DLL unloaded ===");

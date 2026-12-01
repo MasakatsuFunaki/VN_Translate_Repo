@@ -5,395 +5,1252 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// =============================================================================
-// Runtime translator for FAVORITE / FVP engine (Sakura.exe).
+// Runtime translator and locale-collation IAT hooks for FAVORITE / FVP
+// (Sakura.exe, さくら、もゆ。 -as the Night's, Reincarnation-).
 //
-// Game: さくら、もゆ。 -as the Night's, Reincarnation- (FAVORITE 2019).
-//
-// STATUS: SKELETON. The CP932 -> wide / text-render hook target inside
-// Sakura.exe has NOT yet been identified. Once Ghidra (run via the scripts
-// under FAVORITE/analysys/) surfaces the right function, fill in:
-//
-//     HOOK_RVA          - the hook site offset (image base relative)
-//     HOOK_PROLOGUE     - the first N bytes (>= 5) the hook will steal
-//     HOOK_LEN          - sizeof(HOOK_PROLOGUE)
-//     hook trampoline   - the inline asm in InstallTextHook (cdecl/thiscall
-//                         differ, see amakano2pe's implementation for the
-//                         shape of an x86 cdecl hook).
-//
-// Until that's done the DLL still loads, forwards every winmm.dll export to
-// the real System32 winmm.dll, and reads the translation_table.tsv -- it
-// just doesn't translate anything yet. This means dropping winmm.dll into
-// the game folder is safe for testing the proxy/forwarding path.
-//
-// =============================================================================
+// Two hooks are installed once Sakura.exe's runtime-decrypted image appears:
+//   1. Inline detour at RVA 0x00033610 (FUN_00433610, TextPrint CP932 glyph
+//      walker) to substitute translated English strings wrapped with FVP's
+//      native '~' (0x7E) newline using real Win32 GDI GetGlyphOutlineA metrics
+//      and a per-line dynamic FvpTextStyle snapshot restored after each call.
+//   2. IAT hooks on Sakura.exe's KERNEL32!lstrcmpiA (RVA 0x0005D0DC) and
+//      KERNEL32!lstrcmpA (RVA 0x0005D088) so archive TOC binary search
+//      (FUN_00441F60) and VM string comparisons always use Japanese (ja-JP,
+//      LCID 0x0411) CP932 collation regardless of Windows user/system locale.
 
 #include "translator.h"
-#include "translator_logic.h"
+
 #include "engine_scout.h"
 #include "log.h"
+#include "translator_logic.h"
 
-#include <windows.h>
-#include <cstring>
-#include <string>
-#include <vector>
+#include <algorithm>
+#include <atomic>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
+namespace {
 
-static translator_logic::TranslationMap g_translations;
-static bool g_translationsLoaded = false;
+constexpr std::size_t kTextHookLen = 5u;
+constexpr BYTE kTextHookPrologue[kTextHookLen] = {
+    0x83u, 0xECu, 0x0Cu,  // sub esp, 0Ch
+    0x55u,                // push ebp
+    0x56u,                // push esi
+};
 
-static int g_hookHits = 0;
-static int g_translationHits = 0;
-static int g_exactHits = 0;
-static int g_normHits = 0;
-static int g_missHits = 0;
+constexpr std::size_t kTrampolineAllocBytes = 256u;
+constexpr std::size_t kTrampolineCodeBytes = kTextHookLen + 5u;
+constexpr BYTE kJmpRel32Opcode = 0xE9u;
+constexpr std::size_t kIndirectCallLen = 6u;
+constexpr BYTE kIndirectCallOpcode0 = 0xFFu;
+constexpr BYTE kIndirectCallOpcode1 = 0x15u;
+constexpr std::size_t kIndirectCallImmOffset = 2u;
 
+constexpr int kMinSaneTextBufDimensionPx = 8;
+constexpr int kMaxSaneTextBufDimensionPx = 4096;
+constexpr std::size_t kMaxFontFaceScanBytes = 64u;
+constexpr int kMaxDetailedStepdownLogs = 20;
 
-// -- TSV loader (wraps the pure parser with Win32 file I/O) -------------------
-//
-// translation_table.tsv is UTF-8 (Python writes it). The FVP engine hands
-// the runtime hook CP932 (Shift-JIS) bytes. To make `unordered_map::find`
-// hit at all, the keys must be in the same encoding as the lookup string
-// — so we transcode every JP key UTF-8 -> CP932 right after parsing the
-// TSV. EN values stay ASCII (the translator prompt enforces ASCII-only)
-// so they need no conversion.
+constexpr std::size_t kInitialPathBufferChars = MAX_PATH;
+constexpr std::size_t kMaxExtendedPathChars = 32768u;
+constexpr std::size_t kPathBufferGrowthFactor = 2u;
+constexpr std::wstring_view kDefaultTsvFileName = L"translation_table.tsv";
+constexpr const wchar_t* kGameExeBaseName = L"Sakura.exe";
+constexpr const wchar_t* kDumpRuntimeEnvVar = L"VN_DUMP_RUNTIME";
+constexpr const wchar_t* kUnsupportedLocaleDialogTitle =
+    L"Sakura, Moyu. - Unsupported Windows Locale";
+constexpr std::size_t kEnvFlagBufferChars = 8u;
+constexpr std::size_t kEnvCodePageBufferChars = 32u;
+constexpr unsigned int kDecimalRadix = 10u;
 
-static std::string Utf8ToCp932(const std::string& utf8)
-{
-    if (utf8.empty()) return {};
-    int wlen = MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(),
-                                   nullptr, 0);
-    if (wlen <= 0) return {};
-    std::wstring w(wlen, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, utf8.data(), (int)utf8.size(),
-                        w.data(), wlen);
-    int alen = WideCharToMultiByte(932, 0, w.data(), wlen,
-                                   nullptr, 0, nullptr, nullptr);
-    if (alen <= 0) return {};
-    std::string out(alen, '\0');
-    WideCharToMultiByte(932, 0, w.data(), wlen,
-                        out.data(), alen, nullptr, nullptr);
-    return out;
+constexpr std::size_t kSingleByteElementSize = 1u;
+constexpr long kFileStartOffset = 0L;
+constexpr long kEmptyOrFailedTellSize = 0L;
+constexpr std::size_t kMapReserveMultiplier = 2u;
+constexpr int kMaxLoggedSampleEntries = 5;
+
+constexpr int kMaxDetailedMissLogs = 100;
+constexpr int kPeriodicMissLogStride = 50;
+constexpr int kMaxDetailedHitLogs = 50;
+constexpr int kPeriodicHitLogStride = 100;
+constexpr std::size_t kLogSnippetMaxBytes = 81u;
+constexpr DWORD kWritablePageProtectMask =
+    PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
+
+struct RuntimeMeasurerHolder {
+    std::mutex mutex;
+    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> measurer;
+};
+
+std::mutex g_translatorMutex;
+translator_logic::TranslationMap g_translations;
+bool g_translationsLoaded = false;
+favorite_runtime::TranslationCounters g_counters{};
+
+char g_transPool[favorite_runtime::kTransPoolSlotCount]
+                [favorite_runtime::kTransPoolSlotBytes]{};
+std::size_t g_transPoolIdx = 0u;
+
+// Intentionally immortal heap holder: on process exit (DLL_PROCESS_DETACH with
+// lpReserved != nullptr), CRT static teardown runs under the Windows loader
+// lock where calling gdi32!DeleteDC is unsafe. Explicit FreeLibrary and
+// ResetTranslatorState() release the GDI DC via ReleaseRuntimeGdiResources().
+std::once_flag g_measurerHolderOnce;
+std::atomic<RuntimeMeasurerHolder*> g_measurerHolder{nullptr};
+
+std::mutex g_hookMutex;
+std::atomic<bool> g_engineHooksInstalled{false};
+std::atomic<bool> g_hooksConfirmedAtArchiveOpen{false};
+std::atomic<bool> g_codePageChecked{false};
+std::atomic<bool> g_codePageUnsupported{false};
+std::atomic<favorite_runtime::OriginalTextPrintFn> g_origTextPrint{nullptr};
+std::atomic<const BYTE*> g_hookedModuleBase{nullptr};
+std::atomic<bool> g_loggedFirstLayout{false};
+bool g_textHookInstalled = false;
+bool g_runtimeDumpAttempted = false;
+BYTE* g_hookSite = nullptr;
+BYTE* g_trampoline = nullptr;
+
+bool IsEnvFlagOne(const wchar_t* env_var) noexcept {
+    wchar_t value[kEnvFlagBufferChars]{};
+    const DWORD len = GetEnvironmentVariableW(
+        env_var, value, static_cast<DWORD>(kEnvFlagBufferChars));
+    return len == 1u && value[0] == L'1';
 }
 
-static bool LoadTranslations()
-{
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-    if (lastSlash) wcscpy(lastSlash + 1, L"translation_table.tsv");
-    else           wcscpy(exePath, L"translation_table.tsv");
+bool IsRuntimeDumpEnabled() noexcept {
+    return IsEnvFlagOne(kDumpRuntimeEnvVar);
+}
 
-    FILE* f = _wfopen(exePath, L"rb");
-    if (!f) {
-        Log("Translator: translation_table.tsv not found");
+bool IsNoUiDialogEnabled() noexcept {
+    return IsEnvFlagOne(favorite_runtime::kNoUiDialogEnvVar);
+}
+
+bool TryReadSimulatedCodePage(unsigned int& out_acp) noexcept {
+    wchar_t value[kEnvCodePageBufferChars]{};
+    const DWORD len = GetEnvironmentVariableW(
+        favorite_runtime::kSimulateAcpEnvVar,
+        value,
+        static_cast<DWORD>(kEnvCodePageBufferChars));
+    if (len == 0u || len >= kEnvCodePageBufferChars) {
         return false;
     }
-    fseek(f, 0, SEEK_END);
-    long size = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (size <= 0) { fclose(f); return false; }
-    std::vector<char> buf(static_cast<size_t>(size));
-    size_t n = fread(buf.data(), 1, buf.size(), f);
-    fclose(f);
 
-    translator_logic::TranslationMap utf8Map;
-    int count = translator_logic::ParseTsvBuffer(buf.data(), n, utf8Map);
-
-    // Re-key UTF-8 -> CP932 so runtime CP932 lookups hit.
-    g_translations.clear();
-    g_translations.reserve(utf8Map.size() * 2);
-    int dropped = 0;
-    for (const auto& kv : utf8Map) {
-        std::string cp932 = Utf8ToCp932(kv.first);
-        if (cp932.empty()) { dropped++; continue; }
-        g_translations.emplace(std::move(cp932), kv.second);
+    unsigned int parsed = 0u;
+    for (DWORD i = 0u; i < len; ++i) {
+        const wchar_t ch = value[i];
+        if (ch < L'0' || ch > L'9') {
+            return false;
+        }
+        const unsigned int digit = static_cast<unsigned int>(ch - L'0');
+        if (parsed > (UINT_MAX - digit) / kDecimalRadix) {
+            return false;
+        }
+        parsed = parsed * kDecimalRadix + digit;
     }
-    Log("Translator: loaded %d translations from translation_table.tsv "
-        "(re-keyed UTF-8->CP932, %d dropped, %zu unique CP932 keys)",
-        count, dropped, g_translations.size());
-
-    // Sample a handful of CP932 keys so the log makes it obvious we re-keyed
-    // correctly. Log() transcodes CP932 -> UTF-8 so the JP shows up readable.
-    int sampled = 0;
-    for (const auto& kv : g_translations) {
-        Log("Translator: sample [%s] -> [%s]",
-            kv.first.c_str(), kv.second.c_str());
-        if (++sampled >= 5) break;
-    }
-
-    g_translationsLoaded = (!g_translations.empty());
-    return g_translationsLoaded;
-}
-
-
-// -- String pool for translated output ----------------------------------------
-
-#define TRANS_POOL_SLOTS 64
-#define TRANS_SLOT_SIZE 4096
-static char g_transPool[TRANS_POOL_SLOTS][TRANS_SLOT_SIZE];
-static int g_transPoolIdx = 0;
-
-static char* AllocTransSlot()
-{
-    int idx = g_transPoolIdx;
-    g_transPoolIdx = (g_transPoolIdx + 1) % TRANS_POOL_SLOTS;
-    return g_transPool[idx];
-}
-
-static bool IsReadablePtr(const void* ptr)
-{
-    MEMORY_BASIC_INFORMATION mbi;
-    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
-    if (mbi.State != MEM_COMMIT) return false;
-    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    out_acp = parsed;
     return true;
 }
 
+std::wstring QueryHostExecutablePathWide() {
+    std::size_t capacity = kInitialPathBufferChars;
+    while (capacity <= kMaxExtendedPathChars) {
+        std::wstring buf(capacity, L'\0');
+        const DWORD len = GetModuleFileNameW(
+            nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0u) {
+            return {};
+        }
+        if (len < buf.size()) {
+            buf.resize(static_cast<std::size_t>(len));
+            return buf;
+        }
+        if (capacity == kMaxExtendedPathChars) {
+            break;
+        }
+        capacity = (std::min)(capacity * kPathBufferGrowthFactor, kMaxExtendedPathChars);
+    }
+    return {};
+}
 
-// Once the hook target is identified, this is the function the trampoline
-// calls. It receives a CP932 char* on input, returns a CP932 char* (the
-// English replacement, or the original on miss). English ASCII is a valid
-// CP932 byte sequence so the engine's downstream conversion just works.
-extern "C" const char* __cdecl FavoriteTranslateText(const char* src);
+bool IsHostExecutableNamedSakura() {
+    const std::wstring exe_path = QueryHostExecutablePathWide();
+    if (exe_path.empty()) {
+        return false;
+    }
+    const std::size_t sep = exe_path.find_last_of(L"\\/");
+    const wchar_t* const base_name =
+        (sep == std::wstring::npos) ? exe_path.c_str() : (exe_path.c_str() + sep + 1u);
+    return _wcsicmp(base_name, kGameExeBaseName) == 0;
+}
 
-static const char* TranslateTextInner(const char* src)
-{
-    if (!g_translationsLoaded || !src) return src;
-    if (!IsReadablePtr(src)) return src;
-    if (!src[0]) return src;
+bool IsMemoryRangeAccessible(const void* ptr,
+                             std::size_t len,
+                             DWORD required_protect_mask) noexcept {
+    if (ptr == nullptr || len == 0u) {
+        return false;
+    }
+    const auto start = reinterpret_cast<std::uintptr_t>(ptr);
+    if (len > static_cast<std::size_t>(~std::uintptr_t{0u}) - start) {
+        return false;
+    }
+    const std::uintptr_t end = start + len;
+    std::uintptr_t cursor = start;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) == 0u) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT) {
+            return false;
+        }
+        if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+            return false;
+        }
+        if (required_protect_mask != 0u &&
+            (mbi.Protect & required_protect_mask) == 0u) {
+            return false;
+        }
+        const auto region_base = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress);
+        const std::uintptr_t region_end = region_base + mbi.RegionSize;
+        if (region_end <= cursor) {
+            return false;
+        }
+        cursor = region_end;
+    }
+    return true;
+}
 
-    g_hookHits++;
+bool IsReadableRange(const void* ptr, std::size_t len) noexcept {
+    return IsMemoryRangeAccessible(ptr, len, 0u);
+}
 
-    const size_t srcLen = strlen(src);
-    const std::string key(src, srcLen);
-    const std::string* en = translator_logic::FindTranslation(g_translations, key);
-    bool wasNorm = false;
-    std::string norm;
-    if (!en) {
-        norm = translator_logic::NormalizeCp932LookupKey(src, srcLen);
-        if (!norm.empty() && norm.size() != srcLen) {
-            en = translator_logic::FindTranslation(g_translations, norm);
-            wasNorm = (en != nullptr);
+bool IsWritableRange(const void* ptr, std::size_t len) noexcept {
+    return IsMemoryRangeAccessible(ptr, len, kWritablePageProtectMask);
+}
+
+bool IsRangeInModule(const BYTE* module_base,
+                     std::size_t image_size,
+                     DWORD rva,
+                     std::size_t len) noexcept {
+    if (module_base == nullptr || len == 0u) {
+        return false;
+    }
+    if (image_size > 0u) {
+        const auto rva_sz = static_cast<std::size_t>(rva);
+        if (rva_sz > image_size || len > image_size - rva_sz) {
+            return false;
+        }
+    }
+    return IsReadableRange(module_base + rva, len);
+}
+
+bool VerifyIndirectCallSite(const BYTE* module_base,
+                            std::size_t image_size,
+                            DWORD call_rva,
+                            DWORD iat_rva) noexcept {
+    if (!IsRangeInModule(module_base, image_size, call_rva, kIndirectCallLen)) {
+        return false;
+    }
+    const BYTE* const site = module_base + call_rva;
+    if (site[0] != kIndirectCallOpcode0 || site[1] != kIndirectCallOpcode1) {
+        return false;
+    }
+    std::uint32_t target_va = 0u;
+    std::memcpy(&target_va, site + kIndirectCallImmOffset, sizeof(target_va));
+
+    const std::uint32_t canonical_va =
+        static_cast<std::uint32_t>(favorite_runtime::kCanonicalSakuraImageBase + iat_rva);
+    const std::uint32_t relocated_va = static_cast<std::uint32_t>(
+        reinterpret_cast<std::uintptr_t>(module_base) + iat_rva);
+    return target_va == canonical_va || target_va == relocated_va;
+}
+
+bool PatchIatSlot(BYTE* module_base,
+                  std::size_t image_size,
+                  DWORD iat_rva,
+                  void* replacement,
+                  const char* symbol_name) {
+    if (!IsRangeInModule(module_base, image_size, iat_rva, sizeof(std::uintptr_t))) {
+        return false;
+    }
+    BYTE* const slot = module_base + iat_rva;
+    std::uintptr_t current_va = 0u;
+    std::memcpy(&current_va, slot, sizeof(current_va));
+
+    const auto replacement_va = reinterpret_cast<std::uintptr_t>(replacement);
+    if (current_va == replacement_va) {
+        return true;
+    }
+    if (current_va < favorite_runtime::kMinResolvedFunctionAddress) {
+        return false;
+    }
+
+    DWORD old_protect = 0u;
+    if (!VirtualProtect(slot, sizeof(std::uintptr_t), PAGE_READWRITE, &old_protect)) {
+        Log("LOCALE IAT HOOK: VirtualProtect failed for %s at RVA 0x%X",
+            symbol_name, iat_rva);
+        return false;
+    }
+    InterlockedExchange(reinterpret_cast<volatile LONG*>(slot),
+                        static_cast<LONG>(replacement_va));
+    DWORD dummy = 0u;
+    VirtualProtect(slot, sizeof(std::uintptr_t), old_protect, &dummy);
+
+    Log("LOCALE IAT HOOK: patched %s at RVA 0x%X (0x%08X -> 0x%08X)",
+        symbol_name,
+        iat_rva,
+        static_cast<DWORD>(current_va),
+        static_cast<DWORD>(replacement_va));
+    return true;
+}
+
+// REQUIRES: g_translatorMutex is held.
+char* AllocTransSlotLocked() noexcept {
+    const std::size_t idx = g_transPoolIdx;
+    g_transPoolIdx = (g_transPoolIdx + 1u) % favorite_runtime::kTransPoolSlotCount;
+    return g_transPool[idx];
+}
+
+void CopySnippet(char (&dst)[kLogSnippetMaxBytes], const char* src, std::size_t len) noexcept {
+    const std::size_t take = (std::min)(len, kLogSnippetMaxBytes - 1u);
+    if (take > 0u) {
+        std::memcpy(dst, src, take);
+    }
+    dst[take] = '\0';
+}
+
+std::wstring QueryExecutableSiblingPathWide(std::wstring_view sibling_name) {
+    const std::wstring exe_path = QueryHostExecutablePathWide();
+    if (exe_path.empty()) {
+        return std::wstring(sibling_name);
+    }
+    const std::size_t sep = exe_path.find_last_of(L"\\/");
+    if (sep == std::wstring::npos) {
+        return std::wstring(sibling_name);
+    }
+    std::wstring out = exe_path.substr(0u, sep + 1u);
+    out.append(sibling_name);
+    return out;
+}
+
+RuntimeMeasurerHolder& GetOrCreateMeasurerHolder() {
+    std::call_once(g_measurerHolderOnce, []() {
+        g_measurerHolder.store(
+            new RuntimeMeasurerHolder(), std::memory_order_release);
+    });
+    return *g_measurerHolder.load(std::memory_order_acquire);
+}
+
+std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> AcquireRuntimeMeasurer() {
+    RuntimeMeasurerHolder& holder = GetOrCreateMeasurerHolder();
+    std::lock_guard<std::mutex> lock(holder.mutex);
+    if (!holder.measurer) {
+        holder.measurer = std::make_shared<translator_logic::GdiFvpGlyphMeasurer>();
+    }
+    return holder.measurer;
+}
+
+bool TryReadCStringSafe(const char* ptr, std::size_t max_bytes, std::string& out) {
+    out.clear();
+    if (ptr == nullptr || max_bytes == 0u) {
+        return false;
+    }
+    for (std::size_t i = 0u; i < max_bytes; ++i) {
+        if (!IsReadableRange(ptr + i, 1u)) {
+            out.clear();
+            return false;
+        }
+        const char ch = ptr[i];
+        if (ch == '\0') {
+            return !out.empty();
+        }
+        out.push_back(ch);
+    }
+    out.clear();
+    return false;
+}
+
+std::string ResolveEngineFontFaceSafe(const BYTE* module_base,
+                                      std::int16_t font_id) {
+    const std::string_view builtin =
+        translator_logic::ResolveBuiltinFvpFontFace(font_id);
+    if (!builtin.empty()) {
+        return std::string(builtin);
+    }
+
+    if (module_base == nullptr ||
+        !IsReadableRange(module_base + favorite_runtime::kEngineGlobalPtrRva,
+                         sizeof(const BYTE*))) {
+        return std::string(translator_logic::kCp932FaceMsGothic);
+    }
+
+    const BYTE* engine_ptr = nullptr;
+    std::memcpy(&engine_ptr,
+                module_base + favorite_runtime::kEngineGlobalPtrRva,
+                sizeof(engine_ptr));
+    if (engine_ptr == nullptr) {
+        return std::string(translator_logic::kCp932FaceMsGothic);
+    }
+
+    if (font_id == translator_logic::kFvpFontIdGlobalDefault) {
+        const BYTE* const face_slot =
+            engine_ptr + favorite_runtime::kEngineGlobalFaceOffset;
+        if (!IsReadableRange(face_slot, sizeof(const char*))) {
+            return std::string(translator_logic::kCp932FaceMsGothic);
+        }
+        const char* face_ptr = nullptr;
+        std::memcpy(&face_ptr, face_slot, sizeof(face_ptr));
+        std::string face;
+        if (TryReadCStringSafe(face_ptr, kMaxFontFaceScanBytes, face)) {
+            return face;
+        }
+        return std::string(translator_logic::kCp932FaceMsGothic);
+    }
+
+    if (font_id >= 0) {
+        const BYTE* const list_slot =
+            engine_ptr + favorite_runtime::kEngineFontListOffset;
+        if (!IsReadableRange(list_slot, sizeof(const BYTE*))) {
+            return std::string(translator_logic::kCp932FaceMsGothic);
+        }
+        const BYTE* font_list = nullptr;
+        std::memcpy(&font_list, list_slot, sizeof(font_list));
+        if (font_list == nullptr ||
+            !IsReadableRange(font_list + favorite_runtime::kFontListVecBeginOffset,
+                             sizeof(const char**) * 2u)) {
+            return std::string(translator_logic::kCp932FaceMsGothic);
+        }
+        const char* const* vec_begin = nullptr;
+        const char* const* vec_end = nullptr;
+        std::memcpy(&vec_begin,
+                    font_list + favorite_runtime::kFontListVecBeginOffset,
+                    sizeof(vec_begin));
+        std::memcpy(&vec_end,
+                    font_list + favorite_runtime::kFontListVecEndOffset,
+                    sizeof(vec_end));
+        if (vec_begin != nullptr && vec_end > vec_begin) {
+            const auto count = static_cast<std::size_t>(vec_end - vec_begin);
+            const auto idx = static_cast<std::size_t>(font_id);
+            if (idx < count && IsReadableRange(vec_begin + idx, sizeof(const char*))) {
+                const char* face_ptr = nullptr;
+                std::memcpy(&face_ptr, vec_begin + idx, sizeof(face_ptr));
+                std::string face;
+                if (TryReadCStringSafe(face_ptr, kMaxFontFaceScanBytes, face)) {
+                    return face;
+                }
+            }
         }
     }
 
-    if (!en) {
-        g_missHits++;
-        // Log every miss for the first 100, then every 50th. This is the
-        // diagnostic we need: any string the engine queries that isn't in
-        // the TSV shows up here so we know exactly what to translate next.
-        if (g_missHits <= 100 || (g_missHits % 50) == 0) {
-            if (norm.empty() || norm.size() == srcLen) {
-                Log("MISS #%d hook=#%d: [%.80s]",
-                    g_missHits, g_hookHits, src);
-            } else {
-                Log("MISS #%d hook=#%d: [%.80s] (norm tried: [%.80s])",
-                    g_missHits, g_hookHits, src, norm.c_str());
+    return std::string(translator_logic::kCp932FaceMsGothic);
+}
+
+bool TryReadTextBoxMetrics(const void* text_obj,
+                           const BYTE* module_base,
+                           translator_logic::FvpTextBoxMetrics& out) {
+    if (text_obj == nullptr ||
+        !IsReadableRange(text_obj, translator_logic::kFvpTextObjMinReadableBytes)) {
+        return false;
+    }
+
+    const auto* const obj = static_cast<const BYTE*>(text_obj);
+    if (!IsWritableRange(obj + translator_logic::kFvpTextObjStyleOffset,
+                         sizeof(translator_logic::FvpTextStyle))) {
+        return false;
+    }
+
+    std::int16_t buf_w = 0;
+    std::int16_t buf_h = 0;
+    std::int16_t cur_x = 0;
+    std::int16_t cur_y = 0;
+    translator_logic::FvpTextStyle style{};
+
+    std::memcpy(&buf_w, obj + translator_logic::kFvpTextObjBufWidthOffset, sizeof(buf_w));
+    std::memcpy(&buf_h, obj + translator_logic::kFvpTextObjBufHeightOffset, sizeof(buf_h));
+    std::memcpy(&cur_x, obj + translator_logic::kFvpTextObjCursorXOffset, sizeof(cur_x));
+    std::memcpy(&cur_y, obj + translator_logic::kFvpTextObjCursorYOffset, sizeof(cur_y));
+    std::memcpy(&style, obj + translator_logic::kFvpTextObjStyleOffset, sizeof(style));
+
+    if (buf_w < kMinSaneTextBufDimensionPx || buf_w > kMaxSaneTextBufDimensionPx ||
+        buf_h < kMinSaneTextBufDimensionPx || buf_h > kMaxSaneTextBufDimensionPx) {
+        return false;
+    }
+
+    out.buf_width = static_cast<int>(buf_w);
+    out.buf_height = static_cast<int>(buf_h);
+    out.cursor_x = static_cast<int>(cur_x);
+    out.cursor_y = static_cast<int>(cur_y);
+    out.style = style;
+    out.resolved_global_face = ResolveEngineFontFaceSafe(module_base, style.font_id);
+    return true;
+}
+
+static_assert(std::is_trivially_copyable_v<translator_logic::FvpTextStyle>,
+              "FvpTextStyle must be trivially copyable for SEH __finally restoration");
+static_assert(std::is_trivially_destructible_v<translator_logic::FvpTextStyle>,
+              "FvpTextStyle must be trivially destructible for SEH __finally restoration");
+
+// Temporarily replaces [TextObj + 0x590] with replacement for the duration of
+// FUN_00433610 and restores the saved 40-byte template inside an SEH __finally
+// block so restoration runs on normal return, C++ exceptions, and Win32 SEH
+// faults alike (even under /EHsc).
+__declspec(noinline)
+void InvokeOrigWithTemporaryStyle(
+    void* text_obj,
+    const translator_logic::FvpTextStyle* replacement,
+    const char* text_ptr,
+    favorite_runtime::OriginalTextPrintFn orig_fn,
+    bool* out_orig_invoked) {
+    if (text_obj == nullptr || replacement == nullptr || orig_fn == nullptr) {
+        return;
+    }
+    BYTE* const style_dst =
+        static_cast<BYTE*>(text_obj) + translator_logic::kFvpTextObjStyleOffset;
+    translator_logic::FvpTextStyle saved{};
+    std::memcpy(&saved, style_dst, sizeof(saved));
+    std::memcpy(style_dst, replacement, sizeof(*replacement));
+    __try {
+        if (out_orig_invoked != nullptr) {
+            *out_orig_invoked = true;
+        }
+        orig_fn(text_obj, nullptr, text_ptr);
+    } __finally {
+        std::memcpy(style_dst, &saved, sizeof(saved));
+    }
+}
+
+struct LookupOutcome {
+    bool catalog_loaded = false;
+    bool hit = false;
+    bool was_norm_hit = false;
+    bool should_log_miss = false;
+    bool should_log_hit = false;
+    bool had_norm_attempt = false;
+    int log_event_num = 0;
+    int log_hook_num = 0;
+    char log_src[kLogSnippetMaxBytes]{};
+    char log_aux[kLogSnippetMaxBytes]{};
+    std::string translated_en;
+};
+
+LookupOutcome LookupCatalogEntry(const char* src, std::size_t src_len) {
+    LookupOutcome outcome{};
+    std::lock_guard<std::mutex> lock(g_translatorMutex);
+    if (!g_translationsLoaded) {
+        return outcome;
+    }
+    outcome.catalog_loaded = true;
+    ++g_counters.hook_hits;
+
+    const std::string key(src, src_len);
+    const std::string* en = translator_logic::FindTranslation(g_translations, key);
+    std::string norm;
+    if (en == nullptr) {
+        norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
+        if (!norm.empty() && norm.size() != src_len) {
+            en = translator_logic::FindTranslation(g_translations, norm);
+            outcome.was_norm_hit = (en != nullptr);
+        }
+    }
+
+    if (en == nullptr) {
+        ++g_counters.miss_hits;
+        if (g_counters.miss_hits <= kMaxDetailedMissLogs ||
+            (g_counters.miss_hits % kPeriodicMissLogStride) == 0) {
+            outcome.should_log_miss = true;
+            outcome.log_event_num = g_counters.miss_hits;
+            outcome.log_hook_num = g_counters.hook_hits;
+            CopySnippet(outcome.log_src, src, src_len);
+            if (!norm.empty() && norm.size() != src_len) {
+                outcome.had_norm_attempt = true;
+                CopySnippet(outcome.log_aux, norm.data(), norm.size());
             }
         }
+        return outcome;
+    }
+
+    outcome.hit = true;
+    outcome.translated_en = *en;
+    if (outcome.was_norm_hit) {
+        ++g_counters.norm_hits;
+    } else {
+        ++g_counters.exact_hits;
+    }
+    ++g_counters.translation_hits;
+
+    if (g_counters.translation_hits <= kMaxDetailedHitLogs ||
+        (g_counters.translation_hits % kPeriodicHitLogStride) == 0) {
+        outcome.should_log_hit = true;
+        outcome.log_event_num = g_counters.translation_hits;
+        outcome.log_hook_num = g_counters.hook_hits;
+        CopySnippet(outcome.log_src, src, src_len);
+        CopySnippet(outcome.log_aux, outcome.translated_en.data(),
+                    outcome.translated_en.size());
+    }
+    return outcome;
+}
+
+void EmitLookupLogs(const LookupOutcome& outcome, const char* rendered_override = nullptr,
+                    std::size_t rendered_len = 0u) {
+    if (outcome.should_log_miss) {
+        if (outcome.had_norm_attempt) {
+            Log("MISS #%d hook=#%d: [%.80s] (norm tried: [%.80s])",
+                outcome.log_event_num, outcome.log_hook_num,
+                outcome.log_src, outcome.log_aux);
+        } else {
+            Log("MISS #%d hook=#%d: [%.80s]",
+                outcome.log_event_num, outcome.log_hook_num, outcome.log_src);
+        }
+        return;
+    }
+    if (!outcome.should_log_hit) {
+        return;
+    }
+    char rendered_snip[kLogSnippetMaxBytes]{};
+    const char* aux = outcome.log_aux;
+    if (rendered_override != nullptr) {
+        CopySnippet(rendered_snip, rendered_override, rendered_len);
+        aux = rendered_snip;
+    }
+    Log("HIT  #%d hook=#%d %s: [%.60s] -> [%.60s]",
+        outcome.log_event_num, outcome.log_hook_num,
+        outcome.was_norm_hit ? "(norm)" : "(exact)",
+        outcome.log_src, aux);
+}
+
+void RecordLayoutTelemetry(const translator_logic::FvpTextBoxMetrics& box,
+                           const translator_logic::FvpLayoutResult& layout) {
+    const int primary_size = static_cast<int>(translator_logic::kEnglishStyleTiers[0].font_size);
+    const bool stepped_down =
+        (static_cast<int>(box.style.font_size) >= primary_size) &&
+        (static_cast<int>(layout.chosen_style.font_size) < primary_size);
+    const bool overflowed = !layout.fits_box;
+
+    int stepdown_num = 0;
+    int overflow_num = 0;
+    if (stepped_down || overflowed) {
+        std::lock_guard<std::mutex> lock(g_translatorMutex);
+        if (stepped_down) {
+            stepdown_num = ++g_counters.tier_stepdowns;
+        }
+        if (overflowed) {
+            overflow_num = ++g_counters.layout_overflows;
+        }
+    }
+
+    if (!g_loggedFirstLayout.exchange(true, std::memory_order_acq_rel)) {
+        Log("Layout: active pixel layout engine engaged (box=%dx%d usable=%dx%d "
+            "font_id=%d size=%u->%u rows=%d px=%dx%d)",
+            box.buf_width, box.buf_height,
+            layout.usable_width_px, layout.effective_height_px,
+            static_cast<int>(layout.chosen_style.font_id),
+            static_cast<unsigned int>(box.style.font_size),
+            static_cast<unsigned int>(layout.chosen_style.font_size),
+            layout.row_count,
+            layout.max_line_width_px,
+            layout.total_height_px);
+    } else if (stepped_down && stepdown_num <= kMaxDetailedStepdownLogs) {
+        Log("Layout: stepdown #%d box=%dx%d size=%u->%u rows=%d px=%dx%d fits=%d",
+            stepdown_num,
+            box.buf_width, box.buf_height,
+            static_cast<unsigned int>(box.style.font_size),
+            static_cast<unsigned int>(layout.chosen_style.font_size),
+            layout.row_count,
+            layout.max_line_width_px,
+            layout.total_height_px,
+            layout.fits_box ? 1 : 0);
+    }
+
+    if (overflowed && overflow_num <= kMaxDetailedStepdownLogs) {
+        Log("Layout: WARNING overflow #%d box=%dx%d size=%u rows=%d px=%dx%d limit=%dx%d",
+            overflow_num,
+            box.buf_width, box.buf_height,
+            static_cast<unsigned int>(layout.chosen_style.font_size),
+            layout.row_count,
+            layout.max_line_width_px,
+            layout.total_height_px,
+            layout.usable_width_px,
+            layout.effective_height_px);
+    }
+}
+
+__declspec(noinline)
+const char* TranslateTextInner(const char* src) {
+    if (src == nullptr || !IsReadableRange(src, 1u) || src[0] == '\0') {
         return src;
     }
 
-    if (wasNorm) g_normHits++;
-    else         g_exactHits++;
-
-    g_translationHits++;
-    const std::string wrapped = translator_logic::WrapAsciiToColumnGrid(*en, 58);
-    char* slot = AllocTransSlot();
-    size_t copyLen = wrapped.size();
-    if (copyLen >= TRANS_SLOT_SIZE) copyLen = TRANS_SLOT_SIZE - 1;
-    memcpy(slot, wrapped.c_str(), copyLen);
-    slot[copyLen] = '\0';
-
-    if (g_translationHits <= 50 || (g_translationHits % 100) == 0) {
-        Log("HIT  #%d hook=#%d %s: [%.60s] -> [%.60s]",
-            g_translationHits, g_hookHits,
-            wasNorm ? "(norm)" : "(exact)", src, slot);
+    const std::size_t src_len = std::strlen(src);
+    const LookupOutcome outcome = LookupCatalogEntry(src, src_len);
+    if (!outcome.catalog_loaded) {
+        return src;
     }
+    if (!outcome.hit) {
+        EmitLookupLogs(outcome);
+        return src;
+    }
+
+    const std::string wrapped = translator_logic::WrapAsciiToColumnGrid(
+        outcome.translated_en, translator_logic::kDefaultFvpColumnGridWidth);
+    char* slot = nullptr;
+    std::size_t copy_len = 0u;
+    {
+        std::lock_guard<std::mutex> lock(g_translatorMutex);
+        slot = AllocTransSlotLocked();
+        copy_len = (std::min)(
+            wrapped.size(), favorite_runtime::kTransPoolSlotBytes - 1u);
+        std::memcpy(slot, wrapped.data(), copy_len);
+        slot[copy_len] = '\0';
+    }
+    EmitLookupLogs(outcome, slot, copy_len);
     return slot;
 }
 
-extern "C" const char* __cdecl FavoriteTranslateText(const char* src)
-{
-    __try {
-        return TranslateTextInner(src);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        Log("Translator: EXCEPTION in FavoriteTranslateText, ptr=0x%p hit=%d",
-            src, g_hookHits);
-        return src;
+__declspec(noinline)
+void OnTextPrintInner(void* text_obj,
+                      const char* src,
+                      favorite_runtime::OriginalTextPrintFn orig_fn,
+                      translator_logic::IFvpGlyphMeasurer* custom_measurer,
+                      bool* out_orig_invoked) {
+    if (orig_fn == nullptr) {
+        return;
     }
+    auto invoke_orig = [&](const char* ptr) {
+        if (out_orig_invoked != nullptr) {
+            *out_orig_invoked = true;
+        }
+        orig_fn(text_obj, nullptr, ptr);
+    };
+
+    if (src == nullptr || !IsReadableRange(src, 1u) || src[0] == '\0') {
+        invoke_orig(src);
+        return;
+    }
+
+    const std::size_t src_len = std::strlen(src);
+    const LookupOutcome outcome = LookupCatalogEntry(src, src_len);
+    if (!outcome.catalog_loaded || !outcome.hit) {
+        if (outcome.catalog_loaded) {
+            EmitLookupLogs(outcome);
+        }
+        invoke_orig(src);
+        return;
+    }
+
+    const BYTE* const module_base =
+        g_hookedModuleBase.load(std::memory_order_acquire);
+    translator_logic::FvpTextBoxMetrics box{};
+    if (!TryReadTextBoxMetrics(text_obj, module_base, box)) {
+        EmitLookupLogs(outcome);
+        invoke_orig(outcome.translated_en.c_str());
+        return;
+    }
+
+    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> owned_measurer;
+    translator_logic::IFvpGlyphMeasurer* measurer = custom_measurer;
+    if (measurer == nullptr) {
+        owned_measurer = AcquireRuntimeMeasurer();
+        measurer = owned_measurer.get();
+    }
+
+    const translator_logic::FvpLayoutResult layout =
+        translator_logic::LayoutEnglishForFvpBox(outcome.translated_en, box, *measurer);
+    RecordLayoutTelemetry(box, layout);
+    EmitLookupLogs(outcome,
+                   layout.wrapped_cp932_text.data(),
+                   layout.wrapped_cp932_text.size());
+
+    InvokeOrigWithTemporaryStyle(text_obj,
+                                 &layout.chosen_style,
+                                 layout.wrapped_cp932_text.c_str(),
+                                 orig_fn,
+                                 out_orig_invoked);
 }
 
-
-// -- Hook installation --------------------------------------------------------
-//
-// Hook target: FUN_00433610 inside Sakura.exe — the per-string CP932
-// byte-iterator inside the FVP TextPrint render path. Identified via:
-//
-//   1. ScoutEngine() found Sakura.log-backed mappings with RTTI for
-//      TextFont / FontRasterizer / TextureRenderer at runtime.
-//   2. Full-image dump (sakura_runtime.bin, 604 KB) loaded into Ghidra.
-//   3. find_textrender_path.java located the FVP script-command
-//      registration table at FUN_0043F8D0, which registers TextPrint
-//      with handler 0x0043CA90 (extracted by parsing `mov ecx, imm32 ;
-//      push offset s_TextPrint` patterns in the dump).
-//   4. Decompiling 0x0043CA90 showed it dispatches into FUN_00433610
-//      with the string pointer pulled from the global string table.
-//   5. FUN_00433610 is the canonical CP932 byte-walker — uses
-//      __ismbblead per byte to iterate Shift-JIS lead/trail pairs and
-//      queues each char for the renderer. ASCII Latin (our EN
-//      translation) is valid CP932 (single-byte), so swapping the
-//      buffer pointer at entry is all we need.
-//
-// Calling convention: __thiscall.
-//   ECX     = `this` (TextFont/render context)
-//   [esp+4] = char* (the JP CP932 string we want to substitute)
-//
-// Prologue (5 bytes — exactly enough for a JMP rel32, no NOPs needed):
-//   83 EC 0C    sub esp, 0Ch
-//   55          push ebp
-//   56          push esi
-
-static const DWORD HOOK_RVA = 0x00033610;  // FUN_00433610 — CP932 render iterator
-static const size_t HOOK_LEN = 5;          // stolen prologue size
-static const BYTE HOOK_PROLOGUE[HOOK_LEN] = {
-    0x83, 0xEC, 0x0C,  // sub esp, 0Ch
-    0x55,              // push ebp
-    0x56,              // push esi
-};
-
-static BYTE* g_hookSite = nullptr;
-static BYTE* g_trampoline = nullptr;
-
-static bool InstallTextHook(BYTE* base)
-{
-    g_hookSite = base + HOOK_RVA;
-    BYTE* returnAddr = g_hookSite + HOOK_LEN;
-
-    if (memcmp(g_hookSite, HOOK_PROLOGUE, HOOK_LEN) != 0) {
-        Log("TEXT HOOK: bytes mismatch at RVA 0x%X", HOOK_RVA);
-        Log("  Expected: %02X %02X %02X %02X %02X",
-            HOOK_PROLOGUE[0], HOOK_PROLOGUE[1], HOOK_PROLOGUE[2],
-            HOOK_PROLOGUE[3], HOOK_PROLOGUE[4]);
-        Log("  Found:    %02X %02X %02X %02X %02X",
-            g_hookSite[0], g_hookSite[1], g_hookSite[2],
-            g_hookSite[3], g_hookSite[4]);
+// REQUIRES: g_hookMutex is held.
+bool InstallTextHookLocked(BYTE* base) {
+    if (base == nullptr) {
+        return false;
+    }
+    BYTE* const hook_site = base + favorite_runtime::kTextPrintHookRva;
+    if (!IsReadableRange(hook_site, kTextHookLen)) {
         return false;
     }
 
-    g_trampoline = (BYTE*)VirtualAlloc(nullptr, 256,
-        MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!g_trampoline) {
-        Log("TEXT HOOK: VirtualAlloc failed");
+    const auto detour_addr =
+        reinterpret_cast<std::uintptr_t>(&FavoriteTextPrintDetour);
+    if (g_textHookInstalled && g_hookSite == hook_site && g_trampoline != nullptr &&
+        g_origTextPrint.load(std::memory_order_acquire) != nullptr &&
+        hook_site[0] == kJmpRel32Opcode) {
+        DWORD rel = 0u;
+        std::memcpy(&rel, hook_site + 1u, sizeof(rel));
+        const DWORD expected_rel =
+            static_cast<DWORD>(detour_addr -
+                               reinterpret_cast<std::uintptr_t>(hook_site + kTextHookLen));
+        if (rel == expected_rel) {
+            return true;
+        }
+    }
+
+    if (std::memcmp(hook_site, kTextHookPrologue, kTextHookLen) != 0) {
         return false;
     }
 
+    if (g_trampoline == nullptr) {
+        g_trampoline = static_cast<BYTE*>(VirtualAlloc(
+            nullptr, kTrampolineAllocBytes,
+            MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+        if (g_trampoline == nullptr) {
+            Log("TEXT HOOK: VirtualAlloc failed");
+            return false;
+        }
+    }
+
+    // Build a 10-byte original-prologue trampoline that executes FUN_00433610's
+    // displaced 5 bytes and jumps back to hook_site + 5.
+    BYTE* const return_addr = hook_site + kTextHookLen;
     BYTE* p = g_trampoline;
+    std::memcpy(p, kTextHookPrologue, kTextHookLen);
+    p += kTextHookLen;
+    *p++ = kJmpRel32Opcode;
+    const DWORD ret_rel =
+        static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(return_addr) -
+                           reinterpret_cast<std::uintptr_t>(p + 4u));
+    std::memcpy(p, &ret_rel, sizeof(ret_rel));
+    FlushInstructionCache(GetCurrentProcess(), g_trampoline, kTrampolineCodeBytes);
 
-    // __thiscall: ECX = this. Stack at entry to FUN_00433610:
-    //   [esp+0x00] = ret addr
-    //   [esp+0x04] = char* (the JP string)  <- we patch this
-    //
-    // After pushad (32 bytes), the stack arg is at [esp+0x20+0x04] = [esp+0x24].
-    // pushad/popad preserves ECX (this) automatically.
+    // Publish the trampoline pointer and verified module base before patching.
+    g_hookedModuleBase.store(base, std::memory_order_release);
+    g_origTextPrint.store(
+        reinterpret_cast<favorite_runtime::OriginalTextPrintFn>(g_trampoline),
+        std::memory_order_release);
 
-    *p++ = 0x60;                             // pushad
-
-    *p++ = 0x8B; *p++ = 0x44; *p++ = 0x24;   // mov eax, [esp+0x24]
-    *p++ = 0x24;
-    *p++ = 0x50;                             // push eax
-    *p++ = 0xE8;                             // call FavoriteTranslateText
-    *(DWORD*)p = (DWORD)(BYTE*)&FavoriteTranslateText - (DWORD)(p + 4);
-    p += 4;
-    *p++ = 0x83; *p++ = 0xC4; *p++ = 0x04;   // add esp, 4
-    *p++ = 0x89; *p++ = 0x44; *p++ = 0x24;   // mov [esp+0x24], eax
-    *p++ = 0x24;
-
-    *p++ = 0x61;                             // popad
-
-    // Execute stolen prologue (5 bytes)
-    memcpy(p, HOOK_PROLOGUE, HOOK_LEN);
-    p += HOOK_LEN;
-
-    // jmp back to hookSite + HOOK_LEN
-    *p++ = 0xE9;
-    *(DWORD*)p = (DWORD)returnAddr - (DWORD)(p + 4);
-    p += 4;
-
-    DWORD oldProtect;
-    if (!VirtualProtect(g_hookSite, HOOK_LEN, PAGE_EXECUTE_READWRITE,
-                        &oldProtect)) {
+    DWORD old_protect = 0u;
+    if (!VirtualProtect(hook_site, kTextHookLen, PAGE_EXECUTE_READWRITE, &old_protect)) {
         Log("TEXT HOOK: VirtualProtect failed");
         return false;
     }
 
-    // 5-byte JMP rel32, exactly fills the stolen prologue (no NOP padding).
-    g_hookSite[0] = 0xE9;
-    *(DWORD*)(g_hookSite + 1) = (DWORD)g_trampoline - (DWORD)(g_hookSite + 5);
+    hook_site[0] = kJmpRel32Opcode;
+    const DWORD jmp_rel =
+        static_cast<DWORD>(detour_addr -
+                           reinterpret_cast<std::uintptr_t>(hook_site + kTextHookLen));
+    std::memcpy(hook_site + 1u, &jmp_rel, sizeof(jmp_rel));
 
-    DWORD dummy;
-    VirtualProtect(g_hookSite, HOOK_LEN, oldProtect, &dummy);
-    FlushInstructionCache(GetCurrentProcess(), g_hookSite, HOOK_LEN);
+    DWORD dummy = 0u;
+    VirtualProtect(hook_site, kTextHookLen, old_protect, &dummy);
+    FlushInstructionCache(GetCurrentProcess(), hook_site, kTextHookLen);
 
-    Log("TEXT HOOK: installed at 0x%08X (RVA 0x%X), trampoline=0x%08X",
-        (DWORD)g_hookSite, HOOK_RVA, (DWORD)g_trampoline);
+    g_hookSite = hook_site;
+    g_textHookInstalled = true;
+    Log("TEXT HOOK: installed at 0x%08X (RVA 0x%X), detour=0x%08X, trampoline=0x%08X",
+        static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(hook_site)),
+        favorite_runtime::kTextPrintHookRva,
+        static_cast<DWORD>(detour_addr),
+        static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(g_trampoline)));
     return true;
 }
 
+}  // namespace
 
-// Worker thread: the engine is decrypted from Sakura.log into Sakura.exe's
-// image AT RUNTIME — when our winmm.dll DllMain runs, the bytes at our
-// hook RVA may not yet be in place. So we poll the prologue from a
-// background thread and install the inline hook only once the expected
-// bytes appear. Same pattern works for the diagnostic scout.
-static DWORD WINAPI ScoutThread(LPVOID)
-{
-    Log("Scout: worker thread started, waiting 1s for engine unpack...");
-    Sleep(1000);
+namespace favorite_runtime {
 
-    BYTE* base = (BYTE*)GetModuleHandleW(nullptr);
-    BYTE* hookSite = base + HOOK_RVA;
+bool LoadTranslationsFromPath(const wchar_t* tsv_path,
+                              TranslationLoadStats* stats_out) {
+    TranslationLoadStats stats{};
+    auto finish_failed = [&]() {
+        if (stats_out != nullptr) {
+            *stats_out = stats;
+        }
+        return false;
+    };
 
-    // Poll for prologue match (engine may decrypt slightly later than DllMain).
-    bool installed = false;
-    for (int attempt = 0; attempt < 30; ++attempt) {
-        if (memcmp(hookSite, HOOK_PROLOGUE, HOOK_LEN) == 0) {
-            installed = InstallTextHook(base);
+    if (tsv_path == nullptr || tsv_path[0] == L'\0') {
+        return finish_failed();
+    }
+
+    using ScopedFile = std::unique_ptr<std::FILE, decltype(&std::fclose)>;
+    ScopedFile file(_wfopen(tsv_path, L"rb"), &std::fclose);
+    if (!file) {
+        Log("Translator: translation_table.tsv not found");
+        return finish_failed();
+    }
+
+    if (std::fseek(file.get(), kFileStartOffset, SEEK_END) != 0) {
+        return finish_failed();
+    }
+    const long size = std::ftell(file.get());
+    if (size <= kEmptyOrFailedTellSize) {
+        return finish_failed();
+    }
+    if (std::fseek(file.get(), kFileStartOffset, SEEK_SET) != 0) {
+        return finish_failed();
+    }
+
+    std::vector<char> buf(static_cast<std::size_t>(size));
+    const std::size_t bytes_read =
+        std::fread(buf.data(), kSingleByteElementSize, buf.size(), file.get());
+    file.reset();
+    if (bytes_read == 0u) {
+        return finish_failed();
+    }
+
+    translator_logic::TranslationMap utf8_map;
+    stats.parsed_rows = translator_logic::ParseTsvBuffer(buf.data(), bytes_read, utf8_map);
+
+    translator_logic::TranslationMap cp932_map;
+    cp932_map.reserve(utf8_map.size() * kMapReserveMultiplier);
+    for (const auto& kv : utf8_map) {
+        std::string cp932_key;
+        if (!translator_logic::Utf8ToCp932Strict(kv.first, cp932_key) ||
+            cp932_key.empty()) {
+            ++stats.dropped_rows;
+            continue;
+        }
+        cp932_map.emplace(std::move(cp932_key), kv.second);
+    }
+    stats.unique_cp932_keys = cp932_map.size();
+    if (cp932_map.empty()) {
+        return finish_failed();
+    }
+
+    std::vector<std::pair<std::string, std::string>> samples;
+    samples.reserve(static_cast<std::size_t>(kMaxLoggedSampleEntries));
+    for (const auto& kv : cp932_map) {
+        if (static_cast<int>(samples.size()) >= kMaxLoggedSampleEntries) {
             break;
         }
-        Sleep(200);
-    }
-    if (!installed) {
-        Log("Scout: hook prologue never appeared at RVA 0x%X after 6s — "
-            "logging current bytes for diagnosis:", HOOK_RVA);
-        Log("  bytes: %02X %02X %02X %02X %02X",
-            hookSite[0], hookSite[1], hookSite[2], hookSite[3], hookSite[4]);
+        samples.emplace_back(kv.first, kv.second);
     }
 
-    // Run scout AFTER hook attempt so the diagnostic dump reflects the
-    // post-hook state too.
-    ScoutEngine();
-    return 0;
+    {
+        std::lock_guard<std::mutex> lock(g_translatorMutex);
+        g_translations = std::move(cp932_map);
+        g_translationsLoaded = true;
+    }
+
+    Log("Translator: loaded %d translations from translation_table.tsv "
+        "(re-keyed UTF-8->CP932 strict, %d dropped, %zu unique CP932 keys)",
+        stats.parsed_rows, stats.dropped_rows, stats.unique_cp932_keys);
+    for (const auto& sample : samples) {
+        Log("Translator: sample [%s] -> [%s]",
+            sample.first.c_str(), sample.second.c_str());
+    }
+
+    if (stats_out != nullptr) {
+        *stats_out = stats;
+    }
+    return true;
 }
 
-void TranslatorInit()
-{
-    LoadTranslations();
-    BYTE* base = (BYTE*)GetModuleHandleW(nullptr);
-    Log("Translator: Sakura.exe base=0x%08X", (DWORD)base);
-
-    // Hook installation deferred to ScoutThread because the engine code
-    // is decrypted asynchronously and won't be present at DllMain time.
-    HANDLE hScout = CreateThread(nullptr, 0, ScoutThread, nullptr, 0, nullptr);
-    if (hScout) CloseHandle(hScout);
+void ResetTranslatorState() {
+    {
+        std::lock_guard<std::mutex> lock(g_translatorMutex);
+        g_translations.clear();
+        g_translationsLoaded = false;
+        g_counters = {};
+        g_transPoolIdx = 0u;
+    }
+    g_loggedFirstLayout.store(false, std::memory_order_release);
+    ReleaseRuntimeGdiResources();
 }
 
-void TranslatorShutdown()
-{
+TranslationCounters GetTranslationCounters() noexcept {
+    std::lock_guard<std::mutex> lock(g_translatorMutex);
+    return g_counters;
+}
+
+int WINAPI HookedFvpArchiveStrcmpiA(LPCSTR a, LPCSTR b) noexcept {
+    return translator_logic::CompareCp932JaJp(a, b, /*ignore_case=*/true);
+}
+
+int WINAPI HookedFvpStrcmpA(LPCSTR a, LPCSTR b) noexcept {
+    return translator_logic::CompareCp932JaJp(a, b, /*ignore_case=*/false);
+}
+
+LocaleIatHookResult InstallLocaleIatHooks(BYTE* module_base,
+                                          std::size_t image_size) {
+    LocaleIatHookResult result{};
+    if (module_base == nullptr) {
+        return result;
+    }
+
+    if (VerifyIndirectCallSite(module_base, image_size,
+                               kArchiveCacheCmpCallRva, kLstrcmpiAIatRva) &&
+        VerifyIndirectCallSite(module_base, image_size,
+                               kArchiveBsearchCmpCallRva, kLstrcmpiAIatRva)) {
+        result.lstrcmpi_patched = PatchIatSlot(
+            module_base,
+            image_size,
+            kLstrcmpiAIatRva,
+            reinterpret_cast<void*>(&HookedFvpArchiveStrcmpiA),
+            "lstrcmpiA");
+    }
+
+    if (VerifyIndirectCallSite(module_base, image_size,
+                               kSyscallBsearchCmpCallRva, kLstrcmpAIatRva)) {
+        result.lstrcmp_patched = PatchIatSlot(
+            module_base,
+            image_size,
+            kLstrcmpAIatRva,
+            reinterpret_cast<void*>(&HookedFvpStrcmpA),
+            "lstrcmpA");
+    }
+
+    return result;
+}
+
+bool EnsureEngineHooksInstalled() {
+    if (g_engineHooksInstalled.load(std::memory_order_acquire)) {
+        return true;
+    }
+
+    std::lock_guard<std::mutex> lock(g_hookMutex);
+    if (g_engineHooksInstalled.load(std::memory_order_relaxed)) {
+        return true;
+    }
+
+    BYTE* const base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    if (base == nullptr) {
+        return false;
+    }
+
+    const bool text_ok = InstallTextHookLocked(base);
+    const LocaleIatHookResult locale_res = InstallLocaleIatHooks(base, 0u);
+    if (text_ok && locale_res.ok()) {
+        g_engineHooksInstalled.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+unsigned int ResolveEffectiveHostCodePage() noexcept {
+    unsigned int simulated_acp = 0u;
+    if (TryReadSimulatedCodePage(simulated_acp)) {
+        return simulated_acp;
+    }
+    return static_cast<unsigned int>(GetACP());
+}
+
+bool EnforceHostCodePage(unsigned int acp,
+                         bool show_ui,
+                         bool terminate_process,
+                         std::wstring* message_out) {
+    if (translator_logic::IsSupportedHostCodePage(acp)) {
+        if (message_out != nullptr) {
+            message_out->clear();
+        }
+        return true;
+    }
+
+    const std::wstring message =
+        translator_logic::FormatUnsupportedCodePageMessage(acp);
+    if (message_out != nullptr) {
+        *message_out = message;
+    }
+
+    Log("FATAL: Unsupported Windows ANSI code page CP%u (Japanese CP%u required). "
+        "Launch Sakura.exe with Locale Emulator or set Windows System Locale to "
+        "Japanese (Japan).",
+        acp,
+        translator_logic::kRequiredJapaneseCodePage);
+
+    if (show_ui) {
+        MessageBoxW(nullptr,
+                    message.c_str(),
+                    kUnsupportedLocaleDialogTitle,
+                    MB_OK | MB_ICONERROR);
+    }
+    if (terminate_process) {
+        ExitProcess(kUnsupportedCodePageExitCode);
+    }
+    return false;
+}
+
+void EnsureEngineHooksInstalledForArchiveOpen() {
+    if (g_hooksConfirmedAtArchiveOpen.load(std::memory_order_acquire) ||
+        g_codePageUnsupported.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    bool need_code_page_fail_fast = false;
+    unsigned int effective_acp = 0u;
+    bool run_optional_scout = false;
+    {
+        std::lock_guard<std::mutex> lock(g_hookMutex);
+        if (g_hooksConfirmedAtArchiveOpen.load(std::memory_order_relaxed) ||
+            g_codePageUnsupported.load(std::memory_order_relaxed)) {
+            return;
+        }
+
+        BYTE* const base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+        const bool text_ok = (base != nullptr) && InstallTextHookLocked(base);
+        const LocaleIatHookResult locale_res =
+            (base != nullptr) ? InstallLocaleIatHooks(base, 0u) : LocaleIatHookResult{};
+
+        if (!g_codePageChecked.load(std::memory_order_relaxed)) {
+            unsigned int simulated_acp = 0u;
+            const bool has_sim_override = TryReadSimulatedCodePage(simulated_acp);
+            const bool is_game_host =
+                has_sim_override || text_ok || locale_res.lstrcmpi_patched ||
+                IsHostExecutableNamedSakura();
+            if (is_game_host) {
+                g_codePageChecked.store(true, std::memory_order_release);
+                effective_acp = has_sim_override
+                                    ? simulated_acp
+                                    : static_cast<unsigned int>(GetACP());
+                if (!translator_logic::IsSupportedHostCodePage(effective_acp)) {
+                    g_codePageUnsupported.store(true, std::memory_order_release);
+                    need_code_page_fail_fast = true;
+                }
+            }
+        }
+
+        if (!need_code_page_fail_fast && text_ok && locale_res.ok()) {
+            g_engineHooksInstalled.store(true, std::memory_order_release);
+            g_hooksConfirmedAtArchiveOpen.store(true, std::memory_order_release);
+            if (!g_runtimeDumpAttempted && IsRuntimeDumpEnabled()) {
+                g_runtimeDumpAttempted = true;
+                run_optional_scout = true;
+            }
+        }
+    }
+
+    if (need_code_page_fail_fast) {
+        EnforceHostCodePage(effective_acp,
+                            /*show_ui=*/!IsNoUiDialogEnabled(),
+                            /*terminate_process=*/true,
+                            nullptr);
+        return;
+    }
+
+    if (run_optional_scout) {
+        ScoutEngine();
+    }
+}
+
+bool FavoriteLayoutTextForBox(
+    const char* src_cp932,
+    const translator_logic::FvpTextBoxMetrics& box,
+    translator_logic::FvpLayoutResult& out,
+    translator_logic::IFvpGlyphMeasurer* custom_measurer) {
+    if (src_cp932 == nullptr || !IsReadableRange(src_cp932, 1u) || src_cp932[0] == '\0') {
+        return false;
+    }
+
+    const std::size_t src_len = std::strlen(src_cp932);
+    const LookupOutcome outcome = LookupCatalogEntry(src_cp932, src_len);
+    if (!outcome.catalog_loaded || !outcome.hit) {
+        if (outcome.catalog_loaded) {
+            EmitLookupLogs(outcome);
+        }
+        return false;
+    }
+
+    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> owned_measurer;
+    translator_logic::IFvpGlyphMeasurer* measurer = custom_measurer;
+    if (measurer == nullptr) {
+        owned_measurer = AcquireRuntimeMeasurer();
+        measurer = owned_measurer.get();
+    }
+
+    out = translator_logic::LayoutEnglishForFvpBox(outcome.translated_en, box, *measurer);
+    RecordLayoutTelemetry(box, out);
+    EmitLookupLogs(outcome,
+                   out.wrapped_cp932_text.data(),
+                   out.wrapped_cp932_text.size());
+    return true;
+}
+
+void FavoriteOnTextPrint(
+    void* text_obj,
+    const char* src,
+    OriginalTextPrintFn orig_fn,
+    translator_logic::IFvpGlyphMeasurer* custom_measurer) {
+    OnTextPrintInner(text_obj, src, orig_fn, custom_measurer, nullptr);
+}
+
+void ReleaseRuntimeGdiResources() noexcept {
+    RuntimeMeasurerHolder* const holder =
+        g_measurerHolder.load(std::memory_order_acquire);
+    if (holder == nullptr) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(holder->mutex);
+        holder->measurer.reset();
+    } catch (...) {
+        // Never propagate exceptions across DllMain or noexcept teardown seams.
+    }
+}
+
+}  // namespace favorite_runtime
+
+extern "C" const char* __cdecl FavoriteTranslateText(const char* src) {
+    __try {
+        return TranslateTextInner(src);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const auto counters = favorite_runtime::GetTranslationCounters();
+        Log("Translator: EXCEPTION in FavoriteTranslateText, ptr=0x%p hit=%d",
+            src, counters.hook_hits);
+        return src;
+    }
+}
+
+extern "C" void __fastcall FavoriteTextPrintDetour(void* text_obj,
+                                                   void* /*unused_edx*/,
+                                                   const char* src) {
+    const favorite_runtime::OriginalTextPrintFn orig_fn =
+        g_origTextPrint.load(std::memory_order_acquire);
+    if (orig_fn == nullptr) {
+        return;
+    }
+
+    bool orig_invoked = false;
+    __try {
+        OnTextPrintInner(text_obj, src, orig_fn, nullptr, &orig_invoked);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        const auto counters = favorite_runtime::GetTranslationCounters();
+        Log("Translator: EXCEPTION in FavoriteTextPrintDetour, obj=0x%p ptr=0x%p hit=%d",
+            text_obj, src, counters.hook_hits);
+        if (!orig_invoked) {
+            orig_fn(text_obj, nullptr, src);
+        }
+    }
+}
+
+void TranslatorInit() {
+    const std::wstring tsv_path = QueryExecutableSiblingPathWide(kDefaultTsvFileName);
+    favorite_runtime::LoadTranslationsFromPath(tsv_path.c_str(), nullptr);
+
+    BYTE* const base = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    Log("Translator: host base=0x%08X",
+        static_cast<DWORD>(reinterpret_cast<std::uintptr_t>(base)));
+
+    // Try once synchronously in case the host image is already decrypted; for
+    // DRM-packed Sakura.exe, WinMM calls (timeBeginPeriod/timeGetTime/mmioOpenA)
+    // install hooks synchronously after unpacking without spawning any thread
+    // inside DllMain (so explicit FreeLibrary unloads cleanly with zero race).
+    favorite_runtime::EnsureEngineHooksInstalled();
+}
+
+void TranslatorShutdown() {
+    const auto counters = favorite_runtime::GetTranslationCounters();
     Log("Translator: %d hook hits, %d translations applied "
-        "(exact=%d, norm=%d, miss=%d)",
-        g_hookHits, g_translationHits,
-        g_exactHits, g_normHits, g_missHits);
+        "(exact=%d, norm=%d, miss=%d, stepdowns=%d, overflows=%d)",
+        counters.hook_hits, counters.translation_hits,
+        counters.exact_hits, counters.norm_hits, counters.miss_hits,
+        counters.tier_stepdowns, counters.layout_overflows);
 }

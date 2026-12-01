@@ -13,43 +13,56 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 
 namespace translator_logic {
 
 using TranslationMap = std::unordered_map<std::string, std::string>;
 
-inline constexpr std::size_t kDefaultFvpColumnGridWidth = 58;
+inline constexpr std::size_t kDefaultFvpColumnGridWidth = 58u;
+inline constexpr unsigned int kRequiredJapaneseCodePage = 932u;
 
-// Undo the TSV escape sequences: \r \n \t \\. In-place.
+// True iff the host Windows ANSI code page is Japanese Shift-JIS (CP932),
+// which Sakura.exe requires for RT_STRING save paths, GDI font enumeration,
+// and CRT MBCS lead-byte classification.
+bool IsSupportedHostCodePage(unsigned int acp) noexcept;
+
+// Format a plain-English user-facing error message naming the detected ANSI
+// code page and the two supported remediation options (Locale Emulator or
+// Windows Japanese System Locale).
+std::wstring FormatUnsupportedCodePageMessage(unsigned int acp);
+
+// Undo TSV escape sequences (\r, \n, \t, \\) in-place on a UTF-8 string.
 void UnescapeInPlace(std::string& s);
 
-// Truncate the NUL-terminated UTF-8 string `s` to at most `max_bytes`
-// bytes, snapping to a UTF-8 character boundary. Returns the safe
-// byte length (always <= max_bytes, and never splits a multi-byte
-// UTF-8 codepoint).
-std::size_t Utf8SafeTruncate(const char* s, std::size_t max_bytes);
-
-// If `s` begins with the 2-byte sequence `\n` (backslash + 'n'), replace it
-// with a single space and return true.
-bool StripLeadingControlNewline(std::string& s);
-
-// Pre-wrap English text at word boundaries by inserting 2-byte `\n`
-// (backslash + 'n') line-break control codes before any word that
-// would push the current line past `line_chars` characters.
-std::size_t WordWrapForEngine(std::string& s, std::size_t line_chars,
-                              std::size_t start_col = 0);
-
-// Parse a TSV buffer in memory into a translation map.
-// Format per line: "<jp>\t<en>\n" (or \r\n). Skips a leading UTF-8
-// BOM (EF BB BF) if present. Unescapes both sides. Drops empty
-// entries. Returns the number of entries inserted; `out` is
-// appended to, not cleared.
+// Parse a UTF-8 TSV buffer in memory into a translation map.
+// Format per line: "<jp>\t<en>\n" (or \r\n). Skips a leading UTF-8 BOM
+// (EF BB BF) if present, unescapes both fields, and drops empty entries.
+// Returns the number of entries inserted; `out` is appended to, not cleared.
 int ParseTsvBuffer(const char* data, std::size_t len, TranslationMap& out);
 
-// Open a file by path, read the entire contents, and call ParseTsvBuffer.
+// Open a UTF-8 file by UTF-8 path, read its contents, and call ParseTsvBuffer.
 // Returns true iff the file was opened and at least one entry was parsed.
 bool LoadTsvFile(const std::string& path, TranslationMap& out);
+
+// Strictly convert a UTF-8 string to CP932 (Shift-JIS).
+// Rejects invalid UTF-8 (MB_ERR_INVALID_CHARS) and any character that cannot be
+// represented in CP932 without best-fit substitution (WC_NO_BEST_FIT_CHARS).
+// Empty input clears `out` and returns true; on failure clears `out` and
+// returns false.
+bool Utf8ToCp932Strict(std::string_view utf8, std::string& out);
+
+// Compare two NUL-terminated CP932 strings using Japanese (ja-JP, LCID 0x0411)
+// collation, independent of the host process ACP and user default locale.
+// Preserves Windows ja-JP word-sort order for both Japanese and ASCII strings
+// (e.g., `line_c` < `line2_a`, `staff_frame2` < `staff1`, `私` < `制`).
+// Null-pointer contract matches Win32 lstrcmpA/lstrcmpiA:
+//   - a == b (including both nullptr) -> 0
+//   - a == nullptr, b != nullptr      -> -1
+//   - a != nullptr, b == nullptr      -> +1
+// Returns < 0 if a < b, 0 if a == b, > 0 if a > b.
+int CompareCp932JaJp(const char* a, const char* b, bool ignore_case) noexcept;
 
 // Find the translation for `src` in `map`. Returns nullptr if no hit.
 const std::string* FindTranslation(const TranslationMap& map,

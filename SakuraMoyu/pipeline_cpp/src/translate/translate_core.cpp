@@ -22,7 +22,9 @@
 #include <cstdio>
 #include <exception>
 #include <filesystem>
+#include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <unordered_map>
@@ -51,9 +53,20 @@ constexpr std::size_t kBinarySplitDivisor = 2;
 constexpr std::size_t kMaxSamplePreviewLines = 2;
 constexpr std::size_t kMaxSamplePreviewChars = 110;
 constexpr int kRateLimitSleepSeconds = 60;
+constexpr int kMaxOuterRateLimitCooldowns = 3;
+constexpr int kMaxIncompleteRecoveryDepth = 2;
+constexpr int kDecimalBase = 10;
+constexpr std::size_t kMaxMarkdownStars = 2;
+constexpr std::size_t kMarkdownFenceLen = 3;
 constexpr std::size_t kProgressBufferBytes = 256;
 constexpr std::size_t kSizeBufferBytes = 64;
 constexpr double kBytesPerKilobyte = 1024.0;
+constexpr char32_t kFullwidthZero = 0xFF10;
+constexpr char32_t kFullwidthNine = 0xFF19;
+constexpr char32_t kFullwidthRightParen = 0xFF09;
+constexpr char32_t kFullwidthFullStop = 0xFF0E;
+constexpr char32_t kFullwidthColon = 0xFF1A;
+constexpr char32_t kFullwidthAsciiOffset = 0xFEE0;
 
 constexpr const char* kNeutralSystemPrompt =
     "You are a professional Japanese-to-English literary translator working on "
@@ -61,8 +74,21 @@ constexpr const char* kNeutralSystemPrompt =
     "Cast names: Taiga, Kuro, Haru, Chiwa, Himeori, Mashiro, Toya, Asahi, "
     "Azusaki, Nana, Tomohito, Kazuma, Tooya, Sol, Nacht. "
     "Translate each numbered Japanese line faithfully into natural English "
-    "dialogue or narration. Preserve exact numbering, never add [Speaker] "
-    "tags or commentary, strip ruby brackets, and use ASCII characters only.";
+    "dialogue or narration, one physical line per item (1., 2., ..., N.). "
+    "Wrap lines enclosed in \xE3\x80\x8C...\xE3\x80\x8D or \xE3\x80\x8E...\xE3\x80\x8F "
+    "in straight double quotes (\"...\") and keep unquoted narration unquoted. "
+    "Never add [Speaker] tags or commentary, unwrap <base|reading> and [reading|base] "
+    "ruby without keeping <, >, [, ], or |, and use strictly printable 7-bit ASCII "
+    "characters only (--, ..., straight ' and \" quotes, zero accented/macron letters).";
+
+constexpr const char* kBlockedReasonProhibited = "PROHIBITED_CONTENT";
+constexpr const char* kBlockedReasonNoTextOutput = "NO_TEXT_OUTPUT";
+constexpr std::string_view kEmptyCandidateErrorNeedle = "no non-thought text output";
+
+struct BlockedLeaf {
+    std::string jp;
+    std::string reason;
+};
 
 struct BatchCallOptions {
     bool is_top_level = true;
@@ -70,34 +96,282 @@ struct BatchCallOptions {
     bool retry_on_zero_thoughts = true;
 };
 
-struct AsciiFoldRule {
-    const char* from;
-    const char* to;
-};
+constexpr char ascii_tolower(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
 
-constexpr AsciiFoldRule kAsciiFoldRules[] = {
-    {"—", "--"},    {"–", "--"},    {"―", "--"},    {"─", "--"},
-    {"…", "..."},   {"⋯", "..."},   {"‘", "'"},     {"’", "'"},
-    {"“", "\""},    {"”", "\""},    {"«", "\""},    {"»", "\""},
-    {"　", " "},    {"•", "*"},     {"·", "."},     {"\u301C", "~"},
-    {"\uFF5E", "~"},{"♪", "~"},     {"☆", "*"},     {"★", "*"},
-    {"♡", ""},      {"♥", ""},      {"×", "x"},     {"÷", "/"},
-    {"À", "A"},     {"Á", "A"},     {"Â", "A"},     {"Ã", "A"},
-    {"Ä", "A"},     {"Å", "A"},     {"à", "a"},     {"á", "a"},
-    {"â", "a"},     {"ã", "a"},     {"ä", "a"},     {"å", "a"},
-    {"Æ", "AE"},    {"æ", "ae"},    {"Ç", "C"},     {"ç", "c"},
-    {"È", "E"},     {"É", "E"},     {"Ê", "E"},     {"Ë", "E"},
-    {"è", "e"},     {"é", "e"},     {"ê", "e"},     {"ë", "e"},
-    {"Ì", "I"},     {"Í", "I"},     {"Î", "I"},     {"Ï", "I"},
-    {"ì", "i"},     {"í", "i"},     {"î", "i"},     {"ï", "i"},
-    {"Ñ", "N"},     {"ñ", "n"},     {"Ò", "O"},     {"Ó", "O"},
-    {"Ô", "O"},     {"Õ", "O"},     {"Ö", "O"},     {"ò", "o"},
-    {"ó", "o"},     {"ô", "o"},     {"õ", "o"},     {"ö", "o"},
-    {"Œ", "OE"},    {"œ", "oe"},    {"Ù", "U"},     {"Ú", "U"},
-    {"Û", "U"},     {"Ü", "U"},     {"ù", "u"},     {"ú", "u"},
-    {"û", "u"},     {"ü", "u"},     {"Ý", "Y"},     {"ý", "y"},
-    {"ÿ", "y"},     {"ß", "ss"},
-};
+constexpr bool is_ascii_alpha(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+void append_degree_unit(std::string& out,
+                        std::string_view unit,
+                        const std::string& src,
+                        std::size_t next_idx,
+                        bool space_before_alpha) {
+    if (!out.empty() && out.back() != ' ') {
+        out.push_back(' ');
+    }
+    out.append(unit.data(), unit.size());
+    if (space_before_alpha && next_idx < src.size() && is_ascii_alpha(src[next_idx])) {
+        out.push_back(' ');
+    }
+}
+
+constexpr bool is_foldable_fullwidth_ascii(char32_t cp) noexcept {
+    if (cp < 0xFF01 || cp > 0xFF5E) {
+        return false;
+    }
+    // Exclude fullwidth <, >, [, \, ], | so ruby/markup structural tokens are
+    // never synthesized from fullwidth text.
+    return cp != 0xFF1C && cp != 0xFF1E && cp != 0xFF3B &&
+           cp != 0xFF3C && cp != 0xFF3D && cp != 0xFF5C;
+}
+
+std::string fold_utf8_to_ascii_pass(const std::string& text) {
+    std::string out;
+    out.reserve(text.size());
+    std::size_t idx = 0;
+    while (idx < text.size()) {
+        const std::size_t start = idx;
+        const char32_t cp = utf8_next(text, idx);
+        if (cp < kNonAsciiByteMin) {
+            out.push_back(static_cast<char>(cp));
+            continue;
+        }
+        switch (cp) {
+        case U'\u2018':
+        case U'\u2019':
+        case U'\u201A':
+        case U'\u201B':
+        case U'\u2032':
+        case U'\u2039':
+        case U'\u203A':
+        case U'\u00B4':
+        case U'\uFF07':
+        case U'『':
+        case U'』':
+            out.push_back('\'');
+            break;
+        case U'\u00AB':
+        case U'\u00BB':
+        case U'\u201C':
+        case U'\u201D':
+        case U'\u201E':
+        case U'\u201F':
+        case U'\u2033':
+        case U'\uFF02':
+        case U'「':
+        case U'」':
+            out.push_back('"');
+            break;
+        case U'\u2013':
+        case U'\u2014':
+        case U'\u2015':
+        case U'\u2500':
+        case U'\u2501':
+        case U'\u2E3A':
+        case U'\u2E3B':
+            out += "--";
+            break;
+        case U'\u2010':
+        case U'\u2011':
+        case U'\u2012':
+        case U'\u2212':
+        case U'\uFF0D':
+            out.push_back('-');
+            break;
+        case U'\u301C':
+        case U'\uFF5E':
+        case U'♪':
+            out.push_back('~');
+            break;
+        case U'\u2025':
+        case U'\u2026':
+        case U'\u22EF':
+            out += "...";
+            break;
+        case U'\u2022':
+        case U'\u2023':
+        case U'\u2219':
+        case U'☆':
+        case U'★':
+        case U'\uFF0A':
+            out.push_back('*');
+            break;
+        case U'\u00B7':
+        case U'\uFF0E':
+            out.push_back('.');
+            break;
+        case U'♡':
+        case U'♥':
+        case U'\u00AD':
+        case U'\u200B':
+        case U'\u200C':
+        case U'\u200D':
+        case U'\u2060':
+        case U'\uFEFF':
+            break;
+        case U'\u00D7':
+            out.push_back('x');
+            break;
+        case U'\u00F7':
+            out.push_back('/');
+            break;
+        case U'\u00B1':
+            out += "+/-";
+            break;
+        case U'\u00B0':
+            append_degree_unit(out, "deg", text, idx, /*space_before_alpha=*/true);
+            break;
+        case U'\u2103':
+            append_degree_unit(out, "deg C", text, idx, /*space_before_alpha=*/false);
+            break;
+        case U'\u2109':
+            append_degree_unit(out, "deg F", text, idx, /*space_before_alpha=*/false);
+            break;
+        case U'\u00A0':
+        case U'\u1680':
+        case U'\u2000':
+        case U'\u2001':
+        case U'\u2002':
+        case U'\u2003':
+        case U'\u2004':
+        case U'\u2005':
+        case U'\u2006':
+        case U'\u2007':
+        case U'\u2008':
+        case U'\u2009':
+        case U'\u200A':
+        case U'\u202F':
+        case U'\u205F':
+        case U'\u3000':
+            out.push_back(' ');
+            break;
+        case U'À':
+        case U'Á':
+        case U'Â':
+        case U'Ã':
+        case U'Ä':
+        case U'Å':
+        case U'Ā':
+            out.push_back('A');
+            break;
+        case U'Æ':
+            out += "AE";
+            break;
+        case U'Ç':
+            out.push_back('C');
+            break;
+        case U'È':
+        case U'É':
+        case U'Ê':
+        case U'Ë':
+        case U'Ē':
+            out.push_back('E');
+            break;
+        case U'Ì':
+        case U'Í':
+        case U'Î':
+        case U'Ï':
+        case U'Ī':
+            out.push_back('I');
+            break;
+        case U'Ñ':
+            out.push_back('N');
+            break;
+        case U'Ò':
+        case U'Ó':
+        case U'Ô':
+        case U'Õ':
+        case U'Ö':
+        case U'Ø':
+        case U'Ō':
+            out.push_back('O');
+            break;
+        case U'Œ':
+            out += "OE";
+            break;
+        case U'Ù':
+        case U'Ú':
+        case U'Û':
+        case U'Ü':
+        case U'Ū':
+            out.push_back('U');
+            break;
+        case U'Ý':
+        case U'Ÿ':
+            out.push_back('Y');
+            break;
+        case U'ß':
+            out += "ss";
+            break;
+        case U'à':
+        case U'á':
+        case U'â':
+        case U'ã':
+        case U'ä':
+        case U'å':
+        case U'ā':
+            out.push_back('a');
+            break;
+        case U'æ':
+            out += "ae";
+            break;
+        case U'ç':
+            out.push_back('c');
+            break;
+        case U'è':
+        case U'é':
+        case U'ê':
+        case U'ë':
+        case U'ē':
+            out.push_back('e');
+            break;
+        case U'ì':
+        case U'í':
+        case U'î':
+        case U'ï':
+        case U'ī':
+            out.push_back('i');
+            break;
+        case U'ñ':
+            out.push_back('n');
+            break;
+        case U'ò':
+        case U'ó':
+        case U'ô':
+        case U'õ':
+        case U'ö':
+        case U'ø':
+        case U'ō':
+            out.push_back('o');
+            break;
+        case U'œ':
+            out += "oe";
+            break;
+        case U'ù':
+        case U'ú':
+        case U'û':
+        case U'ü':
+        case U'ū':
+            out.push_back('u');
+            break;
+        case U'ý':
+        case U'ÿ':
+            out.push_back('y');
+            break;
+        default:
+            if (is_foldable_fullwidth_ascii(cp)) {
+                out.push_back(static_cast<char>(cp - kFullwidthAsciiOffset));
+            } else {
+                out.append(text, start, idx - start);
+            }
+            break;
+        }
+    }
+    return out;
+}
 
 void accumulate_usage(vn::llm::LlmTokenUsage& total,
                       const gemini::Usage& delta) noexcept {
@@ -166,13 +440,10 @@ bool needs_translation(const std::string& text) {
 std::string strip(const std::string& s) { return trim(s); }
 
 std::string sanitize_ascii(const std::string& text) {
-    std::string s = text;
-    for (const auto& rule : kAsciiFoldRules) {
-        s = replace_all_str(std::move(s), rule.from, rule.to);
-    }
-    static const boost::regex ruby_re(R"(\[([^|\]]+)\|([^\]]+)\])");
+    std::string s = fold_utf8_to_ascii_pass(text);
+    static const boost::regex ruby_re(R"(\[([^|\]\r\n]+)\|([^\]\r\n]+)\])");
     s = boost::regex_replace(s, ruby_re, "$2");
-    static const boost::regex angle_ruby_re(R"(<([^|>]+)\|([^>]+)>)");
+    static const boost::regex angle_ruby_re(R"(<([^|>\r\n]+)\|([^>\r\n]+)>)");
     s = boost::regex_replace(s, angle_ruby_re, "$1");
     return s;
 }
@@ -184,9 +455,195 @@ bool is_ascii_clean(std::string_view text) noexcept {
     });
 }
 
+namespace {
+
+bool is_removable_speaker_label(const std::string& raw_label) {
+    const std::string label = trim(raw_label);
+    if (label.empty()) {
+        return false;
+    }
+    if (name_translations().find(label) != name_translations().end()) {
+        return true;
+    }
+    static const boost::regex kAsciiSpeakerRe(
+        R"(^(?:NARRATION|[A-Za-z0-9\s()'"?&$.,!_/*+-]+)$)");
+    return boost::regex_match(label, kAsciiSpeakerRe);
+}
+
+std::string flatten_single_prompt_line(const std::string& s) {
+    std::string out = replace_all_str(s, "\r\n", " ");
+    out = replace_all_str(std::move(out), "\r", " ");
+    out = replace_all_str(std::move(out), "\n", " ");
+    return out;
+}
+
+int parse_opener_digit(char32_t cp) noexcept {
+    if (cp >= U'0' && cp <= U'9') {
+        return static_cast<int>(cp - U'0');
+    }
+    if (cp >= kFullwidthZero && cp <= kFullwidthNine) {
+        return static_cast<int>(cp - kFullwidthZero);
+    }
+    return -1;
+}
+
+bool is_numbered_delimiter(char32_t cp) noexcept {
+    return cp == U'.' || cp == U')' || cp == U':' ||
+           cp == kFullwidthFullStop || cp == kFullwidthRightParen ||
+           cp == kFullwidthColon;
+}
+
+std::size_t skip_markdown_stars(const std::string& s, std::size_t pos) noexcept {
+    std::size_t count = 0;
+    while (pos + count < s.size() && s[pos + count] == '*' && count < kMaxMarkdownStars) {
+        ++count;
+    }
+    return pos + count;
+}
+
+std::string unwrap_markdown_code_fence(const std::string& text) {
+    const std::string trimmed_all = trim(text);
+    if (trimmed_all.size() < kMarkdownFenceLen * 2u ||
+        trimmed_all.compare(0, kMarkdownFenceLen, "```") != 0 ||
+        trimmed_all.compare(trimmed_all.size() - kMarkdownFenceLen,
+                            kMarkdownFenceLen, "```") != 0) {
+        return text;
+    }
+    const std::size_t first_nl = trimmed_all.find('\n');
+    if (first_nl == std::string::npos ||
+        first_nl >= trimmed_all.size() - kMarkdownFenceLen) {
+        return text;
+    }
+    return trimmed_all.substr(
+        first_nl + 1u,
+        trimmed_all.size() - first_nl - 1u - kMarkdownFenceLen);
+}
+
+enum class NumberedLineKind {
+    ValidItem,
+    BareOpenerOnly,
+    MalformedOpener,
+    Continuation,
+};
+
+struct ParsedNumberedOpener {
+    NumberedLineKind kind = NumberedLineKind::Continuation;
+    int number = 0;
+    std::string body;
+};
+
+ParsedNumberedOpener parse_numbered_line_opener(const std::string& trimmed_line) {
+    ParsedNumberedOpener out;
+    std::size_t idx = 0;
+    const std::size_t after_lead_stars = skip_markdown_stars(trimmed_line, idx);
+    const std::size_t lead_stars = after_lead_stars - idx;
+    idx = after_lead_stars;
+
+    bool negative_sign = false;
+    if (idx < trimmed_line.size() && trimmed_line[idx] == '-') {
+        negative_sign = true;
+        ++idx;
+    }
+
+    int parsed_num = 0;
+    bool has_digit = false;
+    bool overflowed = false;
+    while (idx < trimmed_line.size()) {
+        const std::size_t before = idx;
+        const char32_t cp = utf8_next(trimmed_line, idx);
+        const int dv = parse_opener_digit(cp);
+        if (dv < 0) {
+            idx = before;
+            break;
+        }
+        has_digit = true;
+        if (parsed_num > (std::numeric_limits<int>::max() - dv) / kDecimalBase) {
+            overflowed = true;
+        } else {
+            parsed_num = parsed_num * kDecimalBase + dv;
+        }
+    }
+    if (!has_digit) {
+        return out;
+    }
+
+    std::size_t stars_closed = 0;
+    if (lead_stars > 0u) {
+        const std::size_t after_stars = skip_markdown_stars(trimmed_line, idx);
+        stars_closed = after_stars - idx;
+        idx = after_stars;
+    }
+
+    if (idx >= trimmed_line.size()) {
+        if (negative_sign || overflowed) {
+            out.kind = NumberedLineKind::MalformedOpener;
+            return out;
+        }
+        out.kind = NumberedLineKind::BareOpenerOnly;
+        out.number = parsed_num;
+        return out;
+    }
+
+    const char32_t delim_cp = utf8_next(trimmed_line, idx);
+    if (!is_numbered_delimiter(delim_cp)) {
+        return out;
+    }
+
+    // Decimal numbers (`3.5`) and clock times (`10:30`) on wrapped continuation
+    // lines must not be mistaken for a new numbered item opener.
+    if ((delim_cp == U'.' || delim_cp == U':') && idx < trimmed_line.size()) {
+        const char next_ch = trimmed_line[idx];
+        if (next_ch >= '0' && next_ch <= '9') {
+            return out;
+        }
+    }
+
+    if (negative_sign || overflowed) {
+        out.kind = NumberedLineKind::MalformedOpener;
+        return out;
+    }
+
+    if (lead_stars > stars_closed) {
+        const std::size_t rem_limit = lead_stars - stars_closed;
+        std::size_t extra = 0;
+        while (idx + extra < trimmed_line.size() &&
+               trimmed_line[idx + extra] == '*' &&
+               extra < rem_limit) {
+            ++extra;
+        }
+        idx += extra;
+    }
+
+    std::string rest = strip(trimmed_line.substr(idx));
+    if (rest.empty()) {
+        out.kind = NumberedLineKind::BareOpenerOnly;
+        out.number = parsed_num;
+        return out;
+    }
+
+    out.kind = NumberedLineKind::ValidItem;
+    out.number = parsed_num;
+    out.body = std::move(rest);
+    return out;
+}
+
+}  // namespace
+
 std::string strip_speaker_tags(const std::string& text) {
-    static const boost::regex re(R"(^(?:\[(?:NARRATION|[A-Za-z0-9\s()'"?&$.,!_-]+)\]\s*)+)");
-    return strip(sanitize_ascii(boost::regex_replace(text, re, "")));
+    static const boost::regex kLeadingBracketTagRe(
+        R"(^\[([^|\]\r\n]{1,40})\]\s*(?=\S))");
+    std::string cur = strip(sanitize_ascii(text));
+    for (;;) {
+        boost::smatch match;
+        if (!boost::regex_search(cur, match, kLeadingBracketTagRe)) {
+            break;
+        }
+        if (!is_removable_speaker_label(match[1].str())) {
+            break;
+        }
+        cur = strip(cur.substr(static_cast<std::size_t>(match[0].length())));
+    }
+    return cur;
 }
 
 Cache load_cache(const std::string& cache_file) {
@@ -233,10 +690,13 @@ void save_cache(const Cache& cache, const std::string& cache_file) {
 bool is_failed_entry(const std::string& jp, const std::string& en) {
     const std::string t = trim(jp);
     if (!t.empty() && (t.front() == '_' || t.find('/') != std::string::npos)) return true;
-    if (jp != en) return false;
-    for (char c : jp)
-        if (static_cast<unsigned char>(c) >= kNonAsciiByteMin) return true;
-    return false;
+    if (!t.empty() && trim(en).empty()) return true;
+    if (jp == en) {
+        for (char c : jp)
+            if (static_cast<unsigned char>(c) >= kNonAsciiByteMin) return true;
+        return false;
+    }
+    return jp_char_count(en) > 0 || !is_ascii_clean(en);
 }
 
 std::size_t purge_failed_entries(Cache& cache) {
@@ -308,13 +768,17 @@ std::string build_user_prompt(const std::vector<std::string>& batch_lines,
 }
 
 std::map<int, std::string> parse_numbered_response(const std::string& response_text) {
-    static const boost::regex line_re(R"(^(\d+)[.\):\s]+\s*(.*))");
     std::map<int, std::string> translations;
+    if (response_text.empty()) {
+        return translations;
+    }
+
+    const std::string unwrapped = unwrap_markdown_code_fence(response_text);
     int current_num = -1;
     std::vector<std::string> current_parts;
 
     auto flush = [&] {
-        if (current_num < 0) return;
+        if (current_num < 1) return;
         std::string joined;
         for (std::size_t i = 0; i < current_parts.size(); ++i) {
             if (i) joined += ' ';
@@ -324,27 +788,135 @@ std::map<int, std::string> parse_numbered_response(const std::string& response_t
     };
 
     std::size_t pos = 0;
-    while (pos <= response_text.size()) {
-        std::size_t nl = response_text.find('\n', pos);
-        std::string line = response_text.substr(
-            pos, nl == std::string::npos ? std::string::npos : nl - pos);
-        pos = nl == std::string::npos ? response_text.size() + 1 : nl + 1;
+    while (pos < unwrapped.size()) {
+        const std::size_t nl = unwrapped.find('\n', pos);
+        const bool has_nl = (nl != std::string::npos);
+        std::string line =
+            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos);
+        pos = has_nl ? (nl + 1u) : unwrapped.size();
 
         line = strip(line);
         if (line.empty()) continue;
-        boost::smatch m;
-        if (boost::regex_match(line, m, line_re)) {
+
+        const std::string de_tagged = strip_speaker_tags(line);
+        const ParsedNumberedOpener parsed =
+            parse_numbered_line_opener(de_tagged.empty() ? line : de_tagged);
+        if (parsed.kind == NumberedLineKind::ValidItem && parsed.number >= 1) {
             flush();
-            current_num = std::stoi(m[1].str());
-            std::string text = strip_speaker_tags(strip(m[2].str()));
+            current_num = parsed.number;
+            const std::string cleaned_body = strip_speaker_tags(parsed.body);
             current_parts.clear();
-            if (!text.empty()) current_parts.push_back(text);
-        } else if (current_num >= 0) {
-            current_parts.push_back(line);
+            if (!cleaned_body.empty()) current_parts.push_back(cleaned_body);
+        } else if (parsed.kind == NumberedLineKind::Continuation && current_num >= 1) {
+            const std::string cleaned_cont = strip_speaker_tags(line);
+            if (!cleaned_cont.empty()) current_parts.push_back(cleaned_cont);
         }
     }
     flush();
     return translations;
+}
+
+std::map<int, std::string> extract_usable_batch_translations(
+    const std::string& response_text,
+    std::string_view stop_reason,
+    std::size_t expected_count) {
+    if (expected_count == 0u || stop_reason == "refusal" || response_text.empty()) {
+        return {};
+    }
+
+    const std::string unwrapped = unwrap_markdown_code_fence(response_text);
+    struct PhysicalLine {
+        std::string trimmed;
+        bool has_trailing_nl = false;
+    };
+    std::vector<PhysicalLine> lines;
+    std::size_t pos = 0;
+    while (pos < unwrapped.size()) {
+        const std::size_t nl = unwrapped.find('\n', pos);
+        const bool has_nl = (nl != std::string::npos);
+        const std::string raw =
+            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos);
+        pos = has_nl ? (nl + 1u) : unwrapped.size();
+        std::string t = strip(raw);
+        if (!t.empty()) {
+            lines.push_back(PhysicalLine{std::move(t), has_nl});
+        }
+    }
+    if (lines.empty()) {
+        return {};
+    }
+
+    constexpr auto kMaxIntAsSize =
+        static_cast<std::size_t>(std::numeric_limits<int>::max());
+    const int max_expected = static_cast<int>(std::min(expected_count, kMaxIntAsSize));
+
+    std::map<int, std::string> entries;
+    bool has_dangling_opener = false;
+    int expected_next = 1;
+
+    for (std::size_t i = 0; i < lines.size(); ++i) {
+        const bool is_last_unterminated =
+            (i + 1u == lines.size() && !lines[i].has_trailing_nl);
+        const std::string de_tagged = strip_speaker_tags(lines[i].trimmed);
+        const ParsedNumberedOpener parsed = parse_numbered_line_opener(
+            de_tagged.empty() ? lines[i].trimmed : de_tagged);
+
+        if (parsed.kind == NumberedLineKind::BareOpenerOnly) {
+            if (stop_reason == "max_tokens" &&
+                is_last_unterminated &&
+                !entries.empty() &&
+                parsed.number == expected_next &&
+                parsed.number <= max_expected) {
+                has_dangling_opener = true;
+                continue;
+            }
+            return {};
+        }
+
+        if (parsed.kind == NumberedLineKind::MalformedOpener) {
+            return {};
+        }
+
+        if (parsed.kind == NumberedLineKind::Continuation) {
+            if (entries.empty()) {
+                return {};
+            }
+            const std::string cont = strip_speaker_tags(lines[i].trimmed);
+            if (!cont.empty()) {
+                entries.rbegin()->second += " " + cont;
+            }
+            continue;
+        }
+
+        if (parsed.number < 1 ||
+            parsed.number > max_expected ||
+            parsed.number != expected_next ||
+            entries.find(parsed.number) != entries.end()) {
+            return {};
+        }
+
+        std::string cleaned_body = strip_speaker_tags(parsed.body);
+        if (cleaned_body.empty()) {
+            return {};
+        }
+        entries.emplace(parsed.number, std::move(cleaned_body));
+        ++expected_next;
+    }
+
+    if (stop_reason == "max_tokens") {
+        if (entries.empty()) {
+            return {};
+        }
+        if (!has_dangling_opener) {
+            entries.erase(std::prev(entries.end()));
+        }
+        return entries;
+    }
+
+    if (has_dangling_opener || entries.size() != expected_count) {
+        return {};
+    }
+    return entries;
 }
 
 namespace {
@@ -424,7 +996,8 @@ BatchResult run_gemini_batch_with_guard(
     }
 
     BatchResult out;
-    out.translations = parse_numbered_response(response_text);
+    out.translations = extract_usable_batch_translations(
+        response_text, stop_reason, batch_lines.size());
     out.stop_reason = std::move(stop_reason);
     out.usage = usage;
     return out;
@@ -432,6 +1005,7 @@ BatchResult run_gemini_batch_with_guard(
 
 void bisect_refused_slice(
     gemini::Client& api,
+    const std::vector<std::string>& api_lines,
     const std::vector<std::string>& prompt_lines,
     std::size_t base_offset,
     const std::string& active_model,
@@ -441,7 +1015,73 @@ void bisect_refused_slice(
     double max_budget_eur,
     bool& stopped_by_budget,
     gemini::Usage& batch_usage,
-    std::map<int, std::string>& merged_translations) {
+    std::map<int, std::string>& merged_translations,
+    std::vector<BlockedLeaf>* blocked_leaves = nullptr);
+
+void split_and_bisect_slice(
+    gemini::Client& api,
+    const std::vector<std::string>& api_lines,
+    const std::vector<std::string>& prompt_lines,
+    std::size_t base_offset,
+    const std::string& active_model,
+    const std::string& active_thinking,
+    vn::llm::ZeroThoughtCircuitBreaker& circuit_breaker,
+    vn::llm::LlmTokenUsage& cumulative_usage,
+    double max_budget_eur,
+    bool& stopped_by_budget,
+    gemini::Usage& batch_usage,
+    std::map<int, std::string>& merged_translations,
+    std::vector<BlockedLeaf>* blocked_leaves = nullptr) {
+    if (prompt_lines.empty() || stopped_by_budget) {
+        return;
+    }
+    if (prompt_lines.size() == 1u) {
+        log_info("    [WARN] Blocked single line (" +
+                 std::string(kBlockedReasonNoTextOutput) +
+                 " even at size 1) -- leaving queued");
+        if (blocked_leaves != nullptr && !api_lines.empty()) {
+            blocked_leaves->push_back(
+                BlockedLeaf{api_lines.front(), kBlockedReasonNoTextOutput});
+        }
+        return;
+    }
+    const std::size_t mid = prompt_lines.size() / kBinarySplitDivisor;
+    const std::vector<std::string> left_api(
+        api_lines.begin(),
+        api_lines.begin() + static_cast<std::ptrdiff_t>(mid));
+    const std::vector<std::string> right_api(
+        api_lines.begin() + static_cast<std::ptrdiff_t>(mid),
+        api_lines.end());
+    const std::vector<std::string> left_prompt(
+        prompt_lines.begin(),
+        prompt_lines.begin() + static_cast<std::ptrdiff_t>(mid));
+    const std::vector<std::string> right_prompt(
+        prompt_lines.begin() + static_cast<std::ptrdiff_t>(mid),
+        prompt_lines.end());
+    bisect_refused_slice(api, left_api, left_prompt, base_offset, active_model,
+                         active_thinking, circuit_breaker, cumulative_usage,
+                         max_budget_eur, stopped_by_budget, batch_usage,
+                         merged_translations, blocked_leaves);
+    bisect_refused_slice(api, right_api, right_prompt, base_offset + mid,
+                         active_model, active_thinking, circuit_breaker,
+                         cumulative_usage, max_budget_eur, stopped_by_budget,
+                         batch_usage, merged_translations, blocked_leaves);
+}
+
+void bisect_refused_slice(
+    gemini::Client& api,
+    const std::vector<std::string>& api_lines,
+    const std::vector<std::string>& prompt_lines,
+    std::size_t base_offset,
+    const std::string& active_model,
+    const std::string& active_thinking,
+    vn::llm::ZeroThoughtCircuitBreaker& circuit_breaker,
+    vn::llm::LlmTokenUsage& cumulative_usage,
+    double max_budget_eur,
+    bool& stopped_by_budget,
+    gemini::Usage& batch_usage,
+    std::map<int, std::string>& merged_translations,
+    std::vector<BlockedLeaf>* blocked_leaves) {
     if (prompt_lines.empty() || stopped_by_budget) {
         return;
     }
@@ -454,46 +1094,255 @@ void bisect_refused_slice(
     const BatchCallOptions sub_opt{
         /*is_top_level=*/false,
         /*use_neutral_prompt=*/true,
-        /*retry_on_zero_thoughts=*/prompt_lines.size() >= kZeroThoughtMinBatchLines,
+        /*retry_on_zero_thoughts=*/false,
     };
-    const BatchResult sub_res = run_gemini_batch_with_guard(
-        api, prompt_lines, {}, {}, active_model, active_thinking,
-        circuit_breaker, sub_opt);
-    add_gemini_usage(batch_usage, sub_res.usage);
-    accumulate_usage(cumulative_usage, sub_res.usage);
+    BatchResult sub_res;
+    bool empty_candidate_err = false;
+    try {
+        sub_res = run_gemini_batch_with_guard(
+            api, prompt_lines, {}, {}, active_model, active_thinking,
+            circuit_breaker, sub_opt);
+    } catch (const ZeroThoughtError&) {
+        throw;
+    } catch (const gemini::RateLimitError&) {
+        throw;
+    } catch (const gemini::ApiError& e) {
+        if (!is_empty_candidate_error_message(e.what())) {
+            throw;
+        }
+        empty_candidate_err = true;
+        log_info("    [WARN] Empty non-thought candidate on " +
+                 std::to_string(prompt_lines.size()) + "-line slice -- " +
+                 (prompt_lines.size() > 1u ? "bisecting further" : "isolating leaf"));
+    }
 
-    if (sub_res.stop_reason != "refusal" && !sub_res.translations.empty()) {
-        for (const auto& [one_based, en] : sub_res.translations) {
-            if (one_based >= 1 &&
-                static_cast<std::size_t>(one_based) <= prompt_lines.size()) {
-                merged_translations[static_cast<int>(base_offset) + one_based] = en;
+    if (!empty_candidate_err) {
+        add_gemini_usage(batch_usage, sub_res.usage);
+        accumulate_usage(cumulative_usage, sub_res.usage);
+
+        if (sub_res.stop_reason != "refusal" && !sub_res.translations.empty()) {
+            for (const auto& [one_based, en] : sub_res.translations) {
+                if (one_based >= 1 &&
+                    static_cast<std::size_t>(one_based) <= prompt_lines.size()) {
+                    merged_translations[static_cast<int>(base_offset) + one_based] = en;
+                }
+            }
+            if (sub_res.translations.size() == prompt_lines.size()) {
+                return;
+            }
+        }
+    }
+
+    if (prompt_lines.size() == 1u) {
+        if (empty_candidate_err) {
+            log_info("    [WARN] Blocked single line (" +
+                     std::string(kBlockedReasonNoTextOutput) +
+                     " even at size 1) -- leaving queued");
+            if (blocked_leaves != nullptr && !api_lines.empty()) {
+                blocked_leaves->push_back(
+                    BlockedLeaf{api_lines.front(), kBlockedReasonNoTextOutput});
+            }
+        } else if (sub_res.stop_reason == "refusal") {
+            log_info("    [WARN] Blocked single line (" +
+                     std::string(kBlockedReasonProhibited) +
+                     " even at size 1) -- leaving queued");
+            if (blocked_leaves != nullptr && !api_lines.empty()) {
+                blocked_leaves->push_back(
+                    BlockedLeaf{api_lines.front(), kBlockedReasonProhibited});
             }
         }
         return;
     }
 
-    if (prompt_lines.size() == 1u) {
-        log_info("    [WARN] Blocked single line (PROHIBITED_CONTENT even at size 1) "
-                 "-- leaving queued");
+    // Only recurse into indices not yet salvaged (e.g. if `max_tokens` hit on a
+    // neutral sub-slice).
+    if (!empty_candidate_err &&
+        !sub_res.translations.empty() &&
+        sub_res.translations.size() < prompt_lines.size()) {
+        const std::size_t done_prefix = sub_res.translations.size();
+        const std::vector<std::string> tail_api(
+            api_lines.begin() + static_cast<std::ptrdiff_t>(done_prefix),
+            api_lines.end());
+        const std::vector<std::string> tail_prompt(
+            prompt_lines.begin() + static_cast<std::ptrdiff_t>(done_prefix),
+            prompt_lines.end());
+        bisect_refused_slice(api, tail_api, tail_prompt, base_offset + done_prefix,
+                             active_model, active_thinking, circuit_breaker,
+                             cumulative_usage, max_budget_eur, stopped_by_budget,
+                             batch_usage, merged_translations, blocked_leaves);
         return;
     }
 
-    const std::size_t mid = prompt_lines.size() / kBinarySplitDivisor;
-    const std::vector<std::string> left(
-        prompt_lines.begin(),
-        prompt_lines.begin() + static_cast<std::ptrdiff_t>(mid));
-    const std::vector<std::string> right(
-        prompt_lines.begin() + static_cast<std::ptrdiff_t>(mid),
-        prompt_lines.end());
-    bisect_refused_slice(api, left, base_offset, active_model, active_thinking,
-                         circuit_breaker, cumulative_usage, max_budget_eur,
-                         stopped_by_budget, batch_usage, merged_translations);
-    bisect_refused_slice(api, right, base_offset + mid, active_model, active_thinking,
-                         circuit_breaker, cumulative_usage, max_budget_eur,
-                         stopped_by_budget, batch_usage, merged_translations);
+    split_and_bisect_slice(api, api_lines, prompt_lines, base_offset, active_model,
+                           active_thinking, circuit_breaker, cumulative_usage,
+                           max_budget_eur, stopped_by_budget, batch_usage,
+                           merged_translations, blocked_leaves);
+}
+
+void recover_incomplete_slice(
+    gemini::Client& api,
+    const std::vector<std::string>& api_lines,
+    const std::vector<std::string>& prompt_lines,
+    const std::vector<std::size_t>& target_indices,
+    int depth,
+    const std::string& active_model,
+    const std::string& active_thinking,
+    vn::llm::ZeroThoughtCircuitBreaker& circuit_breaker,
+    vn::llm::LlmTokenUsage& cumulative_usage,
+    double max_budget_eur,
+    bool& stopped_by_budget,
+    gemini::Usage& batch_usage,
+    std::map<int, std::string>& merged_translations,
+    std::vector<BlockedLeaf>* blocked_leaves) {
+    if (target_indices.empty() || stopped_by_budget ||
+        depth >= kMaxIncompleteRecoveryDepth) {
+        return;
+    }
+    if (max_budget_eur > kMinNonNegativeBudgetEur &&
+        vn::llm::estimate_cost_eur(cumulative_usage, active_model) >= max_budget_eur) {
+        stopped_by_budget = true;
+        return;
+    }
+
+    auto invoke_subslice = [&](const std::vector<std::size_t>& sub_indices,
+                               int next_depth) {
+        if (sub_indices.empty() || stopped_by_budget) {
+            return;
+        }
+        if (max_budget_eur > kMinNonNegativeBudgetEur &&
+            vn::llm::estimate_cost_eur(cumulative_usage, active_model) >= max_budget_eur) {
+            stopped_by_budget = true;
+            return;
+        }
+        std::vector<std::string> sub_api;
+        std::vector<std::string> sub_prompt;
+        sub_api.reserve(sub_indices.size());
+        sub_prompt.reserve(sub_indices.size());
+        for (const std::size_t idx : sub_indices) {
+            sub_api.push_back(api_lines[idx]);
+            sub_prompt.push_back(prompt_lines[idx]);
+        }
+
+        const BatchCallOptions sub_opt{
+            /*is_top_level=*/false,
+            /*use_neutral_prompt=*/false,
+            /*retry_on_zero_thoughts=*/false,
+        };
+        BatchResult sub_res;
+        bool empty_candidate_err = false;
+        try {
+            sub_res = run_gemini_batch_with_guard(
+                api, sub_prompt, {}, {}, active_model, active_thinking,
+                circuit_breaker, sub_opt);
+        } catch (const ZeroThoughtError&) {
+            throw;
+        } catch (const gemini::RateLimitError&) {
+            throw;
+        } catch (const gemini::ApiError& e) {
+            if (!is_empty_candidate_error_message(e.what())) {
+                throw;
+            }
+            empty_candidate_err = true;
+            log_info("    [WARN] Empty non-thought candidate during incomplete recovery (" +
+                     std::to_string(sub_prompt.size()) +
+                     " lines) -- splitting immediately with neutral prompt");
+        }
+
+        if (empty_candidate_err) {
+            std::map<int, std::string> local_rescued;
+            split_and_bisect_slice(api, sub_api, sub_prompt, 0u, active_model,
+                                   active_thinking, circuit_breaker, cumulative_usage,
+                                   max_budget_eur, stopped_by_budget, batch_usage,
+                                   local_rescued, blocked_leaves);
+            for (const auto& [local_one_based, en] : local_rescued) {
+                if (local_one_based >= 1 &&
+                    static_cast<std::size_t>(local_one_based) <= sub_indices.size()) {
+                    const std::size_t orig_idx =
+                        sub_indices[static_cast<std::size_t>(local_one_based - 1)];
+                    merged_translations[static_cast<int>(orig_idx) + 1] = en;
+                }
+            }
+            return;
+        }
+
+        add_gemini_usage(batch_usage, sub_res.usage);
+        accumulate_usage(cumulative_usage, sub_res.usage);
+
+        if (sub_res.stop_reason == "refusal") {
+            std::map<int, std::string> local_rescued;
+            bisect_refused_slice(api, sub_api, sub_prompt, 0u, active_model,
+                                 active_thinking, circuit_breaker, cumulative_usage,
+                                 max_budget_eur, stopped_by_budget, batch_usage,
+                                 local_rescued, blocked_leaves);
+            for (const auto& [local_one_based, en] : local_rescued) {
+                if (local_one_based >= 1 &&
+                    static_cast<std::size_t>(local_one_based) <= sub_indices.size()) {
+                    const std::size_t orig_idx =
+                        sub_indices[static_cast<std::size_t>(local_one_based - 1)];
+                    merged_translations[static_cast<int>(orig_idx) + 1] = en;
+                }
+            }
+            return;
+        }
+
+        for (const auto& [local_one_based, en] : sub_res.translations) {
+            if (local_one_based >= 1 &&
+                static_cast<std::size_t>(local_one_based) <= sub_indices.size()) {
+                const std::size_t orig_idx =
+                    sub_indices[static_cast<std::size_t>(local_one_based - 1)];
+                merged_translations[static_cast<int>(orig_idx) + 1] = en;
+            }
+        }
+
+        std::vector<std::size_t> still_missing;
+        for (const std::size_t orig_idx : sub_indices) {
+            if (merged_translations.find(static_cast<int>(orig_idx) + 1) ==
+                merged_translations.end()) {
+                still_missing.push_back(orig_idx);
+            }
+        }
+        if (!still_missing.empty()) {
+            recover_incomplete_slice(
+                api, api_lines, prompt_lines, still_missing, next_depth,
+                active_model, active_thinking, circuit_breaker, cumulative_usage,
+                max_budget_eur, stopped_by_budget, batch_usage,
+                merged_translations, blocked_leaves);
+        }
+    };
+
+    // If the whole target slice previously produced 0 usable entries (e.g. a
+    // merged/misnumbered response), split in half immediately; otherwise retry
+    // the unparsed tail directly (e.g. after `max_tokens` prefix salvage).
+    if (merged_translations.empty() && target_indices.size() > 1u) {
+        const std::size_t mid = target_indices.size() / kBinarySplitDivisor;
+        const std::vector<std::size_t> left(
+            target_indices.begin(),
+            target_indices.begin() + static_cast<std::ptrdiff_t>(mid));
+        const std::vector<std::size_t> right(
+            target_indices.begin() + static_cast<std::ptrdiff_t>(mid),
+            target_indices.end());
+        invoke_subslice(left, depth + 1);
+        invoke_subslice(right, depth + 1);
+        return;
+    }
+
+    invoke_subslice(target_indices, depth + 1);
 }
 
 }  // namespace
+
+bool is_empty_candidate_error_message(std::string_view message) noexcept {
+    if (message.size() < kEmptyCandidateErrorNeedle.size()) {
+        return false;
+    }
+    const auto it = std::search(
+        message.begin(), message.end(),
+        kEmptyCandidateErrorNeedle.begin(), kEmptyCandidateErrorNeedle.end(),
+        [](char lhs, char rhs) noexcept {
+            return ascii_tolower(lhs) == ascii_tolower(rhs);
+        });
+    return it != message.end();
+}
 
 bool is_zero_thought_violation(std::string_view model,
                                std::string_view thinking_level,
@@ -544,7 +1393,7 @@ public:
 
     void append(bj::object entry) {
         entries_.push_back(std::move(entry));
-        write_file_text(path(), json_pretty(bj::value(entries_), kDefaultPrettyIndent));
+        write_file_atomic_text(path(), json_pretty(bj::value(entries_), kDefaultPrettyIndent));
     }
 
     void next_batch() {
@@ -711,7 +1560,7 @@ int translate_all(const TranslateOptions& opt) {
     log_info("  uncached: " + comma(static_cast<long long>(uncached)));
 
     auto format_with_speaker = [&](const bj::object& ln) -> std::string {
-        std::string c(ln.at("content").get_string());
+        std::string c = flatten_single_prompt_line(std::string(ln.at("content").get_string()));
         if (const auto* off_v = ln.if_contains("offset")) {
             std::uint32_t off = 0;
             if (off_v->is_int64()) off = static_cast<std::uint32_t>(off_v->get_int64());
@@ -736,24 +1585,62 @@ int translate_all(const TranslateOptions& opt) {
         log_info("\n  Everything is cached -- skipping API calls.");
     } else {
         std::vector<std::string> previous_context;
+        std::unordered_map<std::string, bool> blocked_this_run;
+        bj::array blocked_manifest;
+        const fs::path blocked_manifest_path =
+            fs::u8path(log_dir + "\\blocked_lines.json");
+        if (fs::exists(blocked_manifest_path)) {
+            fs::remove(blocked_manifest_path);
+        }
         vn::llm::ZeroThoughtCircuitBreaker circuit_breaker;
         vn::llm::LlmTokenUsage cumulative_usage;
         bool stopped_by_budget = false;
         int batches_remaining = opt.num_batches;
         int batch_index = 0;
+        int consecutive_api_errors = 0;
+        std::size_t last_rate_limited_start = static_cast<std::size_t>(-1);
+        int rate_limit_cooldowns_for_batch = 0;
         const std::size_t batch_sz = static_cast<std::size_t>(opt.batch_size);
         const std::size_t est_total_batches = (uncached + batch_sz - 1u) / batch_sz;
         auto start = std::chrono::steady_clock::now();
         long long done = 0;
 
+        auto record_blocked_jps = [&](const std::vector<BlockedLeaf>& leaves) {
+            if (leaves.empty()) {
+                return;
+            }
+            bool added = false;
+            for (const BlockedLeaf& leaf : leaves) {
+                if (blocked_this_run.emplace(leaf.jp, true).second) {
+                    bj::object item;
+                    item["jp"] = leaf.jp;
+                    item["reason"] = leaf.reason;
+                    blocked_manifest.push_back(std::move(item));
+                    added = true;
+                }
+            }
+            if (added) {
+                write_file_atomic_text(
+                    blocked_manifest_path.u8string(),
+                    json_pretty(bj::value(blocked_manifest), kDefaultPrettyIndent));
+            }
+        };
+
         std::size_t i = 0;
         while (i < work.size()) {
             while (i < work.size()) {
                 std::string c(work[i]->at("content").get_string());
-                const std::string* en = lookup_cached(c);
-                if (!en) break;
-                previous_context.push_back(*en);
-                ++i;
+                if (const std::string* en = lookup_cached(c)) {
+                    previous_context.push_back(*en);
+                    ++i;
+                    continue;
+                }
+                if (blocked_this_run.find(c) != blocked_this_run.end()) {
+                    previous_context.push_back(c);
+                    ++i;
+                    continue;
+                }
+                break;
             }
             if (previous_context.size() > CONTEXT_WINDOW * kContextRetentionMultiplier)
                 previous_context.erase(
@@ -771,6 +1658,10 @@ int translate_all(const TranslateOptions& opt) {
             }
 
             const std::size_t batch_start = i;
+            if (batch_start != last_rate_limited_start) {
+                last_rate_limited_start = batch_start;
+                rate_limit_cooldowns_for_batch = 0;
+            }
             std::vector<std::string> api_lines;
             std::vector<std::string> prompt_lines;
             std::unordered_map<std::string, std::size_t> unique_idx;
@@ -779,7 +1670,9 @@ int translate_all(const TranslateOptions& opt) {
 
             while (i < work.size() && api_lines.size() < batch_sz) {
                 std::string c(work[i]->at("content").get_string());
-                if (!lookup_cached(c) && unique_idx.find(c) == unique_idx.end()) {
+                if (!lookup_cached(c) &&
+                    blocked_this_run.find(c) == blocked_this_run.end() &&
+                    unique_idx.find(c) == unique_idx.end()) {
                     unique_idx.emplace(c, api_lines.size());
                     api_lines.push_back(c);
                     prompt_lines.push_back(format_with_speaker(*work[i]));
@@ -814,45 +1707,141 @@ int translate_all(const TranslateOptions& opt) {
                     /*use_neutral_prompt=*/false,
                     /*retry_on_zero_thoughts=*/prompt_lines.size() >= kZeroThoughtMinBatchLines,
                 };
-                BatchResult batch_res = run_gemini_batch_with_guard(
-                    api, prompt_lines, previous_context, context_after,
-                    active_model, active_thinking, circuit_breaker, top_opt);
+                BatchResult batch_res;
+                bool top_empty_candidate = false;
+                try {
+                    batch_res = run_gemini_batch_with_guard(
+                        api, prompt_lines, previous_context, context_after,
+                        active_model, active_thinking, circuit_breaker, top_opt);
+                } catch (const ZeroThoughtError&) {
+                    throw;
+                } catch (const gemini::RateLimitError&) {
+                    throw;
+                } catch (const gemini::ApiError& e) {
+                    if (!is_empty_candidate_error_message(e.what())) {
+                        throw;
+                    }
+                    top_empty_candidate = true;
+                    batch_res.stop_reason = "no_text_output";
+                }
+
                 gemini::Usage batch_usage = batch_res.usage;
                 std::int64_t winning_thoughts = batch_res.usage.thought_tokens;
-                accumulate_usage(cumulative_usage, batch_res.usage);
+                if (!top_empty_candidate) {
+                    accumulate_usage(cumulative_usage, batch_res.usage);
+                }
 
-                if (batch_res.stop_reason == "refusal") {
+                std::vector<BlockedLeaf> blocked_leaves;
+                if (top_empty_candidate) {
+                    log_info("    Empty non-thought candidate (thought spiral / blank output) "
+                             "-- splitting slice immediately (" +
+                             std::to_string(prompt_lines.size()) +
+                             " lines) with neutral prompt");
+                    std::map<int, std::string> rescued;
+                    split_and_bisect_slice(api, api_lines, prompt_lines, 0u,
+                                           active_model, active_thinking,
+                                           circuit_breaker, cumulative_usage,
+                                           opt.max_budget_eur, stopped_by_budget,
+                                           batch_usage, rescued, &blocked_leaves);
+                    batch_res.translations = std::move(rescued);
+                    batch_res.usage = batch_usage;
+                    winning_thoughts = batch_usage.thought_tokens;
+                } else if (batch_res.stop_reason == "refusal") {
                     log_info("    Content blocked (PROHIBITED_CONTENT) -- bisecting "
                              "slice with neutral prompt");
                     std::map<int, std::string> rescued;
-                    bisect_refused_slice(api, prompt_lines, 0u, active_model,
-                                         active_thinking, circuit_breaker,
-                                         cumulative_usage, opt.max_budget_eur,
-                                         stopped_by_budget, batch_usage, rescued);
+                    bisect_refused_slice(api, api_lines, prompt_lines, 0u,
+                                         active_model, active_thinking,
+                                         circuit_breaker, cumulative_usage,
+                                         opt.max_budget_eur, stopped_by_budget,
+                                         batch_usage, rescued, &blocked_leaves);
                     batch_res.translations = std::move(rescued);
                     batch_res.usage = batch_usage;
                     winning_thoughts = batch_usage.thought_tokens;
                 } else if (batch_res.translations.empty() &&
                            (!previous_context.empty() || !context_after.empty())) {
-                    log_info("    Empty response with context window -- retrying batch "
-                             "without context");
-                    BatchResult retry_res = run_gemini_batch_with_guard(
-                        api, prompt_lines, {}, {}, active_model, active_thinking,
-                        circuit_breaker, top_opt);
-                    winning_thoughts = retry_res.usage.thought_tokens;
-                    add_gemini_usage(batch_usage, retry_res.usage);
-                    accumulate_usage(cumulative_usage, retry_res.usage);
-                    batch_res = std::move(retry_res);
-                    batch_res.usage = batch_usage;
+                    log_info("    Empty/unusable response with context window -- "
+                             "retrying batch without context");
+                    bool retry_empty_candidate = false;
+                    BatchResult retry_res;
+                    try {
+                        retry_res = run_gemini_batch_with_guard(
+                            api, prompt_lines, {}, {}, active_model, active_thinking,
+                            circuit_breaker, top_opt);
+                    } catch (const ZeroThoughtError&) {
+                        throw;
+                    } catch (const gemini::RateLimitError&) {
+                        throw;
+                    } catch (const gemini::ApiError& e) {
+                        if (!is_empty_candidate_error_message(e.what())) {
+                            throw;
+                        }
+                        retry_empty_candidate = true;
+                        top_empty_candidate = true;
+                    }
+                    if (retry_empty_candidate) {
+                        log_info("    Empty non-thought candidate on no-context retry "
+                                 "-- splitting slice immediately with neutral prompt");
+                        std::map<int, std::string> rescued;
+                        split_and_bisect_slice(api, api_lines, prompt_lines, 0u,
+                                               active_model, active_thinking,
+                                               circuit_breaker, cumulative_usage,
+                                               opt.max_budget_eur, stopped_by_budget,
+                                               batch_usage, rescued, &blocked_leaves);
+                        batch_res.stop_reason = "no_text_output";
+                        batch_res.translations = std::move(rescued);
+                        batch_res.usage = batch_usage;
+                        winning_thoughts = batch_usage.thought_tokens;
+                    } else {
+                        winning_thoughts = retry_res.usage.thought_tokens;
+                        add_gemini_usage(batch_usage, retry_res.usage);
+                        accumulate_usage(cumulative_usage, retry_res.usage);
+                        batch_res = std::move(retry_res);
+                        batch_res.usage = batch_usage;
+                    }
                 }
 
                 const bool refuse_zero_thought_cache =
                     vn::llm::is_guarded_thinking_mode(active_model, active_thinking) &&
                     batch_res.stop_reason != "refusal" &&
+                    !top_empty_candidate &&
                     prompt_lines.size() >= vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
                     winning_thoughts <= 0;
 
-                if (!batch_res.translations.empty() || batch_res.stop_reason == "refusal") {
+                if (!refuse_zero_thought_cache &&
+                    batch_res.stop_reason != "refusal" &&
+                    !top_empty_candidate &&
+                    batch_res.translations.size() < api_lines.size() &&
+                    !stopped_by_budget) {
+                    std::vector<std::size_t> missing_indices;
+                    for (std::size_t j = 0; j < api_lines.size(); ++j) {
+                        if (batch_res.translations.find(static_cast<int>(j) + 1) ==
+                            batch_res.translations.end()) {
+                            missing_indices.push_back(j);
+                        }
+                    }
+                    if (!missing_indices.empty()) {
+                        log_info("    Incomplete batch (" +
+                                 std::to_string(batch_res.translations.size()) + "/" +
+                                 std::to_string(api_lines.size()) +
+                                 " usable lines, stop=" + batch_res.stop_reason +
+                                 ") -- recovering " +
+                                 std::to_string(missing_indices.size()) +
+                                 " remaining line(s)");
+                        recover_incomplete_slice(
+                            api, api_lines, prompt_lines, missing_indices, 0,
+                            active_model, active_thinking, circuit_breaker,
+                            cumulative_usage, opt.max_budget_eur, stopped_by_budget,
+                            batch_usage, batch_res.translations, &blocked_leaves);
+                        batch_res.usage = batch_usage;
+                    }
+                }
+
+                record_blocked_jps(blocked_leaves);
+
+                if (!batch_res.translations.empty() ||
+                    batch_res.stop_reason == "refusal" ||
+                    !blocked_leaves.empty()) {
                     circuit_breaker.record_top_level_batch_completed();
                 }
                 batch_thoughts = batch_res.usage.thought_tokens;
@@ -878,9 +1867,9 @@ int translate_all(const TranslateOptions& opt) {
                 telemetry["cumulative_thought_tokens"] = cumulative_usage.thought_tokens;
                 telemetry["cumulative_cost_usd"] = spend_usd;
                 telemetry["cumulative_cost_eur"] = spend_eur;
-                write_file_text(telemetry_path.u8string(),
-                                json_pretty(bj::value(std::move(telemetry)),
-                                            kDefaultPrettyIndent));
+                write_file_atomic_text(telemetry_path.u8string(),
+                                       json_pretty(bj::value(std::move(telemetry)),
+                                                   kDefaultPrettyIndent));
 
                 if (refuse_zero_thought_cache) {
                     log_info("    [WARN] Top-level batch returned 0 thought tokens "
@@ -972,18 +1961,51 @@ int translate_all(const TranslateOptions& opt) {
                         }
                     }
                 }
+                if (translated_now > 0 || !blocked_leaves.empty()) {
+                    consecutive_api_errors = 0;
+                }
             } catch (const ZeroThoughtError&) {
+                if (done > 0 && !opt.cache_file.empty()) {
+                    save_cache(cache, opt.cache_file);
+                }
                 return kRuntimeFailureExitCode;
             } catch (const gemini::RateLimitError&) {
-                // Back off, then move on to the next batch -- this one is
-                // picked up again by the next resume run.
-                log_info("    Rate limited, waiting 60s...");
-                std::this_thread::sleep_for(std::chrono::seconds(kRateLimitSleepSeconds));
+                if (rate_limit_cooldowns_for_batch < kMaxOuterRateLimitCooldowns) {
+                    ++rate_limit_cooldowns_for_batch;
+                    --batch_index;
+                    i = batch_start;
+                    log_info("    Rate limited, waiting 60s before retrying batch (" +
+                             std::to_string(rate_limit_cooldowns_for_batch) + "/" +
+                             std::to_string(kMaxOuterRateLimitCooldowns) + ")...");
+                    if (opt.endpoint == nullptr) {
+                        std::this_thread::sleep_for(
+                            std::chrono::seconds(kRateLimitSleepSeconds));
+                    }
+                    continue;
+                }
+                log_info("    [WARN] Rate limit persisted after " +
+                         std::to_string(kMaxOuterRateLimitCooldowns) +
+                         " cooldowns -- leaving batch queued for resume");
+                for (std::size_t k = batch_start; k < batch_end; ++k) {
+                    previous_context.push_back(
+                        std::string(work[k]->at("content").get_string()));
+                }
                 continue;
             } catch (const std::exception& e) {
                 // Nothing is written: the batch stays uncached, so the next
                 // run asks for exactly these lines again.
                 log_info(std::string("    Batch error: ") + e.what());
+                ++consecutive_api_errors;
+                if (consecutive_api_errors >= kMaxConsecutiveApiErrorBatches) {
+                    log_info("[ERROR] Aborting after " +
+                             std::to_string(consecutive_api_errors) +
+                             " consecutive batch API errors with zero progress -- "
+                             "preserving cache.");
+                    if (done > 0 && !opt.cache_file.empty()) {
+                        save_cache(cache, opt.cache_file);
+                    }
+                    return kRuntimeFailureExitCode;
+                }
             }
 
             if (previous_context.size() > CONTEXT_WINDOW * kContextRetentionMultiplier)
@@ -1041,7 +2063,8 @@ int translate_all(const TranslateOptions& opt) {
         line["translated"] = (en && *en != c) ? strip_speaker_tags(*en) : c;
     }
 
-    write_file(opt.output_file, json_dump(all_scripts_v));
+    fs::create_directories(fs::u8path(opt.output_file).parent_path());
+    write_file_atomic(opt.output_file, json_dump(all_scripts_v));
     char sz[kSizeBufferBytes];
     std::snprintf(sz, sizeof(sz), "%.1f MB",
                   static_cast<double>(fs::file_size(fs::u8path(opt.output_file))) /

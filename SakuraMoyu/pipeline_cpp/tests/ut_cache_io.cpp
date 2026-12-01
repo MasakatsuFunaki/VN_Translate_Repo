@@ -5,11 +5,12 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// Reading the translation cache off disk.  An absent cache is a first run; a
-// cache that is there and cannot be read stops the run with a message naming
-// it, because the caller is usually about to delete or overwrite that file.
+// Clean-room unit tests for cache disk IO, corruption diagnosis, discard
+// guard counting, and failed-entry purge round-tripping.
 #include "common/util.h"
 #include "translate/translate_core.h"
+
+#include <gtest/gtest.h>
 
 #include <cstddef>
 #include <exception>
@@ -21,8 +22,6 @@
 #include <utility>
 #include <vector>
 
-#include <gtest/gtest.h>
-
 namespace fs = std::filesystem;
 namespace tr = fav::translate;
 
@@ -30,13 +29,16 @@ namespace {
 
 constexpr std::size_t kEmptyCacheCount = 0u;
 constexpr int kSampleCacheCount = 7;
-constexpr std::size_t kSeedEntryCount = 6u;
-constexpr std::size_t kPurgedEntryCount = 2u;
-constexpr std::size_t kSurvivorEntryCount = 4u;
+constexpr std::size_t kSeedEntryCount = 8u;
+constexpr std::size_t kExpectedPurgedCount = 4u;
 
-// Four files that are not a cache: nothing at all, a truncated object, and
-// two roots that parse cleanly but are not objects.
-const char* const kNotACache[] = {"", "{\"unterminated\": ", "[]", "\"text\""};
+const char* const kNotACache[] = {
+    "",
+    "{\"unterminated\": ",
+    "[]",
+    "\"text\"",
+    "42",
+};
 
 class ScopedTempDir {
 public:
@@ -61,109 +63,104 @@ private:
     fs::path path_;
 };
 
-std::string file_bytes(const std::string& path) {
+std::string read_bytes(const std::string& path) {
     std::ifstream in(fs::u8path(path), std::ios::binary);
     return std::string(std::istreambuf_iterator<char>(in),
                        std::istreambuf_iterator<char>());
 }
 
+bool has_tmp_files(const fs::path& dir) {
+    for (const auto& entry : fs::directory_iterator(dir)) {
+        if (entry.path().extension() == ".tmp") {
+            return true;
+        }
+    }
+    return false;
+}
+
 }  // namespace
 
-// The first run of a fresh checkout has no cache, which is not an error.
-TEST(CacheIo, an_absent_cache_loads_as_a_first_run) {
+TEST(CacheIo, AbsentCacheLoadsEmptyAndCountsZero) {
     const ScopedTempDir temp("fav_ut_cache_io_absent");
     const std::string path = (temp.path() / "cache.json").u8string();
     EXPECT_EQ(tr::load_cache(path).size(), kEmptyCacheCount);
+    EXPECT_EQ(tr::cache_entry_count(path), kEmptyCacheCount);
 }
 
-// Boost's parse error carries an offset and its own header, never the file,
-// and a run reads several JSON files -- so the diagnosis names this one.
-TEST(CacheIo, a_cache_that_cannot_be_read_names_the_file) {
+TEST(CacheIo, CorruptCacheThrowsDiagnosisNamingTheFileInBothLoaderAndGuard) {
     const ScopedTempDir temp("fav_ut_cache_io_corrupt");
     const std::string path = (temp.path() / "cache.json").u8string();
+
     for (const char* content : kNotACache) {
+        SCOPED_TRACE(content);
         fav::write_file(path, std::string(content));
+
         try {
-            tr::load_cache(path);
-            ADD_FAILURE() << "loaded a file that is not a cache: [" << content << "]";
+            (void)tr::load_cache(path);
+            ADD_FAILURE() << "load_cache accepted non-cache content";
         } catch (const std::exception& e) {
-            EXPECT_NE(std::string(e.what()).find(path), std::string::npos)
-                << "the diagnosis must name the file: " << e.what();
+            EXPECT_NE(std::string(e.what()).find(path), std::string::npos) << e.what();
+        }
+
+        try {
+            (void)tr::cache_entry_count(path);
+            ADD_FAILURE() << "cache_entry_count accepted non-cache content";
+        } catch (const std::exception& e) {
+            EXPECT_NE(std::string(e.what()).find(path), std::string::npos) << e.what();
         }
     }
 }
 
-// The discard guard counts the same file before a flag that would throw it
-// away, and it runs before the banner: an escaping throw would end the run
-// with no output at all.  It fails like the load, naming the file.
-TEST(CacheIo, the_discard_guard_refuses_a_cache_it_cannot_read) {
-    const ScopedTempDir temp("fav_ut_cache_io_guard_corrupt");
+TEST(CacheIo, SaveAndLoadRoundTripCountsEntriesUsesCrlfAndLeavesNoTmpFiles) {
+    const ScopedTempDir temp("fav_ut_cache_io_roundtrip");
     const std::string path = (temp.path() / "cache.json").u8string();
-    EXPECT_EQ(tr::cache_entry_count(path), kEmptyCacheCount);
 
-    for (const char* content : kNotACache) {
-        fav::write_file(path, std::string(content));
-        try {
-            tr::cache_entry_count(path);
-            ADD_FAILURE() << "counted a file that is not a cache: [" << content << "]";
-        } catch (const std::exception& e) {
-            EXPECT_NE(std::string(e.what()).find(path), std::string::npos)
-                << "the diagnosis must name the file: " << e.what();
-        }
-    }
-}
-
-// The guard reads the cache file itself, so a missing file is not an error and
-// a real one is counted rather than estimated.
-TEST(CacheIo, the_discard_guard_counts_the_file_on_disk) {
-    const ScopedTempDir temp("fav_ut_cache_io_guard_count");
-    const std::string path = (temp.path() / "cache.json").u8string();
     tr::Cache cache;
     for (int i = 0; i < kSampleCacheCount; ++i) {
         cache.set("日本語" + std::to_string(i), "English " + std::to_string(i));
     }
     tr::save_cache(cache, path);
+
+    EXPECT_FALSE(has_tmp_files(temp.path()));
     EXPECT_EQ(tr::cache_entry_count(path), static_cast<std::size_t>(kSampleCacheCount));
+
+    const std::string raw = read_bytes(path);
+    EXPECT_NE(raw.find("\r\n"), std::string::npos);
+
+    const tr::Cache loaded = tr::load_cache(path);
+    EXPECT_EQ(loaded.items(), cache.items());
 }
 
-// The purge runs against the cache on disk, so what it keeps has to come back
-// off disk unchanged.  Key order is part of the file, not an accident of it.
-TEST(CacheIo, a_purge_writes_back_every_entry_it_keeps) {
+TEST(CacheIo, PurgeWritesBackExactPinnedSurvivorsInInsertionOrder) {
     const ScopedTempDir temp("fav_ut_cache_io_purge");
     const std::string path = (temp.path() / "cache.json").u8string();
-    const std::string expected = (temp.path() / "cache.json.expected").u8string();
 
     tr::Cache seed;
     seed.set("朝が来た。", "Morning came.");
-    seed.set("こんにちは", "こんにちは");
-    seed.set("OK", "OK");
-    seed.set("Eスbg152n", "Eスbg152n");
-    seed.set("bg152n", "bg152n");
+    seed.set("こんにちは", "こんにちは");                      // JP echo -> purge
+    seed.set("OK", "OK");                                      // pure ASCII -> keep
+    seed.set("Eスbg152n", "Eスbg152n");                        // JP echo -> purge
+    seed.set("_制服_吹出L", "_Uniform_Bubble L");              // sprite tag -> purge
+    seed.set("graph_bs/CHR_クロ_基_私服ネコU", "CHR Kuro U");  // asset path -> purge
+    seed.set("bg152n", "bg152n");                              // pure ASCII -> keep
     seed.set("雨が降る。", "It is raining.");
     tr::save_cache(seed, path);
 
-    const tr::Cache before = tr::load_cache(path);
-    ASSERT_EQ(before.size(), kSeedEntryCount);
-
-    tr::Cache survivors;
-    for (const auto& [jp, en] : before.items()) {
-        if (!tr::is_failed_entry(jp, en)) {
-            survivors.set(jp, en);
-        }
-    }
-    tr::save_cache(survivors, expected);
-
     tr::Cache purged = tr::load_cache(path);
-    EXPECT_EQ(tr::purge_failed_entries(purged), kPurgedEntryCount);
+    ASSERT_EQ(purged.size(), kSeedEntryCount);
+    EXPECT_EQ(tr::purge_failed_entries(purged), kExpectedPurgedCount);
     tr::save_cache(purged, path);
+    EXPECT_FALSE(has_tmp_files(temp.path()));
 
-    EXPECT_EQ(file_bytes(path), file_bytes(expected));
+    // Independent pinned ground truth (never derived via production is_failed_entry).
+    const std::vector<std::pair<std::string, std::string>> expected_survivors = {
+        {"朝が来た。", "Morning came."},
+        {"OK", "OK"},
+        {"bg152n", "bg152n"},
+        {"雨が降る。", "It is raining."},
+    };
 
     const tr::Cache reloaded = tr::load_cache(path);
-    ASSERT_EQ(reloaded.size(), kSurvivorEntryCount);
-    EXPECT_EQ(reloaded.items(), survivors.items());
-    ASSERT_TRUE(reloaded.get("朝が来た。"));
-    EXPECT_EQ(*reloaded.get("朝が来た。"), "Morning came.");
-    EXPECT_FALSE(reloaded.contains("こんにちは"));
-    EXPECT_FALSE(reloaded.contains("Eスbg152n"));
+    EXPECT_EQ(reloaded.items(), expected_survivors);
+    EXPECT_EQ(tr::cache_entry_count(path), expected_survivors.size());
 }

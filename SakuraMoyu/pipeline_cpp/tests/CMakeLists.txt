@@ -40,12 +40,22 @@ fav_ct_test(ct_extract_corpus)
 add_executable(ct_translate_pipeline
     ct_translate_pipeline.cpp
     ../../proxy_dll/src/translator_logic.cpp
+    ../../proxy_dll/src/fvp_text_layout.cpp
 )
 target_include_directories(ct_translate_pipeline PRIVATE ../../proxy_dll/src)
-target_link_libraries(ct_translate_pipeline PRIVATE fav_core GTest::gtest GTest::gtest_main)
+target_link_libraries(ct_translate_pipeline PRIVATE fav_core gdi32 GTest::gtest GTest::gtest_main)
 target_compile_definitions(ct_translate_pipeline PRIVATE
     FAV_PROJECT_DIR="${FAV_PROJECT_DIR_ABS}")
 gtest_discover_tests(ct_translate_pipeline PROPERTIES LABELS "CT")
 
-fav_st_test(st_fvp_system)
-add_dependencies(st_fvp_system 01_extract 02_translate)
+add_executable(st_fvp_system
+    st_fvp_system.cpp
+    ../../proxy_dll/src/translator_logic.cpp
+    ../../proxy_dll/src/fvp_text_layout.cpp
+)
+target_include_directories(st_fvp_system PRIVATE ../../proxy_dll/src)
+target_link_libraries(st_fvp_system PRIVATE fav_core gdi32 GTest::gtest GTest::gtest_main)
+target_compile_definitions(st_fvp_system PRIVATE
+    FAV_PROJECT_DIR="${FAV_PROJECT_DIR_ABS}")
+gtest_discover_tests(st_fvp_system PROPERTIES LABELS "SYSTEM")
+add_dependencies(st_fvp_system 00_run_all 01_extract 02_translate 03_patch_ui)

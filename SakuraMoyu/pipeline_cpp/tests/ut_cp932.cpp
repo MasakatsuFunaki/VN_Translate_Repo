@@ -5,120 +5,148 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// CP932 codec unit tests.
-//
-// These exist because a naive decoder asserts that 0x80, 0xA0 and 0xFD-0xFF
-// "are never valid lead bytes" and rejects them.  CP932 decodes all five as
-// single characters, and ~13% of the BLACKCyc games' extracted strings contain
-// at least one of them -- so such a decoder silently DROPS those strings and
-// every downstream array index shifts.
+// Clean-room unit tests for CP932 <-> UTF-8 transcoding in common/util.h.
 #include "common/util.h"
 
 #include <gtest/gtest.h>
 
-#include <array>
-#include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using namespace fav;
 
 namespace {
 
-constexpr std::array<std::uint8_t, 2> kUtf8Control0080 = {0xC2u, 0x80u};
-constexpr std::uint8_t kCp932Byte80 = 0x80u;
-constexpr std::uint8_t kCp932ByteA0 = 0xA0u;
-constexpr std::uint8_t kCp932ByteA1 = 0xA1u;
-constexpr std::uint8_t kCp932ByteB5 = 0xB5u;
-constexpr std::uint8_t kCp932ByteDF = 0xDFu;
-constexpr std::uint8_t kCp932ByteFD = 0xFDu;
-constexpr std::uint8_t kCp932ByteFE = 0xFEu;
-constexpr std::uint8_t kCp932ByteFF = 0xFFu;
-constexpr std::uint8_t kCp932Space = 0x20u;
-constexpr std::uint8_t kCp932Etx = 0x03u;
-constexpr std::uint8_t kCp932AsciiA = 0x41u;
-constexpr std::uint8_t kCp932HiraganaALead = 0x82u;
-constexpr std::uint8_t kCp932HiraganaATrail = 0xA0u;
-constexpr std::uint8_t kCp932InvalidLead = 0x86u;
-constexpr std::uint8_t kCp932InvalidTrail = 0x3Au;
-constexpr std::uint8_t kCp932PunctLead = 0x81u;
-constexpr std::size_t kPrefixMatchStart = 0u;
+struct StrictDecodeCase {
+    const char* name;
+    std::vector<std::uint8_t> bytes;
+    std::string expected;
+};
 
-std::string dec_bytes(const Bytes& b) {
-    const auto s = cp932_to_utf8_strict(b);
-    return s ? *s : std::string("<INVALID>");
-}
+struct InvalidDecodeCase {
+    const char* name;
+    std::vector<std::uint8_t> bytes;
+};
 
-std::string dec(std::initializer_list<std::uint8_t> bytes) {
-    return dec_bytes(Bytes(bytes));
-}
-
-bool valid(std::initializer_list<std::uint8_t> bytes) {
-    const Bytes b(bytes);
-    return cp932_to_utf8_strict(b).has_value();
-}
+struct EncodeCase {
+    const char* name;
+    std::string_view utf8;
+    std::vector<std::uint8_t> expected;
+};
 
 }  // namespace
 
-// The five bytes a bare structure test wrongly rejects.
-TEST(Cp932, decodes_special_single_bytes) {
-    const std::string expected_0080(
-        reinterpret_cast<const char*>(kUtf8Control0080.data()),
-        kUtf8Control0080.size());
-    EXPECT_EQ(dec({kCp932Byte80}), expected_0080);
-    EXPECT_EQ(dec({kCp932ByteA0}), "\uF8F0");
-    EXPECT_EQ(dec({kCp932ByteFD}), "\uF8F1");
-    EXPECT_EQ(dec({kCp932ByteFE}), "\uF8F2");
-    EXPECT_EQ(dec({kCp932ByteFF}), "\uF8F3");
+TEST(Cp932, StrictDecodeMatchesPinnedByteVectorsAcrossSpecialAndDbcsSeams) {
+    const std::vector<StrictDecodeCase> cases = {
+        {"empty", {}, ""},
+        {"ascii_bounds_0x01_and_0x7f", {0x01u, 0x41u, 0x7Fu}, "\x01" "A\x7F"},
+        {"embedded_nul_preserved", {0x41u, 0x00u, 0x42u}, std::string("A\0B", 3u)},
+        {"special_single_0x80", {0x80u}, "\xC2\x80"},
+        {"special_single_0xa0", {0xA0u}, "\uF8F0"},
+        {"special_single_0xfd", {0xFDu}, "\uF8F1"},
+        {"special_single_0xfe", {0xFEu}, "\uF8F2"},
+        {"special_single_0xff", {0xFFu}, "\uF8F3"},
+        {"0xa0_does_not_swallow_following_byte", {0xA0u, 0x41u}, "\uF8F0" "A"},
+        {"halfwidth_katakana_bounds", {0xA1u, 0xDFu}, "｡ﾟ"},
+        {"hiragana_a_0x82_0xa0", {0x82u, 0xA0u}, "あ"},
+        {"corner_bracket_0x81_0x75", {0x81u, 0x75u}, "「"},
+        {"kanji_0x40_trail_byte_nuguu", {0x90u, 0x40u}, "拭"},
+        {"kanji_0x5c_trail_byte_so", {0x83u, 0x5Cu}, "ソ"},
+        {"kanji_0x5c_trail_byte_uwasa", {0x89u, 0x5Cu}, "噂"},
+        {"retail_sprite_name_cp932",
+         {0x43u, 0x48u, 0x52u, 0x5Fu, 0x83u, 0x4Eu, 0x83u, 0x8Du, 0x5Fu,
+          0x8Au, 0xEEu, 0x5Fu, 0x8Eu, 0x84u, 0x95u, 0x9Eu, 0x83u, 0x6Cu,
+          0x83u, 0x52u, 0x55u},
+         "CHR_クロ_基_私服ネコU"},
+        {"special_bytes_inside_mixed_run",
+         {0x82u, 0xA0u, 0xFFu, 0xFDu, 0x41u},
+         "あ\uF8F3\uF8F1" "A"},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        const auto decoded = cp932_to_utf8_strict(tc.bytes);
+        ASSERT_TRUE(decoded.has_value());
+        EXPECT_EQ(*decoded, tc.expected);
+    }
 }
 
-// The exact shape that was being dropped: a special byte inside a run of
-// otherwise ordinary bytes.
-TEST(Cp932, special_bytes_survive_inside_a_run) {
-    EXPECT_TRUE(valid({kCp932ByteB5, kCp932ByteFF, kCp932ByteFF, kCp932ByteFF,
-                       kCp932Space, kCp932Etx}));
-    EXPECT_EQ(dec({'a', kCp932ByteFF, 'b'}), "a\uF8F3b");
-    EXPECT_EQ(dec({kCp932HiraganaALead, kCp932HiraganaATrail, kCp932ByteFF}),
-              "あ\uF8F3");
+TEST(Cp932, StrictDecodeRejectsInvalidLeadAndTrailBoundaries) {
+    const std::vector<InvalidDecodeCase> cases = {
+        {"trail_below_0x40_seam", {0x81u, 0x3Fu}},
+        {"trail_0x7f_gap_seam", {0x81u, 0x7Fu}},
+        {"trail_above_0xfc_seam", {0x81u, 0xFDu}},
+        {"unmapped_pair_0x86_0x3a", {0x86u, 0x3Au}},
+        {"truncated_low_lead_0x81", {0x81u}},
+        {"truncated_low_lead_0x9f", {0x9Fu}},
+        {"truncated_high_lead_0xe0", {0xE0u}},
+        {"truncated_high_lead_0xfc", {0xFCu}},
+        {"valid_prefix_followed_by_truncated_lead", {0x82u, 0xA0u, 0x82u}},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_FALSE(cp932_to_utf8_strict(tc.bytes).has_value());
+    }
+
+    // Valid -> Failing -> Valid check confirms zero sticky decoder state.
+    const auto recovered = cp932_to_utf8_strict(Bytes{0x82u, 0xA0u});
+    ASSERT_TRUE(recovered.has_value());
+    EXPECT_EQ(*recovered, "あ");
 }
 
-// 0xA0 must be read as a SINGLE byte, not as a lead byte swallowing the next
-// one -- getting this wrong shifts every subsequent character.
-TEST(Cp932, a0_does_not_swallow_the_following_byte) {
-    EXPECT_EQ(dec({kCp932ByteA0, kCp932AsciiA}), "\uF8F0A");
+TEST(Cp932, ReplaceDecodeSubstitutesOnlyInvalidSequencesWithUfffd) {
+    struct ReplaceCase {
+        const char* name;
+        std::vector<std::uint8_t> bytes;
+        std::string expected;
+    };
+
+    const std::vector<ReplaceCase> cases = {
+        {"empty", {}, ""},
+        {"special_0xff_kept_before_invalid_pair",
+         {0xFFu, 0x86u, 0x3Au, 0x41u},
+         "\uF8F3\uFFFD:A"},
+        {"valid_kanji_then_truncated_lead_at_eof",
+         {0x82u, 0xA0u, 0xE0u},
+         "あ\uFFFD"},
+        {"0x81_0x7f_gap_replaced_cleanly",
+         {0x41u, 0x81u, 0x7Fu, 0x42u},
+         "A\uFFFD\x7F" "B"},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_EQ(cp932_to_utf8_replace(tc.bytes.data(), tc.bytes.size()),
+                  tc.expected);
+    }
 }
 
-TEST(Cp932, halfwidth_katakana_singles) {
-    EXPECT_EQ(dec({kCp932ByteA1}), "｡");
-    EXPECT_EQ(dec({kCp932ByteDF}), "ﾟ");
-}
+TEST(Cp932, Utf8ToCp932MatchesPinnedBytesAndSubstitutesUnmappableWithQuestionMark) {
+    const std::vector<EncodeCase> cases = {
+        {"empty", "", {}},
+        {"ascii_text", "Sakura01", {'S', 'a', 'k', 'u', 'r', 'a', '0', '1'}},
+        {"hiragana_a", "あ", {0x82u, 0xA0u}},
+        {"kanji_0x40_trail_nuguu", "拭", {0x90u, 0x40u}},
+        {"kanji_0x5c_trail_uwasa", "噂", {0x89u, 0x5Cu}},
+        {"kanji_0x5c_trail_so", "ソ", {0x83u, 0x5Cu}},
+        {"retail_sprite_name_cp932",
+         "CHR_クロ_基_私服ネコU",
+         {0x43u, 0x48u, 0x52u, 0x5Fu, 0x83u, 0x4Eu, 0x83u, 0x8Du, 0x5Fu,
+          0x8Au, 0xEEu, 0x5Fu, 0x8Eu, 0x84u, 0x95u, 0x9Eu, 0x83u, 0x6Cu,
+          0x83u, 0x52u, 0x55u}},
+        {"unmappable_bmp_euro_becomes_single_question_mark",
+         "100€",
+         {'1', '0', '0', '?'}},
+        {"unmappable_surrogate_pair_emoji_becomes_two_question_marks",
+         "A🌸B",
+         {'A', '?', '?', 'B'}},
+    };
 
-TEST(Cp932, decodes_ordinary_two_byte_characters) {
-    EXPECT_EQ(dec_bytes(utf8_to_cp932_replace("あ")), "あ");
-    EXPECT_EQ(dec_bytes(utf8_to_cp932_replace("「")), "「");
-    EXPECT_EQ(dec_bytes(utf8_to_cp932_replace("日")), "日");
-    EXPECT_EQ(dec_bytes(utf8_to_cp932_replace("さくら、もゆ。")), "さくら、もゆ。");
-}
-
-// Still strict everywhere else: a lead byte with an out-of-range trail is an
-// error, not something to paper over.
-TEST(Cp932, rejects_bad_trail_bytes) {
-    EXPECT_FALSE(valid({kCp932InvalidLead, kCp932InvalidTrail}));
-    EXPECT_FALSE(valid({kCp932HiraganaALead}));
-    EXPECT_FALSE(valid({kCp932PunctLead, kCp932ByteFD}));
-}
-
-TEST(Cp932, empty_input_is_the_empty_string) {
-    EXPECT_EQ(dec({}), "");
-}
-
-// Replacement mode: the special singles do decode, so they must NOT come back
-// as U+FFFD.
-TEST(Cp932, replace_mode_keeps_special_singles) {
-    const Bytes b{kCp932ByteFF, kCp932InvalidLead, kCp932InvalidTrail};
-    const std::string s = cp932_to_utf8_replace(b.data(), b.size());
-    EXPECT_EQ(s.rfind("\uF8F3", kPrefixMatchStart), kPrefixMatchStart)
-        << "0xFF should decode, not be replaced";
-    EXPECT_NE(s.find("\uFFFD"), std::string::npos) << "0x86 0x3A should be replaced";
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_EQ(utf8_to_cp932_replace(std::string(tc.utf8)), tc.expected);
+    }
 }
