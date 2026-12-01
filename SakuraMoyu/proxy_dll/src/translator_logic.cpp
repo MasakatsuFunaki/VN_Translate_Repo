@@ -20,12 +20,15 @@
 #include <fstream>
 #endif
 
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
 #include <memory>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -37,18 +40,6 @@ constexpr unsigned char kUtf8Bom0 = 0xEFu;
 constexpr unsigned char kUtf8Bom1 = 0xBBu;
 constexpr unsigned char kUtf8Bom2 = 0xBFu;
 constexpr std::size_t kUtf8BomByteCount = 3u;
-
-constexpr unsigned char kUtf8AsciiMask = 0x80u;
-constexpr unsigned char kUtf8TwoByteMask = 0xE0u;
-constexpr unsigned char kUtf8TwoBytePrefix = 0xC0u;
-constexpr unsigned char kUtf8ThreeByteMask = 0xF0u;
-constexpr unsigned char kUtf8ThreeBytePrefix = 0xE0u;
-constexpr unsigned char kUtf8FourByteMask = 0xF8u;
-constexpr unsigned char kUtf8FourBytePrefix = 0xF0u;
-constexpr std::size_t kUtf8OneByteLength = 1u;
-constexpr std::size_t kUtf8TwoByteLength = 2u;
-constexpr std::size_t kUtf8ThreeByteLength = 3u;
-constexpr std::size_t kUtf8FourByteLength = 4u;
 
 constexpr unsigned char kCp932LeadLowMin = 0x81u;
 constexpr unsigned char kCp932LeadLowMax = 0x9Fu;
@@ -63,13 +54,24 @@ constexpr unsigned char kCp932DoubleCornerOpenTrail = 0x77u;
 constexpr unsigned char kCp932DoubleCornerCloseTrail = 0x78u;
 
 constexpr std::size_t kWordWrapExtraReserve = 64u;
-constexpr std::size_t kControlNewlineLength = 2u;
 constexpr std::size_t kCp932SingleByteLength = 1u;
 constexpr std::size_t kCp932DoubleByteLength = 2u;
 constexpr std::size_t kSingleByteElementSize = 1u;
 constexpr int kMinimumPositiveParsedCount = 0;
 constexpr long kFileStartOffset = 0L;
 constexpr long kEmptyOrFailedTellSize = 0L;
+
+constexpr int kCompareEqual = 0;
+constexpr int kCompareLess = -1;
+constexpr int kCompareGreater = 1;
+
+#ifdef _WIN32
+constexpr UINT kCp932CodePage = 932u;
+constexpr DWORD kNoConversionFlags = 0u;
+constexpr LCID kJaJpLcid =
+    MAKELCID(MAKELANGID(LANG_JAPANESE, SUBLANG_DEFAULT), SORT_DEFAULT);
+constexpr std::size_t kCollationStackWideChars = 256u;
+#endif
 
 constexpr bool IsCp932LeadByte(unsigned char b) noexcept {
     return (b >= kCp932LeadLowMin && b <= kCp932LeadLowMax) ||
@@ -80,23 +82,121 @@ constexpr bool IsAsciiWhitespace(char c) noexcept {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-constexpr std::size_t Utf8LeadSequenceLength(unsigned char c) noexcept {
-    if ((c & kUtf8AsciiMask) == 0u) {
-        return kUtf8OneByteLength;
+constexpr unsigned char FoldAsciiLower(unsigned char b) noexcept {
+    if (b >= static_cast<unsigned char>('A') && b <= static_cast<unsigned char>('Z')) {
+        return static_cast<unsigned char>(b + (static_cast<unsigned char>('a') -
+                                               static_cast<unsigned char>('A')));
     }
-    if ((c & kUtf8TwoByteMask) == kUtf8TwoBytePrefix) {
-        return kUtf8TwoByteLength;
-    }
-    if ((c & kUtf8ThreeByteMask) == kUtf8ThreeBytePrefix) {
-        return kUtf8ThreeByteLength;
-    }
-    if ((c & kUtf8FourByteMask) == kUtf8FourBytePrefix) {
-        return kUtf8FourByteLength;
-    }
-    return kUtf8OneByteLength;
+    return b;
 }
 
+int FallbackByteCompare(const char* a, const char* b, bool ignore_case) noexcept {
+    const auto* pa = reinterpret_cast<const unsigned char*>(a);
+    const auto* pb = reinterpret_cast<const unsigned char*>(b);
+    for (;;) {
+        const unsigned char ca = ignore_case ? FoldAsciiLower(*pa) : *pa;
+        const unsigned char cb = ignore_case ? FoldAsciiLower(*pb) : *pb;
+        if (ca != cb) {
+            return (ca < cb) ? kCompareLess : kCompareGreater;
+        }
+        if (ca == 0u) {
+            return kCompareEqual;
+        }
+        ++pa;
+        ++pb;
+    }
+}
+
+#ifdef _WIN32
+struct Cp932WideBuffer {
+    wchar_t stack_buf[kCollationStackWideChars]{};
+    std::vector<wchar_t> heap_buf;
+    const wchar_t* data = L"";
+    int length = 0;
+
+    bool Convert(const char* src) noexcept {
+        if (src[0] == '\0') {
+            data = L"";
+            length = 0;
+            return true;
+        }
+        const std::size_t byte_len = std::strlen(src);
+        if (byte_len > static_cast<std::size_t>(INT_MAX)) {
+            return false;
+        }
+        const int src_len = static_cast<int>(byte_len);
+        const int written = MultiByteToWideChar(
+            kCp932CodePage,
+            kNoConversionFlags,
+            src,
+            src_len,
+            stack_buf,
+            static_cast<int>(kCollationStackWideChars));
+        if (written > 0) {
+            data = stack_buf;
+            length = written;
+            return true;
+        }
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) {
+            return false;
+        }
+        const int needed = MultiByteToWideChar(
+            kCp932CodePage,
+            kNoConversionFlags,
+            src,
+            src_len,
+            nullptr,
+            0);
+        if (needed <= 0) {
+            return false;
+        }
+        try {
+            heap_buf.resize(static_cast<std::size_t>(needed));
+        } catch (...) {
+            return false;
+        }
+        const int heap_written = MultiByteToWideChar(
+            kCp932CodePage,
+            kNoConversionFlags,
+            src,
+            src_len,
+            heap_buf.data(),
+            needed);
+        if (heap_written <= 0) {
+            return false;
+        }
+        data = heap_buf.data();
+        length = heap_written;
+        return true;
+    }
+};
+#endif
+
 }  // namespace
+
+bool IsSupportedHostCodePage(unsigned int acp) noexcept {
+    return acp == kRequiredJapaneseCodePage;
+}
+
+std::wstring FormatUnsupportedCodePageMessage(unsigned int acp) {
+    const std::wstring detected = std::to_wstring(acp);
+    std::wstring msg;
+    msg += L"Sakura, Moyu. requires Windows Japanese System Locale (CP932), "
+           L"but this system is currently running ANSI code page CP";
+    msg += detected;
+    msg += L".\n\n";
+    msg += L"Without CP932, Sakura.exe cannot create its Japanese save folder "
+           L"or load Japanese fonts cleanly.\n\n";
+    msg += L"Please choose one of the following fixes:\n";
+    msg += L"  1. Launch Sakura.exe with Locale Emulator (\"Run in Japanese\").\n";
+    msg += L"  2. Set Windows System Locale to Japanese (Japan):\n";
+    msg += L"     Control Panel -> Region -> Administrative -> "
+           L"Change system locale... -> Japanese (Japan), then restart Windows.\n\n";
+    msg += L"Note: You can keep your Windows display language and regional format "
+           L"(e.g. en-US or en-DE) as-is; this patch handles archive collation "
+           L"automatically.";
+    return msg;
+}
 
 void UnescapeInPlace(std::string& s) {
     std::string out;
@@ -128,91 +228,6 @@ void UnescapeInPlace(std::string& s) {
         out += s[i];
     }
     s = std::move(out);
-}
-
-bool StripLeadingControlNewline(std::string& s) {
-    if (s.size() >= kControlNewlineLength && s[0] == '\\' && s[1] == 'n') {
-        s.replace(0u, kControlNewlineLength, " ");
-        return true;
-    }
-    return false;
-}
-
-std::size_t WordWrapForEngine(std::string& s, std::size_t line_chars, std::size_t start_col) {
-    std::string out;
-    out.reserve(s.size() + kWordWrapExtraReserve);
-    std::size_t col = start_col;
-    std::size_t i = 0u;
-
-    while (i < s.size()) {
-        if (s[i] == '\\' && i + 1u < s.size() && s[i + 1u] == 'n') {
-            out += '\\';
-            out += 'n';
-            i += kControlNewlineLength;
-            col = 0u;
-            continue;
-        }
-
-        if (s[i] == ' ') {
-            std::size_t sp = 0u;
-            while (i + sp < s.size() && s[i + sp] == ' ') {
-                ++sp;
-            }
-
-            const std::size_t wstart = i + sp;
-            std::size_t wend = wstart;
-            while (wend < s.size() && s[wend] != ' ' &&
-                   !(s[wend] == '\\' && wend + 1u < s.size() && s[wend + 1u] == 'n')) {
-                ++wend;
-            }
-            const std::size_t wlen = wend - wstart;
-
-            if (wlen > 0u && col > 0u && col + sp + wlen > line_chars) {
-                out += '\\';
-                out += 'n';
-                col = 0u;
-                i += sp;
-                continue;
-            }
-            out.append(sp, ' ');
-            col += sp;
-            i += sp;
-            continue;
-        }
-
-        if (col > line_chars && col == start_col && i == 0u) {
-            out += '\\';
-            out += 'n';
-            col = 0u;
-        }
-
-        const std::size_t wstart = i;
-        while (i < s.size() && s[i] != ' ' &&
-               !(s[i] == '\\' && i + 1u < s.size() && s[i + 1u] == 'n')) {
-            ++i;
-        }
-        out.append(s, wstart, i - wstart);
-        col += i - wstart;
-    }
-
-    s = std::move(out);
-    return col;
-}
-
-std::size_t Utf8SafeTruncate(const char* s, std::size_t max_bytes) {
-    if (s == nullptr) {
-        return 0u;
-    }
-    std::size_t i = 0u;
-    while (i < max_bytes && s[i] != '\0') {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        const std::size_t cl = Utf8LeadSequenceLength(c);
-        if (i + cl > max_bytes) {
-            break;
-        }
-        i += cl;
-    }
-    return i;
 }
 
 int ParseTsvBuffer(const char* data, std::size_t len, TranslationMap& out) {
@@ -326,6 +341,89 @@ bool LoadTsvFile(const std::string& path, TranslationMap& out) {
     }
     return ParseTsvBuffer(buf.data(), buf.size(), out) > kMinimumPositiveParsedCount;
 #endif
+}
+
+bool Utf8ToCp932Strict(std::string_view utf8, std::string& out) {
+    out.clear();
+    if (utf8.empty()) {
+        return true;
+    }
+#ifdef _WIN32
+    if (utf8.size() > static_cast<std::size_t>(INT_MAX)) {
+        return false;
+    }
+    const int utf8_len = static_cast<int>(utf8.size());
+    const int wlen = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), utf8_len, nullptr, 0);
+    if (wlen <= 0) {
+        return false;
+    }
+    std::wstring wide(static_cast<std::size_t>(wlen), L'\0');
+    const int wwritten = MultiByteToWideChar(
+        CP_UTF8, MB_ERR_INVALID_CHARS, utf8.data(), utf8_len, wide.data(), wlen);
+    if (wwritten != wlen) {
+        return false;
+    }
+
+    BOOL used_default = FALSE;
+    const int cp_len = WideCharToMultiByte(
+        kCp932CodePage,
+        WC_NO_BEST_FIT_CHARS,
+        wide.data(),
+        wlen,
+        nullptr,
+        0,
+        nullptr,
+        &used_default);
+    if (cp_len <= 0 || used_default != FALSE) {
+        return false;
+    }
+
+    std::string cp932(static_cast<std::size_t>(cp_len), '\0');
+    used_default = FALSE;
+    const int cp_written = WideCharToMultiByte(
+        kCp932CodePage,
+        WC_NO_BEST_FIT_CHARS,
+        wide.data(),
+        wlen,
+        cp932.data(),
+        cp_len,
+        nullptr,
+        &used_default);
+    if (cp_written != cp_len || used_default != FALSE) {
+        return false;
+    }
+    out = std::move(cp932);
+    return true;
+#else
+    (void)utf8;
+    return false;
+#endif
+}
+
+int CompareCp932JaJp(const char* a, const char* b, bool ignore_case) noexcept {
+    if (a == b) {
+        return kCompareEqual;
+    }
+    if (a == nullptr) {
+        return kCompareLess;
+    }
+    if (b == nullptr) {
+        return kCompareGreater;
+    }
+#ifdef _WIN32
+    Cp932WideBuffer wa;
+    Cp932WideBuffer wb;
+    if (wa.Convert(a) && wb.Convert(b)) {
+        const DWORD flags = ignore_case ? NORM_IGNORECASE : kNoConversionFlags;
+        const int cmp = CompareStringW(
+            kJaJpLcid, flags, wa.data, wa.length, wb.data, wb.length);
+        if (cmp != 0) {
+            return cmp - CSTR_EQUAL;
+        }
+    }
+#endif
+    return FallbackByteCompare(a, b, ignore_case);
 }
 
 const std::string* FindTranslation(const TranslationMap& map,

@@ -6,70 +6,108 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 #pragma once
-// Simple file-based logging for debugging the proxy DLL.
+// Thread-safe file-based logging for the FAVORITE proxy DLL.
 //
-// Writes to "proxy_log.txt" in the game directory. The format strings and
-// %s arguments passed to Log() are CP932 (Shift-JIS) — that's the game's
-// native string encoding and what the hook intercepts. We transcode each
-// formatted line to UTF-8 before writing, and the file gets a UTF-8 BOM,
-// so the log opens cleanly in a UTF-8 editor with Japanese rendered as
-// readable text instead of mojibake.
+// Writes UTF-8 (with BOM) to "proxy_log.txt" in the current working directory.
+// Format strings and %s arguments are CP932 (Shift-JIS) and transcoded to
+// UTF-8 before writing.
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
-#include <cstdio>
-#include <cstdarg>
 
-inline FILE* g_logFile = nullptr;
+#include <cstdarg>
+#include <cstddef>
+#include <cstdio>
+#include <mutex>
+
+namespace proxy_log_detail {
+
+constexpr UINT kCp932CodePage = 932u;
+constexpr std::size_t kFormatBufferBytes = 4096u;
+constexpr std::size_t kUtf8BufferBytes = 8192u;
+constexpr std::size_t kUtf8BomBytes = 3u;
+
+inline std::mutex& LogMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+inline std::FILE*& LogFileSlot() {
+    static std::FILE* file = nullptr;
+    return file;
+}
+
+}  // namespace proxy_log_detail
 
 inline void LogInit() {
-    if (!g_logFile) {
-        // Binary mode so we control newlines explicitly and the BOM is
-        // written verbatim. Text mode would CRLF-translate the BOM bytes.
-        g_logFile = _wfopen(L"proxy_log.txt", L"wb");
-        if (g_logFile) {
-            // UTF-8 BOM
-            fwrite("\xEF\xBB\xBF", 1, 3, g_logFile);
-            fflush(g_logFile);
-        }
+    std::lock_guard<std::mutex> lock(proxy_log_detail::LogMutex());
+    std::FILE*& log_file = proxy_log_detail::LogFileSlot();
+    if (log_file != nullptr) {
+        return;
+    }
+    log_file = _wfopen(L"proxy_log.txt", L"wb");
+    if (log_file != nullptr) {
+        std::fwrite("\xEF\xBB\xBF", 1u, proxy_log_detail::kUtf8BomBytes, log_file);
+        std::fflush(log_file);
     }
 }
 
 inline void LogClose() {
-    if (g_logFile) {
-        fclose(g_logFile);
-        g_logFile = nullptr;
+    std::lock_guard<std::mutex> lock(proxy_log_detail::LogMutex());
+    std::FILE*& log_file = proxy_log_detail::LogFileSlot();
+    if (log_file != nullptr) {
+        std::fclose(log_file);
+        log_file = nullptr;
     }
 }
 
 inline void Log(const char* fmt, ...) {
-    if (!g_logFile) return;
-
-    char buf[4096];
+    char buf[proxy_log_detail::kFormatBufferBytes];
     va_list args;
     va_start(args, fmt);
-    int n = vsnprintf(buf, sizeof(buf), fmt, args);
+    int n = std::vsnprintf(buf, sizeof(buf), fmt, args);
     va_end(args);
-    if (n < 0) return;
-    if (n > (int)sizeof(buf) - 1) n = (int)sizeof(buf) - 1;
-
-    // Transcode CP932 -> UTF-16 -> UTF-8. Pure-ASCII lines round-trip
-    // unchanged; lines that embed CP932 JP bytes (via %s on engine
-    // pointers) come out as readable Japanese in a UTF-8 viewer.
-    wchar_t wbuf[4096];
-    int wlen = MultiByteToWideChar(932, 0, buf, n, wbuf,
-                                   (int)(sizeof(wbuf) / sizeof(wbuf[0])));
-    if (wlen <= 0) {
-        // Untranslatable byte sequence — write raw so we at least see
-        // something instead of dropping the line.
-        fwrite(buf, 1, (size_t)n, g_logFile);
-    } else {
-        char u8buf[8192];
-        int u8len = WideCharToMultiByte(CP_UTF8, 0, wbuf, wlen,
-                                        u8buf, (int)sizeof(u8buf),
-                                        nullptr, nullptr);
-        if (u8len > 0) fwrite(u8buf, 1, (size_t)u8len, g_logFile);
+    if (n < 0) {
+        return;
     }
-    fputc('\r', g_logFile);
-    fputc('\n', g_logFile);
-    fflush(g_logFile);
+    if (n > static_cast<int>(sizeof(buf) - 1u)) {
+        n = static_cast<int>(sizeof(buf) - 1u);
+    }
+
+    wchar_t wbuf[proxy_log_detail::kFormatBufferBytes];
+    const int wlen = MultiByteToWideChar(
+        proxy_log_detail::kCp932CodePage,
+        0,
+        buf,
+        n,
+        wbuf,
+        static_cast<int>(sizeof(wbuf) / sizeof(wbuf[0])));
+
+    char u8buf[proxy_log_detail::kUtf8BufferBytes];
+    const char* write_ptr = buf;
+    std::size_t write_len = static_cast<std::size_t>(n);
+    if (wlen > 0) {
+        const int u8len = WideCharToMultiByte(
+            CP_UTF8, 0, wbuf, wlen, u8buf, static_cast<int>(sizeof(u8buf)),
+            nullptr, nullptr);
+        if (u8len > 0) {
+            write_ptr = u8buf;
+            write_len = static_cast<std::size_t>(u8len);
+        }
+    }
+
+    std::lock_guard<std::mutex> lock(proxy_log_detail::LogMutex());
+    std::FILE* const log_file = proxy_log_detail::LogFileSlot();
+    if (log_file == nullptr) {
+        return;
+    }
+    std::fwrite(write_ptr, 1u, write_len, log_file);
+    std::fputc('\r', log_file);
+    std::fputc('\n', log_file);
+    std::fflush(log_file);
 }

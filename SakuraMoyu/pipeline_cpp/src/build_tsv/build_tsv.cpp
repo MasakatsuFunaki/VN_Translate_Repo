@@ -15,6 +15,7 @@
 #include <boost/json.hpp>
 
 #include "common/util.h"
+#include "translate/translate_core.h"
 
 namespace fav::build_tsv {
 
@@ -66,9 +67,16 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
     std::unordered_map<std::string, std::string> cache;
     if (fs::exists(fs::u8path(cache_file))) {
         bj::value cv = json_parse_file(cache_file);
-        for (const auto& kv : cv.get_object())
-            if (kv.value().is_string())
-                cache.emplace(std::string(kv.key()), std::string(kv.value().get_string()));
+        for (const auto& kv : cv.get_object()) {
+            if (!kv.value().is_string()) {
+                continue;
+            }
+            const std::string key(kv.key());
+            const std::string val(kv.value().get_string());
+            if (!translate::is_failed_entry(key, val)) {
+                cache.emplace(key, val);
+            }
+        }
         log_info("  Cache: " + comma(static_cast<long long>(cache.size())) + " entries");
     }
 
@@ -94,18 +102,24 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
             const std::string jp_c = flatten(jp);
             if (jp_c.empty() || jp_c.front() == '_' || jp_c.find('/') != std::string::npos)
                 continue;
-            if (en.empty() || en == jp) {
+            const bool json_en_unusable =
+                en.empty() || en == jp || translate::is_failed_entry(jp_c, en);
+            if (json_en_unusable) {
+                en.clear();
                 auto cit = cache.find(jp);
-                if (cit == cache.end() || cit->second == jp)
+                if (cit == cache.end() || cit->second == jp ||
+                    translate::is_failed_entry(jp_c, cit->second)) {
                     cit = cache.find(jp_c);
-                if (cit != cache.end() && cit->second != jp && cit->second != jp_c) {
+                }
+                if (cit != cache.end() && cit->second != jp && cit->second != jp_c &&
+                    !translate::is_failed_entry(jp_c, cit->second)) {
                     en = cit->second;
                     ++cache_fills;
                 }
             }
             if (en.empty() || jp == en) continue;
             const std::string en_c = flatten(en);
-            if (en_c.empty() || en_c == jp_c) continue;
+            if (en_c.empty() || en_c == jp_c || translate::is_failed_entry(jp_c, en_c)) continue;
             auto it = index.find(jp_c);
             if (it == index.end()) {
                 index.emplace(jp_c, order.size());
@@ -120,7 +134,7 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
     std::string out;
     for (const auto& [jp, en] : order)
         out += escape_for_tsv(jp) + "\t" + escape_for_tsv(en) + "\n";
-    write_file(out_tsv, out);
+    write_file_atomic(out_tsv, out);
 
     log_info("Generated " + out_tsv);
     log_info("  Entries:    " + comma(static_cast<long long>(order.size())));

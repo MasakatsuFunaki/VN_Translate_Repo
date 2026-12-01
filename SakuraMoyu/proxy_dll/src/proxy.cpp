@@ -7,6 +7,11 @@
 
 #include "proxy.h"
 #include "log.h"
+#include "translator.h"
+
+#include <mmsystem.h>
+
+#include <cstddef>
 
 // ── Complete winmm.dll proxy ───────────────────────────────────────────────
 // Forwards ALL winmm.dll exports to the real System32 winmm.dll so that
@@ -359,7 +364,23 @@ PROXY_STUB(mmioFlush, 114)
 PROXY_STUB(mmioGetInfo, 115)
 PROXY_STUB(mmioInstallIOProcA, 116)
 PROXY_STUB(mmioInstallIOProcW, 117)
-PROXY_STUB(mmioOpenA, 118)
+
+namespace {
+constexpr std::size_t kMmioOpenAProcIndex = 118u;
+}  // namespace
+
+extern "C" HMMIO WINAPI proxy_mmioOpenA(
+    LPSTR pszFileName, LPMMIOINFO pmmioinfo, DWORD fdwOpen) {
+    favorite_runtime::EnsureEngineHooksInstalledForArchiveOpen();
+    using MmioOpenAFn = HMMIO(WINAPI*)(LPSTR, LPMMIOINFO, DWORD);
+    const auto real_fn =
+        reinterpret_cast<MmioOpenAFn>(g_procs[kMmioOpenAProcIndex]);
+    if (real_fn == nullptr) {
+        return nullptr;
+    }
+    return real_fn(pszFileName, pmmioinfo, fdwOpen);
+}
+
 PROXY_STUB(mmioOpenW, 119)
 PROXY_STUB(mmioRead, 120)
 PROXY_STUB(mmioRenameA, 121)
@@ -374,11 +395,38 @@ PROXY_STUB(mmioWrite, 129)
 PROXY_STUB(mmsystemGetVersion, 130)
 PROXY_STUB(sndPlaySoundA, 131)
 PROXY_STUB(sndPlaySoundW, 132)
-PROXY_STUB(timeBeginPeriod, 133)
+
+namespace {
+constexpr std::size_t kTimeBeginPeriodProcIndex = 133u;
+constexpr std::size_t kTimeGetTimeProcIndex = 137u;
+}  // namespace
+
+extern "C" MMRESULT WINAPI proxy_timeBeginPeriod(UINT uPeriod) {
+    favorite_runtime::EnsureEngineHooksInstalledForArchiveOpen();
+    using TimeBeginPeriodFn = MMRESULT(WINAPI*)(UINT);
+    const auto real_fn =
+        reinterpret_cast<TimeBeginPeriodFn>(g_procs[kTimeBeginPeriodProcIndex]);
+    if (real_fn == nullptr) {
+        return TIMERR_NOCANDO;
+    }
+    return real_fn(uPeriod);
+}
+
 PROXY_STUB(timeEndPeriod, 134)
 PROXY_STUB(timeGetDevCaps, 135)
 PROXY_STUB(timeGetSystemTime, 136)
-PROXY_STUB(timeGetTime, 137)
+
+extern "C" DWORD WINAPI proxy_timeGetTime() {
+    favorite_runtime::EnsureEngineHooksInstalledForArchiveOpen();
+    using TimeGetTimeFn = DWORD(WINAPI*)();
+    const auto real_fn =
+        reinterpret_cast<TimeGetTimeFn>(g_procs[kTimeGetTimeProcIndex]);
+    if (real_fn == nullptr) {
+        return 0u;
+    }
+    return real_fn();
+}
+
 PROXY_STUB(timeKillEvent, 138)
 PROXY_STUB(timeSetEvent, 139)
 PROXY_STUB(waveInAddBuffer, 140)

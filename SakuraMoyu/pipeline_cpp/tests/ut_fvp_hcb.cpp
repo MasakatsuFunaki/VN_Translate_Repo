@@ -5,16 +5,17 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// FVP .hcb bytecode-walker unit tests using synthetic bytecode buffers.
+// Clean-room unit tests for the FVP .hcb bytecode walker in fvp/fvp_hcb.h.
 #include "common/util.h"
 #include "fvp/fvp_hcb.h"
+
+#include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
-
-#include <gtest/gtest.h>
+#include <vector>
 
 using namespace fav;
 
@@ -27,23 +28,17 @@ constexpr unsigned int kThreeBytesShift = 24u;
 constexpr std::size_t kScriptHeaderByteCount = 4u;
 constexpr std::size_t kNulTerminatorByteCount = 1u;
 constexpr std::uint8_t kNulByte = 0x00u;
-constexpr std::uint8_t kFuncHeaderOpcode = 0x01u;
-constexpr std::uint8_t kCallOpcode = 0x02u;
-constexpr std::uint8_t kShortArgOpcode = 0x03u;
-constexpr std::uint8_t kNoArgOpcode = 0x04u;
+
+constexpr std::uint8_t kFuncHeaderOpcode = 0x01u;  // BB
+constexpr std::uint8_t kCallOpcode = 0x02u;        // D
+constexpr std::uint8_t kShortArgOpcode = 0x03u;    // W
+constexpr std::uint8_t kReturnOpcode = 0x04u;      // no args
+constexpr std::uint8_t kPushStringOpcode = 0x0Eu;  // S
+constexpr std::uint8_t kFaceGraphicOpcode = 0x10u; // B
 constexpr std::uint8_t kUnknownHole0D = 0x0Du;
-constexpr std::uint8_t kPushStringOpcode = 0x0Eu;
-constexpr std::uint8_t kFaceGraphicOpcode = 0x10u;
 constexpr std::uint8_t kUnknownHole13 = 0x13u;
 constexpr std::uint8_t kUnknownAboveTableOpcode = 0x28u;
 constexpr std::uint8_t kUnknownFFOpcode = 0xFFu;
-constexpr std::uint8_t kInvalidCp932Lead = 0x86u;
-constexpr std::uint8_t kInvalidCp932Trail = 0x3Au;
-constexpr std::uint8_t kFaceArgOne = 0x01u;
-constexpr std::size_t kFuncHeaderArgCount = 2u;
-constexpr std::size_t kSingleItemCount = 1u;
-constexpr std::size_t kTwoByteRawSize = 2u;
-constexpr std::size_t kExpectedWalkEventCount = 2u;
 
 void put_u32(Bytes& b, std::uint32_t v) {
     b.push_back(static_cast<std::uint8_t>(v & kByteMask));
@@ -52,7 +47,7 @@ void put_u32(Bytes& b, std::uint32_t v) {
     b.push_back(static_cast<std::uint8_t>((v >> kThreeBytesShift) & kByteMask));
 }
 
-// 0x0E <LEN> <BYTES> 0x00, where LEN counts the NUL.
+// 0x0E <LEN> <BYTES> 0x00, where LEN = payload.size() + 1.
 void put_string_push(Bytes& b, const Bytes& payload) {
     b.push_back(kPushStringOpcode);
     b.push_back(static_cast<std::uint8_t>(payload.size() + kNulTerminatorByteCount));
@@ -60,104 +55,128 @@ void put_string_push(Bytes& b, const Bytes& payload) {
     b.push_back(kNulByte);
 }
 
-// Wraps a bytecode body in the 4-byte script_len header.
-Bytes make_hcb(const Bytes& body) {
+Bytes make_hcb(const Bytes& body, const Bytes& trailing_extra = {}) {
     Bytes out;
     put_u32(out, static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size()));
     out.insert(out.end(), body.begin(), body.end());
+    out.insert(out.end(), trailing_extra.begin(), trailing_extra.end());
     return out;
 }
 
 }  // namespace
 
-TEST(FvpHcb, opcode_table_operand_widths_are_pinned) {
-    // Spot-check the operand widths that make the walk self-synchronising.
-    EXPECT_EQ(fvp::opcode_args(kFuncHeaderOpcode)->size(), kFuncHeaderArgCount);
-    EXPECT_EQ(fvp::opcode_args(kCallOpcode)->at(0), fvp::Arg::D);
-    EXPECT_EQ(fvp::opcode_args(kShortArgOpcode)->at(0), fvp::Arg::W);
-    EXPECT_TRUE(fvp::opcode_args(kNoArgOpcode)->empty());
-    EXPECT_EQ(fvp::opcode_args(kPushStringOpcode)->at(0), fvp::Arg::S);
-    // 0x0d and 0x13 are holes in the opcode space, as is everything from 0x28
-    // up -- they must stay unknown so a walk that reaches one stops rather
-    // than guessing an operand width and desynchronising.
-    EXPECT_FALSE(fvp::is_known_opcode(kUnknownHole0D));
-    EXPECT_FALSE(fvp::is_known_opcode(kUnknownHole13));
-    EXPECT_FALSE(fvp::is_known_opcode(kUnknownAboveTableOpcode));
-}
-
-TEST(FvpHcb, extracts_string_push_with_offset) {
+TEST(FvpHcb, WalksAllOperandWidthsSkipsEmbedded0x0EAndStopsAtScriptLen) {
     Bytes body;
-    body.push_back(kNoArgOpcode);
-    const std::size_t expect_off = kScriptHeaderByteCount + body.size();
-    put_string_push(body, utf8_to_cp932_replace("あ"));
-    const Bytes data = make_hcb(body);
-
-    const auto items = fvp::extract_strings(data);
-    ASSERT_EQ(items.size(), kSingleItemCount);
-    EXPECT_EQ(items[0].offset, expect_off);
-    EXPECT_EQ(items[0].decoded, "あ");
-    EXPECT_EQ(items[0].raw.size(), kTwoByteRawSize);
-}
-
-// The whole point of walking (rather than scanning for 0x0E) is that a 0x0E
-// byte sitting inside another opcode's operand must NOT be read as a string.
-TEST(FvpHcb, does_not_misread_0x0e_inside_operands) {
-    Bytes body;
+    // 0x01 (BB) carrying 0x0E bytes inside operands
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kPushStringOpcode);
+    body.push_back(kPushStringOpcode);
+    // 0x02 (D) carrying 0x0E bytes inside operand
     body.push_back(kCallOpcode);
-    body.insert(body.end(),
-                {kPushStringOpcode, kPushStringOpcode,
-                 kPushStringOpcode, kPushStringOpcode});
-    put_string_push(body, Bytes{'o', 'k'});
-    const Bytes data = make_hcb(body);
+    body.insert(body.end(), {kPushStringOpcode, kPushStringOpcode,
+                             kPushStringOpcode, kPushStringOpcode});
+    // 0x03 (W) carrying 0x0E bytes inside operand
+    body.push_back(kShortArgOpcode);
+    body.insert(body.end(), {kPushStringOpcode, kPushStringOpcode});
+    // 0x10 (B) carrying 0x0E byte inside operand
+    body.push_back(kFaceGraphicOpcode);
+    body.push_back(kPushStringOpcode);
+    // 0x04 (0-arg)
+    body.push_back(kReturnOpcode);
 
-    const auto items = fvp::extract_strings(data);
-    ASSERT_EQ(items.size(), kSingleItemCount);
-    EXPECT_EQ(items[0].decoded, "ok");
+    const std::uint32_t off0 =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    // Pinned CP932 bytes for "拭" (0x90 0x40, trail-byte 0x40 seam)
+    const Bytes raw_nuguu{0x90u, 0x40u};
+    put_string_push(body, raw_nuguu);
+
+    const std::uint32_t off1 =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    const Bytes raw_ascii{'o', 'k'};
+    put_string_push(body, raw_ascii);
+
+    // Extra binary tail after script_len containing a fake 0x0E push must be ignored.
+    Bytes tail;
+    put_string_push(tail, Bytes{'t', 'a', 'i', 'l'});
+
+    const auto items = fvp::extract_strings(make_hcb(body, tail));
+    ASSERT_EQ(items.size(), 2u);
+    EXPECT_EQ(items[0].offset, off0);
+    EXPECT_EQ(items[0].raw, raw_nuguu);
+    EXPECT_EQ(items[0].decoded, "拭");
+    EXPECT_EQ(items[1].offset, off1);
+    EXPECT_EQ(items[1].raw, raw_ascii);
+    EXPECT_EQ(items[1].decoded, "ok");
 }
 
-TEST(FvpHcb, empty_string_push_yields_empty_entry) {
+TEST(FvpHcb, ExtractsLengthSignBitSeamsEmptyAndInvalidCp932Replacement) {
+    constexpr std::size_t kLen127Payload = 126u;  // LEN_BYTE = 0x7F
+    constexpr std::size_t kLen128Payload = 127u;  // LEN_BYTE = 0x80 (signed char seam!)
+    constexpr std::size_t kLen255Payload = 254u;  // LEN_BYTE = 0xFF (uint8 max!)
+
+    const std::string s127(kLen127Payload, 'a');
+    const std::string s128(kLen128Payload, 'b');
+    const std::string s255(kLen255Payload, 'c');
+
     Bytes body;
     put_string_push(body, Bytes{});
+    put_string_push(body, Bytes(s127.begin(), s127.end()));
+    put_string_push(body, Bytes(s128.begin(), s128.end()));
+    put_string_push(body, Bytes(s255.begin(), s255.end()));
+    put_string_push(body, Bytes{0x86u, 0x3Au});
+
     const auto items = fvp::extract_strings(make_hcb(body));
-    ASSERT_EQ(items.size(), kSingleItemCount);
+    ASSERT_EQ(items.size(), 5u);
     EXPECT_EQ(items[0].decoded, "");
+    EXPECT_TRUE(items[0].raw.empty());
+    EXPECT_EQ(items[1].decoded, s127);
+    EXPECT_EQ(items[2].decoded, s128);
+    EXPECT_EQ(items[3].decoded, s255);
+    EXPECT_EQ(items[4].raw, (Bytes{0x86u, 0x3Au}));
+    EXPECT_EQ(items[4].decoded, "\uFFFD:");
 }
 
-// Invalid CP932 must fall back to U+FFFD replacement rather than be dropped:
-// the runtime hook keys on exactly what the extractor recorded.
-TEST(FvpHcb, invalid_cp932_falls_back_to_replacement) {
-    Bytes body;
-    put_string_push(body, Bytes{kInvalidCp932Lead, kInvalidCp932Trail});
-    const auto items = fvp::extract_strings(make_hcb(body));
-    ASSERT_EQ(items.size(), kSingleItemCount);
-    EXPECT_NE(items[0].decoded.find("\uFFFD"), std::string::npos);
+TEST(FvpHcb, ExtractStringsThrowsOnUnknownOpcodesAndMalformedHeaders) {
+    struct BadHcbCase {
+        const char* name;
+        Bytes data;
+    };
+
+    const std::vector<BadHcbCase> cases = {
+        {"empty_buffer", Bytes{}},
+        {"too_small_header", Bytes{0x01u, 0x02u, 0x03u}},
+        {"unknown_hole_0x0d", make_hcb(Bytes{kUnknownHole0D})},
+        {"unknown_hole_0x13", make_hcb(Bytes{kUnknownHole13})},
+        {"unknown_above_table_0x28", make_hcb(Bytes{kUnknownAboveTableOpcode})},
+        {"unknown_0xff", make_hcb(Bytes{kUnknownFFOpcode})},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_THROW((void)fvp::extract_strings(tc.data), std::runtime_error);
+    }
+
+    // Empty bytecode body (script_len == 4) is valid and yields 0 strings.
+    const auto empty_items = fvp::extract_strings(make_hcb(Bytes{}));
+    EXPECT_TRUE(empty_items.empty());
 }
 
-TEST(FvpHcb, unknown_opcode_throws) {
-    const Bytes body{kUnknownFFOpcode};
-    EXPECT_THROW(fvp::extract_strings(make_hcb(body)), std::runtime_error);
-}
-
-TEST(FvpHcb, too_small_throws) {
-    const Bytes data{kFuncHeaderOpcode, kCallOpcode};
-    EXPECT_THROW(fvp::extract_strings(data), std::runtime_error);
-}
-
-// walk_events stops at the first unknown opcode instead of throwing, and
-// records the 0x10 -> 0x0E adjacency the cast-roster gate keys on.
-TEST(FvpHcb, walk_events_stops_at_unknown_opcode) {
+TEST(FvpHcb, WalkEventsStopsCleanlyAtUnknownOpcodeAndHandlesBadCp932Payload) {
     Bytes body;
     body.push_back(kFaceGraphicOpcode);
-    body.push_back(kFaceArgOne);
+    body.push_back(0x01u);
     put_string_push(body, Bytes{'n', 'a', 'm', 'e'});
+    put_string_push(body, Bytes{0x86u, 0x3Au});  // invalid CP932 -> empty optional
     body.push_back(kUnknownFFOpcode);
-    body.push_back(kNoArgOpcode);
+    put_string_push(body, Bytes{'a', 'f', 't', 'e', 'r'});
 
     const auto events = fvp::walk_events(make_hcb(body));
-    ASSERT_EQ(events.size(), kExpectedWalkEventCount);
+    ASSERT_EQ(events.size(), 3u);
     EXPECT_EQ(events[0].op, kFaceGraphicOpcode);
     EXPECT_FALSE(events[0].payload.has_value());
     EXPECT_EQ(events[1].op, kPushStringOpcode);
     ASSERT_TRUE(events[1].payload.has_value());
     EXPECT_EQ(*events[1].payload, "name");
+    EXPECT_EQ(events[2].op, kPushStringOpcode);
+    EXPECT_FALSE(events[2].payload.has_value());
 }

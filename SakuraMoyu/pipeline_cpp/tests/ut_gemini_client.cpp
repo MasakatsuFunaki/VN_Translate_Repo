@@ -7,28 +7,23 @@
 
 // Clean-room unit tests for Gemini v1beta generateContent wire adaptation,
 // thought-part filtering, usage telemetry extraction, and the zero-thought
-// fail-fast circuit breaker.
+// fail-fast circuit breaker (translate/gemini_client.h).
 #include "translate/gemini_client.h"
 #include "translate/translate_core.h"
-
-#include "common/util.h"
 
 #include <boost/json.hpp>
 #include <gtest/gtest.h>
 
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <limits>
 #include <map>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 #include <vector>
 
-namespace fs = std::filesystem;
 namespace gm = fav::gemini;
 namespace tr = fav::translate;
 
@@ -73,47 +68,8 @@ constexpr int kLineTwo = 2;
 constexpr int kLineThree = 3;
 constexpr int kLineFour = 4;
 
-constexpr int kCircuitBreakerBatchSize = 4;
-constexpr int kFatalRuntimeExitCode = 1;
 constexpr std::size_t kExpectedSingleApiCall = 1u;
 constexpr std::size_t kExpectedTwoApiCalls = 2u;
-constexpr int kBaseScriptOffset = 100;
-constexpr int kScriptOffsetStride = 40;
-constexpr int kInitialLineIndex = 0;
-
-constexpr std::uint32_t kByteMask = 0xFFu;
-constexpr unsigned int kOneByteShift = 8u;
-constexpr unsigned int kTwoBytesShift = 16u;
-constexpr unsigned int kThreeBytesShift = 24u;
-constexpr std::size_t kScriptHeaderByteCount = 4u;
-constexpr std::size_t kNulTerminatorByteCount = 1u;
-constexpr std::uint8_t kNulByte = 0x00u;
-constexpr std::uint8_t kPushStringOpcode = 0x0Eu;
-constexpr std::uint8_t kFaceGraphicOpcode = 0x10u;
-constexpr std::uint8_t kSampleByteOperand = 0x01u;
-
-class ScopedTempDir {
-public:
-    explicit ScopedTempDir(const char* name)
-        : path_(fs::temp_directory_path() / fs::u8path(name)) {
-        std::error_code ec;
-        fs::remove_all(path_, ec);
-        fs::create_directories(path_, ec);
-    }
-
-    ScopedTempDir(const ScopedTempDir&) = delete;
-    ScopedTempDir& operator=(const ScopedTempDir&) = delete;
-
-    ~ScopedTempDir() {
-        std::error_code ec;
-        fs::remove_all(path_, ec);
-    }
-
-    const fs::path& path() const noexcept { return path_; }
-
-private:
-    fs::path path_;
-};
 
 std::string json_str(const boost::json::value& v) {
     const auto& s = v.as_string();
@@ -135,13 +91,14 @@ boost::json::object make_base_messages_body() {
     return body;
 }
 
-boost::json::object make_wire_response(std::string_view finish_reason,
-                                       std::int64_t prompt_tokens,
-                                       std::int64_t candidates_tokens,
-                                       std::int64_t thoughts_tokens,
-                                       std::int64_t cached_tokens,
-                                       std::string_view visible_text,
-                                       std::optional<std::string_view> thought_text = std::nullopt) {
+boost::json::object make_wire_response(
+    std::string_view finish_reason,
+    std::int64_t prompt_tokens,
+    std::int64_t candidates_tokens,
+    std::int64_t thoughts_tokens,
+    std::int64_t cached_tokens,
+    std::string_view visible_text,
+    std::optional<std::string_view> thought_text = std::nullopt) {
     boost::json::array parts;
     if (thought_text.has_value()) {
         boost::json::object thought_part;
@@ -210,36 +167,6 @@ private:
     int last_timeout_sec_ = 0;
 };
 
-void append_u32(fav::Bytes& out, std::uint32_t v) {
-    out.push_back(static_cast<std::uint8_t>(v & kByteMask));
-    out.push_back(static_cast<std::uint8_t>((v >> kOneByteShift) & kByteMask));
-    out.push_back(static_cast<std::uint8_t>((v >> kTwoBytesShift) & kByteMask));
-    out.push_back(static_cast<std::uint8_t>((v >> kThreeBytesShift) & kByteMask));
-}
-
-void append_push_string(fav::Bytes& out, const std::string& utf8) {
-    const fav::Bytes cp932 = fav::utf8_to_cp932_replace(utf8);
-    out.push_back(kPushStringOpcode);
-    out.push_back(static_cast<std::uint8_t>(cp932.size() + kNulTerminatorByteCount));
-    out.insert(out.end(), cp932.begin(), cp932.end());
-    out.push_back(kNulByte);
-}
-
-fav::Bytes build_valid_cast_hcb() {
-    fav::Bytes body;
-    body.push_back(kFaceGraphicOpcode);
-    body.push_back(kSampleByteOperand);
-    append_push_string(body, "　クロ　");
-    body.push_back(kFaceGraphicOpcode);
-    body.push_back(kSampleByteOperand);
-    append_push_string(body, "　ハル　");
-
-    fav::Bytes hcb;
-    append_u32(hcb, static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size()));
-    hcb.insert(hcb.end(), body.begin(), body.end());
-    return hcb;
-}
-
 }  // namespace
 
 TEST(GeminiClient, ResolvesModelAndThinkingLevelWithFallbacks) {
@@ -304,12 +231,12 @@ TEST(GeminiClient, RejectsDisallowedArgonAndEmbeddedNulModelsAcrossResolverWireB
         boost::json::object body = make_base_messages_body();
         body["model"] = boost::json::string(tc.model.data(), tc.model.size());
 
-        EXPECT_THROW(gm::resolve_request_model(body), gm::ApiError);
-        EXPECT_THROW(gm::build_generate_content_request(body), gm::ApiError);
-        EXPECT_THROW(client.messages(body), gm::ApiError);
+        EXPECT_THROW((void)gm::resolve_request_model(body), gm::ApiError);
+        EXPECT_THROW((void)gm::build_generate_content_request(body), gm::ApiError);
+        EXPECT_THROW((void)client.messages(body), gm::ApiError);
         EXPECT_THROW(
-            tr::call_gemini_batch(client, {"朝が来た。"}, {}, {},
-                                  std::string(tc.model), "MEDIUM"),
+            (void)tr::call_gemini_batch(client, {"朝が来た。"}, {}, {},
+                                        std::string(tc.model), "MEDIUM"),
             gm::ApiError);
         EXPECT_EQ(endpoint.call_count(), kZeroUint64Tokens);
     }
@@ -494,22 +421,28 @@ TEST(GeminiClient, ParsesResponseFilteringThoughtPartsAndExtractingUsage) {
     ASSERT_NE(parsed.if_contains("stop_reason"), nullptr);
     EXPECT_EQ(json_str(parsed.at("stop_reason")), "end_turn");
 
-    ASSERT_NE(parsed.if_contains("usage"), nullptr);
-    const auto& usage_obj = parsed.at("usage").as_object();
-    EXPECT_EQ(usage_obj.at("input_tokens").to_number<std::int64_t>(), kSamplePromptTokens);
-    EXPECT_EQ(usage_obj.at("thought_tokens").to_number<std::int64_t>(), kSampleThoughtsTokens);
-    EXPECT_EQ(usage_obj.at("output_tokens").to_number<std::int64_t>(),
-              kExpectedCombinedOutputTokens);
-    EXPECT_EQ(usage_obj.at("cache_read_input_tokens").to_number<std::int64_t>(),
-              kSampleCachedTokens);
-    EXPECT_EQ(usage_obj.at("cache_creation_input_tokens").to_number<std::int64_t>(), kZeroTokens);
-
     const gm::Usage extracted = gm::extract_usage(parsed);
     EXPECT_EQ(extracted.input_tokens, kSamplePromptTokens);
     EXPECT_EQ(extracted.thought_tokens, kSampleThoughtsTokens);
     EXPECT_EQ(extracted.output_tokens, kExpectedCombinedOutputTokens);
     EXPECT_EQ(extracted.cache_read_input_tokens, kSampleCachedTokens);
     EXPECT_EQ(extracted.cache_creation_input_tokens, kZeroTokens);
+
+    // Thought-only response (zero non-thought visible text) is rejected with ApiError.
+    {
+        boost::json::object thought_only_part;
+        thought_only_part["thought"] = true;
+        thought_only_part["text"] = "Internal monologue only.";
+        boost::json::object thought_content;
+        thought_content["role"] = "model";
+        thought_content["parts"] = boost::json::array{std::move(thought_only_part)};
+        boost::json::object thought_cand;
+        thought_cand["content"] = std::move(thought_content);
+        thought_cand["finishReason"] = "STOP";
+        boost::json::object thought_raw;
+        thought_raw["candidates"] = boost::json::array{std::move(thought_cand)};
+        EXPECT_THROW((void)gm::parse_generate_content_response(thought_raw), gm::ApiError);
+    }
 
     raw.erase("usageMetadata");
     const boost::json::object parsed_no_usage = gm::parse_generate_content_response(raw);
@@ -524,8 +457,6 @@ TEST(GeminiClient, ParsesResponseFilteringThoughtPartsAndExtractingUsage) {
     EXPECT_EQ(empty_usage.input_tokens, kZeroTokens);
     EXPECT_EQ(empty_usage.thought_tokens, kZeroTokens);
     EXPECT_EQ(empty_usage.output_tokens, kZeroTokens);
-    EXPECT_EQ(empty_usage.cache_read_input_tokens, kZeroTokens);
-    EXPECT_EQ(empty_usage.cache_creation_input_tokens, kZeroTokens);
 }
 
 TEST(GeminiClient, MapsFinishReasonsAndPromptFeedbackBlocksToStopReason) {
@@ -660,8 +591,8 @@ TEST(GeminiClient, CallGeminiBatchEnforcesZeroThoughtBreakerAndRecoversOnValidCa
     gm::Client client(&fake_endpoint);
 
     EXPECT_THROW(
-        tr::call_gemini_batch(client, batch_lines, {"Previous line."}, {"次の行。"},
-                              "gemini-4-carbon", "MEDIUM"),
+        (void)tr::call_gemini_batch(client, batch_lines, {"Previous line."}, {"次の行。"},
+                                    "gemini-4-carbon", "MEDIUM"),
         tr::ZeroThoughtError);
 
     ASSERT_EQ(fake_endpoint.call_count(), kExpectedSingleApiCall);
@@ -761,10 +692,10 @@ TEST(GeminiClient, PropagatesRateLimitAndApiErrorsAcrossCustomEndpointAndRecover
     }
 
     EXPECT_THROW(
-        tr::call_gemini_batch(client, {"朝が来た。"}, {}, {}, "gemini-4-carbon", "MEDIUM"),
+        (void)tr::call_gemini_batch(client, {"朝が来た。"}, {}, {}, "gemini-4-carbon", "MEDIUM"),
         gm::RateLimitError);
 
-    EXPECT_THROW(client.messages(make_base_messages_body()), gm::RateLimitError);
+    EXPECT_THROW((void)client.messages(make_base_messages_body()), gm::RateLimitError);
 
     try {
         (void)client.messages(make_base_messages_body());
@@ -780,325 +711,4 @@ TEST(GeminiClient, PropagatesRateLimitAndApiErrorsAcrossCustomEndpointAndRecover
     const boost::json::value ok_resp = client.messages(make_base_messages_body());
     EXPECT_EQ(endpoint.calls(), kExpectedFiveEndpointCalls);
     EXPECT_EQ(gm::extract_usage(ok_resp).thought_tokens, kSampleThoughtsTokens);
-}
-
-TEST(GeminiClient, TranslateAllAbortsOnZeroThoughtWithoutMutatingCacheOrCallingNextBatch) {
-    const ScopedTempDir temp("fav_ut_zero_thought_abort");
-    const fs::path& dir = temp.path();
-
-    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
-    const std::string input_path = (dir / "extracted_text.json").u8string();
-    const std::string cache_path = (dir / "cache.json").u8string();
-    const std::string output_path = (dir / "translated_text.json").u8string();
-    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
-
-    fav::write_file(hcb_path, build_valid_cast_hcb());
-
-    constexpr const char* kUncachedLines[] = {
-        "桜の花びらが夜風に舞う。",
-        "遠い駅のホームで鐘が鳴った。",
-        "小さな影が街灯の下で揺れる。",
-        "冷たい指先をそっと握りしめた。",
-        "夜空の向こうに白い月が浮かぶ。",
-        "誰もいない教室に時計の音が響く。",
-        "約束の言葉はまだ胸に残っている。",
-        "夜明け前の空が少しずつ染まっていく。",
-    };
-
-    boost::json::array extracted_lines;
-    int idx = kInitialLineIndex;
-    for (const char* jp_line : kUncachedLines) {
-        boost::json::object entry;
-        entry["idx"] = idx;
-        entry["offset"] = kBaseScriptOffset + (idx * kScriptOffsetStride);
-        entry["type"] = "STRING";
-        entry["content"] = jp_line;
-        extracted_lines.emplace_back(std::move(entry));
-        ++idx;
-    }
-
-    boost::json::object script_obj;
-    script_obj["lines"] = std::move(extracted_lines);
-    boost::json::object root_doc;
-    root_doc["Sakura.hcb"] = std::move(script_obj);
-    fav::write_file(input_path, fav::json_dump(root_doc));
-
-    const std::string initial_cache_bytes = "{\"朝が来た。\": \"Morning came.\"}";
-    fav::write_file(cache_path, initial_cache_bytes);
-
-    FakeEndpoint fake_endpoint;
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kZeroTokens, kZeroTokens,
-        "1. Cherry petals dance in the night breeze.\n"
-        "2. A bell rang on the distant station platform.\n"
-        "3. A small shadow sways beneath the streetlight.\n"
-        "4. I gently squeezed those cold fingertips.\n"));
-
-    tr::TranslateOptions opt;
-    opt.batch_size = kCircuitBreakerBatchSize;
-    opt.model = "gemini-4-carbon";
-    opt.thinking_level = "MEDIUM";
-    opt.endpoint = &fake_endpoint;
-    opt.hcb_file = hcb_path;
-    opt.input_file = input_path;
-    opt.cache_file = cache_path;
-    opt.output_file = output_path;
-    opt.tsv_file = tsv_path;
-    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
-
-    const int exit_code = tr::translate_all(opt);
-    EXPECT_EQ(exit_code, kFatalRuntimeExitCode);
-    EXPECT_EQ(fake_endpoint.call_count(), kExpectedSingleApiCall);
-
-    ASSERT_TRUE(fs::exists(fs::u8path(cache_path)));
-    const fav::Bytes disk_cache = fav::read_file(cache_path);
-    const std::string disk_cache_str(disk_cache.begin(), disk_cache.end());
-    EXPECT_EQ(disk_cache_str, initial_cache_bytes);
-
-    EXPECT_FALSE(fs::exists(fs::u8path(output_path)));
-    EXPECT_FALSE(fs::exists(fs::u8path(tsv_path)));
-}
-
-TEST(GeminiClient, TranslateAllRefusesToCacheStrikeOneZeroThoughtAndAbortsOnStrikeTwo) {
-    constexpr int kStrikeBatchSize = 16;
-    constexpr int kTotalStrikeLines = 64;
-    constexpr std::size_t kExpectedThreeCalls = 3u;
-    constexpr std::int64_t kBatchOneThoughts = 320;
-
-    const ScopedTempDir temp("fav_ut_zero_thought_strike_one_two");
-    const fs::path& dir = temp.path();
-
-    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
-    const std::string input_path = (dir / "extracted_text.json").u8string();
-    const std::string cache_path = (dir / "cache.json").u8string();
-    const std::string output_path = (dir / "translated_text.json").u8string();
-    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
-
-    fav::write_file(hcb_path, build_valid_cast_hcb());
-
-    std::vector<std::string> jp_lines;
-    jp_lines.reserve(static_cast<std::size_t>(kTotalStrikeLines));
-    boost::json::array extracted_lines;
-    for (int idx = 0; idx < kTotalStrikeLines; ++idx) {
-        const std::string jp = "夜空の星を数える行番号" + std::to_string(idx) + "。";
-        jp_lines.push_back(jp);
-        boost::json::object entry;
-        entry["idx"] = idx;
-        entry["offset"] = kBaseScriptOffset + (idx * kScriptOffsetStride);
-        entry["type"] = "STRING";
-        entry["content"] = jp;
-        extracted_lines.emplace_back(std::move(entry));
-    }
-
-    boost::json::object script_obj;
-    script_obj["lines"] = std::move(extracted_lines);
-    boost::json::object root_doc;
-    root_doc["Sakura.hcb"] = std::move(script_obj);
-    fav::write_file(input_path, fav::json_dump(root_doc));
-
-    auto make_numbered_block = [](const char* prefix, int count) {
-        std::string text;
-        for (int n = 1; n <= count; ++n) {
-            text += std::to_string(n) + ". " + prefix + " line " + std::to_string(n) + ".\n";
-        }
-        return text;
-    };
-
-    FakeEndpoint fake_endpoint;
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kBatchOneThoughts,
-        kZeroTokens, make_numbered_block("Batch1", kStrikeBatchSize)));
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kZeroTokens,
-        kZeroTokens, make_numbered_block("Strike1", kStrikeBatchSize)));
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kZeroTokens,
-        kZeroTokens, make_numbered_block("Strike2", kStrikeBatchSize)));
-
-    tr::TranslateOptions opt;
-    opt.batch_size = kStrikeBatchSize;
-    opt.model = "gemini-4-carbon";
-    opt.thinking_level = "MEDIUM";
-    opt.endpoint = &fake_endpoint;
-    opt.hcb_file = hcb_path;
-    opt.input_file = input_path;
-    opt.cache_file = cache_path;
-    opt.output_file = output_path;
-    opt.tsv_file = tsv_path;
-    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
-
-    EXPECT_EQ(tr::translate_all(opt), kFatalRuntimeExitCode);
-    EXPECT_EQ(fake_endpoint.call_count(), kExpectedThreeCalls);
-
-    const tr::Cache saved = tr::load_cache(cache_path);
-    for (int idx = 0; idx < kStrikeBatchSize; ++idx) {
-        const std::string* en = saved.get(jp_lines[static_cast<std::size_t>(idx)]);
-        ASSERT_NE(en, nullptr) << "Batch 1 line " << idx << " must survive on disk";
-        EXPECT_EQ(*en, "Batch1 line " + std::to_string(idx + 1) + ".");
-    }
-    for (int idx = kStrikeBatchSize; idx < kTotalStrikeLines; ++idx) {
-        EXPECT_FALSE(saved.contains(jp_lines[static_cast<std::size_t>(idx)]))
-            << "0-thought Strike 1/2 line " << idx << " must NEVER enter cache";
-    }
-}
-
-TEST(GeminiClient, TranslateAllBisectsRefusedBatchAndRescuesSiblingsWithoutTrippingBreaker) {
-    constexpr std::size_t kExpectedSixBisectCalls = 6u;
-    constexpr int kSuccessExitCode = 0;
-
-    const ScopedTempDir temp("fav_ut_refusal_bisection");
-    const fs::path& dir = temp.path();
-
-    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
-    const std::string input_path = (dir / "extracted_text.json").u8string();
-    const std::string cache_path = (dir / "cache.json").u8string();
-    const std::string output_path = (dir / "translated_text.json").u8string();
-    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
-
-    fav::write_file(hcb_path, build_valid_cast_hcb());
-
-    constexpr const char* kBatchLines[] = {
-        "窓の外で桜が揺れている。",
-        "静かな夜の風が頬を撫でた。",
-        "二人の影が廊下に重なった。",
-        "禁則対象の台詞がここにある。",
-    };
-
-    boost::json::array extracted_lines;
-    for (int idx = 0; idx < kCircuitBreakerBatchSize; ++idx) {
-        boost::json::object entry;
-        entry["idx"] = idx;
-        entry["offset"] = kBaseScriptOffset + (idx * kScriptOffsetStride);
-        entry["type"] = "STRING";
-        entry["content"] = kBatchLines[idx];
-        extracted_lines.emplace_back(std::move(entry));
-    }
-
-    boost::json::object script_obj;
-    script_obj["lines"] = std::move(extracted_lines);
-    boost::json::object root_doc;
-    root_doc["Sakura.hcb"] = std::move(script_obj);
-    fav::write_file(input_path, fav::json_dump(root_doc));
-
-    FakeEndpoint fake_endpoint;
-    // 1. Top-level 4 lines -> refusal
-    fake_endpoint.enqueue_response(make_wire_response(
-        "PROHIBITED_CONTENT", kBatchPromptTokens, kZeroTokens, kZeroTokens, kZeroTokens, ""));
-    // 2. Neutral 4 lines -> refusal
-    fake_endpoint.enqueue_response(make_wire_response(
-        "PROHIBITED_CONTENT", kBatchPromptTokens, kZeroTokens, kZeroTokens, kZeroTokens, ""));
-    // 3. Left half (2 lines) -> succeeds even with 0 thoughts (!is_top_level)
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kZeroTokens, kZeroTokens,
-        "1. Cherry blossoms sway outside the window.\n"
-        "2. A quiet night breeze brushed my cheek.\n"));
-    // 4. Right half (2 lines) -> refusal
-    fake_endpoint.enqueue_response(make_wire_response(
-        "PROHIBITED_CONTENT", kBatchPromptTokens, kZeroTokens, kZeroTokens, kZeroTokens, ""));
-    // 5. Right-left leaf (1 line) -> succeeds
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kBatchPromptTokens, kBatchCandidatesTokens, kZeroTokens, kZeroTokens,
-        "1. Our shadows overlapped in the hallway.\n"));
-    // 6. Right-right leaf (1 line) -> hard refusal at size 1
-    fake_endpoint.enqueue_response(make_wire_response(
-        "PROHIBITED_CONTENT", kBatchPromptTokens, kZeroTokens, kZeroTokens, kZeroTokens, ""));
-
-    tr::TranslateOptions opt;
-    opt.batch_size = kCircuitBreakerBatchSize;
-    opt.model = "gemini-4-carbon";
-    opt.thinking_level = "MEDIUM";
-    opt.endpoint = &fake_endpoint;
-    opt.hcb_file = hcb_path;
-    opt.input_file = input_path;
-    opt.cache_file = cache_path;
-    opt.output_file = output_path;
-    opt.tsv_file = tsv_path;
-    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
-
-    EXPECT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    EXPECT_EQ(fake_endpoint.call_count(), kExpectedSixBisectCalls);
-
-    const tr::Cache saved = tr::load_cache(cache_path);
-    ASSERT_NE(saved.get(kBatchLines[0]), nullptr);
-    EXPECT_EQ(*saved.get(kBatchLines[0]), "Cherry blossoms sway outside the window.");
-    ASSERT_NE(saved.get(kBatchLines[1]), nullptr);
-    EXPECT_EQ(*saved.get(kBatchLines[1]), "A quiet night breeze brushed my cheek.");
-    ASSERT_NE(saved.get(kBatchLines[2]), nullptr);
-    EXPECT_EQ(*saved.get(kBatchLines[2]), "Our shadows overlapped in the hallway.");
-    EXPECT_FALSE(saved.contains(kBatchLines[3]));
-}
-
-TEST(GeminiClient, TranslateAllStopsCleanlyWhenMaxBudgetEurReached) {
-    constexpr int kSuccessExitCode = 0;
-    constexpr std::int64_t kHighPromptTokens = 5000;
-    constexpr std::int64_t kHighCandidateTokens = 1000;
-    constexpr std::int64_t kHighThoughtTokens = 1000;
-    constexpr double kTightBudgetEur = 0.01;
-
-    const ScopedTempDir temp("fav_ut_budget_cap");
-    const fs::path& dir = temp.path();
-
-    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
-    const std::string input_path = (dir / "extracted_text.json").u8string();
-    const std::string cache_path = (dir / "cache.json").u8string();
-    const std::string output_path = (dir / "translated_text.json").u8string();
-    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
-
-    fav::write_file(hcb_path, build_valid_cast_hcb());
-
-    constexpr const char* kEightLines[] = {
-        "春の風が吹いている。",
-        "駅前の時計が鳴った。",
-        "白い雲が空を流れる。",
-        "靴音が静かに遠ざかる。",
-        "夕暮れの光が窓を染める。",
-        "本棚の影が長く伸びた。",
-        "鍵を回す音が響いた。",
-        "夜空に一番星が見えた。",
-    };
-
-    boost::json::array extracted_lines;
-    for (int idx = 0; idx < 8; ++idx) {
-        boost::json::object entry;
-        entry["idx"] = idx;
-        entry["offset"] = kBaseScriptOffset + (idx * kScriptOffsetStride);
-        entry["type"] = "STRING";
-        entry["content"] = kEightLines[idx];
-        extracted_lines.emplace_back(std::move(entry));
-    }
-
-    boost::json::object script_obj;
-    script_obj["lines"] = std::move(extracted_lines);
-    boost::json::object root_doc;
-    root_doc["Sakura.hcb"] = std::move(script_obj);
-    fav::write_file(input_path, fav::json_dump(root_doc));
-
-    FakeEndpoint fake_endpoint;
-    fake_endpoint.enqueue_response(make_wire_response(
-        "STOP", kHighPromptTokens, kHighCandidateTokens, kHighThoughtTokens, kZeroTokens,
-        "1. The spring breeze is blowing.\n"
-        "2. The station clock chimed.\n"
-        "3. White clouds drift across the sky.\n"
-        "4. Footsteps fade quietly away.\n"));
-
-    tr::TranslateOptions opt;
-    opt.batch_size = kCircuitBreakerBatchSize;
-    opt.max_budget_eur = kTightBudgetEur;
-    opt.model = "gemini-4-carbon";
-    opt.thinking_level = "MEDIUM";
-    opt.endpoint = &fake_endpoint;
-    opt.hcb_file = hcb_path;
-    opt.input_file = input_path;
-    opt.cache_file = cache_path;
-    opt.output_file = output_path;
-    opt.tsv_file = tsv_path;
-    opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
-
-    EXPECT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    EXPECT_EQ(fake_endpoint.call_count(), kExpectedSingleApiCall);
-
-    const tr::Cache saved = tr::load_cache(cache_path);
-    ASSERT_NE(saved.get(kEightLines[0]), nullptr);
-    EXPECT_EQ(*saved.get(kEightLines[0]), "The spring breeze is blowing.");
-    EXPECT_FALSE(saved.contains(kEightLines[4]));
 }

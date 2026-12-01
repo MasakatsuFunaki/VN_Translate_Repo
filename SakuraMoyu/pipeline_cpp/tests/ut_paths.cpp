@@ -353,17 +353,16 @@ TEST(Paths, ParseProcessCommandLineResolvesProjectDirAndHandlesRunnerFlags) {
     EXPECT_FALSE(rc.has_value());
     EXPECT_EQ(project_dir, expected_default);
 
-    if (proc_args.size() > kFirstArgOptionIndex) {
-        std::string strict_project;
-        apps::po::options_description strict_desc("strict_cli");
-        strict_desc.add_options()
-            ("dir", apps::po::value(&strict_project)->default_value(expected_default),
-             "project folder");
-        apps::po::variables_map strict_vm;
-        const auto strict_rc = apps::parse_process_command_line(strict_desc, strict_vm);
-        ASSERT_TRUE(strict_rc.has_value());
-        EXPECT_EQ(*strict_rc, apps::kExitError);
-    }
+    // Deterministic strict-flag rejection independent of test runner flags.
+    std::string strict_project;
+    apps::po::options_description strict_desc("strict_cli");
+    strict_desc.add_options()
+        ("dir", apps::po::value(&strict_project)->default_value(expected_default),
+         "project folder");
+    apps::po::variables_map strict_vm;
+    const auto strict_rc = apps::parse_utf8_args({"--unknown-flag"}, strict_desc, strict_vm);
+    ASSERT_TRUE(strict_rc.has_value());
+    EXPECT_EQ(*strict_rc, apps::kExitError);
 }
 
 TEST(Paths, RunChildProcessReturnsExitCodesAndThrowsOnMissingExecutable) {
@@ -397,6 +396,13 @@ TEST(Paths, FormatAndSplitWindowsCommandLineRoundTripsEdgeCases) {
     EXPECT_TRUE(apps::split_windows_command_line("").empty());
 
     {
+        // Pin exact CommandLineToArgvW formatting: argv[0] trailing '\' is NOT doubled,
+        // while quoted post-argv[0] trailing '\' IS doubled.
+        const std::string pinned_cmd = apps::format_windows_command_line(
+            "C:\\dir\\", {"--game-dir", "C:\\Game Path\\", "say \"hi\"", ""});
+        EXPECT_EQ(pinned_cmd,
+                  "\"C:\\dir\\\" --game-dir \"C:\\Game Path\\\\\" \"say \\\"hi\\\"\" \"\"");
+
         const std::string exe = "C:\\dir\\";
         const std::vector<std::string> args = {
             "--game-dir",

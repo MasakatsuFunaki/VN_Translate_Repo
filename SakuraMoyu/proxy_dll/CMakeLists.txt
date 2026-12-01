@@ -36,11 +36,36 @@ option(ENABLE_TESTS "Build the Google Test suite for translator_logic" ON)
 add_library(translator_logic OBJECT
     src/translator_logic.cpp
     src/translator_logic.h
+    src/fvp_text_layout.cpp
+    src/fvp_text_layout.h
 )
 target_include_directories(translator_logic PUBLIC src)
 target_compile_definitions(translator_logic PRIVATE
     _CRT_SECURE_NO_WARNINGS
 )
+
+# --------------------------------------------------------------------
+# translator_runtime: testable runtime translator facade, CP932/ja-JP
+# locale IAT hooker, and engine scout linked into both proxy (winmm.dll)
+# and component tests.
+# --------------------------------------------------------------------
+add_library(translator_runtime STATIC
+    src/translator_favorite.cpp
+    src/translator.h
+    src/engine_scout.cpp
+    src/engine_scout.h
+    src/log.h
+    $<TARGET_OBJECTS:translator_logic>
+)
+target_include_directories(translator_runtime PUBLIC src)
+target_compile_definitions(translator_runtime PRIVATE
+    WIN32_LEAN_AND_MEAN
+    NOMINMAX
+    UNICODE
+    _UNICODE
+    _CRT_SECURE_NO_WARNINGS
+)
+target_link_libraries(translator_runtime PUBLIC psapi user32 gdi32)
 
 # --------------------------------------------------------------------
 # proxy DLL: the actual winmm.dll dropped next to Sakura.exe.
@@ -49,14 +74,10 @@ add_library(proxy SHARED
     src/dllmain.cpp
     src/proxy.cpp
     src/proxy.h
-    src/translator_favorite.cpp
-    src/translator.h
-    src/engine_scout.cpp
-    src/engine_scout.h
-    src/log.h
     src/winmm.def
-    $<TARGET_OBJECTS:translator_logic>
 )
+
+target_link_libraries(proxy PRIVATE translator_runtime)
 
 target_compile_definitions(proxy PRIVATE
     WIN32_LEAN_AND_MEAN

@@ -137,12 +137,12 @@ Speaker-cue tip: when a quoted line addresses someone as "お兄ちゃん" or "�
 
 <formatting_rules>
 1. Output ONLY the English translation for each numbered line inside <lines_to_translate>.
-2. Maintain the exact line numbers in your output.
-3. No [SPEAKER] tags, notes, or commentary.
-4. If a line is empty or just symbols (e.g. "「……」"), preserve the meaning (e.g. ""..."" or "...").
-5. Never combine, merge, or skip lines.
-6. Ruby text [漢字|ふりがな] or [・|か]: use the reading or treat ・ as an emphasis dot — render as "kanji" or as the emphasized text. Don't keep brackets.
-7. Use ASCII characters only — no smart quotes, em dashes, or accented letters.
+2. Maintain the EXACT line numbers provided (1., 2., ..., N.), one translated line per number on a single physical output line.
+3. Strictly NO [SPEAKER] tags, notes, romaji glosses, markdown fences, or commentary.
+4. Preserve quotation envelopes: lines wrapped in 「...」 or 『...』 should be wrapped in straight double quotes ("..."). Do NOT add outer quotes to unquoted narration. If a line is empty or just symbols (e.g. "「……」"), preserve the meaning (e.g. ""..."" or "...").
+5. Never combine, merge, reorder, or skip lines.
+6. Ruby and emphasis text <漢字|ふりがな>, [漢字|ふりがな], or [・|か]: translate the meaning naturally (treating [・|...] as emphasis) and NEVER output angle brackets <...|...>, square brackets [...|...], or pipe | characters.
+7. Use strictly printable 7-bit ASCII characters only -- zero Japanese characters, zero accented or macron letters (write Toya, cafe, naive, senpai), zero em dashes, zero smart quotes, and zero degree/currency symbols (spell out degrees/yen). Use -- for dashes, ... for ellipsis, and straight ' and " quotes.
 </formatting_rules>)";
 
 }  // namespace fav::translate

@@ -69,11 +69,25 @@ private:
 // True when the text contains hiragana / katakana / CJK.
 bool needs_translation(const std::string& text);
 
-// Remove [Speaker] tags Gemini sometimes echoes despite the prompt.
+// Remove leading [Speaker] tags (ASCII or glossary Japanese speaker names)
+// Gemini sometimes echoes despite the prompt, fold non-ASCII punctuation and
+// diacritics via `sanitize_ascii`, and strip surrounding Unicode whitespace.
+// Never strips ruby tags (`[reading|base]`) or standalone bracketed lines that
+// have no text following the closing `]`.
 std::string strip_speaker_tags(const std::string& text);
 
-// Replace typographic punctuation and Latin-1 diacritics with CP932-safe ASCII,
-// and fold leftover [reading|base] or <base|reading> ruby markup to base text.
+// Fold non-ASCII typographic punctuation, quotes (`‘’‚‛′＇´‹›『』` -> `'`,
+// `“”„‟″＂«»「」` -> `"`), dashes/hyphens (`—–―─━⸺⸻` -> `--`,
+// `‐‑‒−－` -> `-`, `〜～♪` -> `~`), ellipses (`…⋯‥` -> `...`), bullets/symbols
+// (`•‣∙☆★＊` -> `*`, `·．` -> `.`, `♡♥` -> ``, `×` -> `x`, `÷` -> `/`,
+// `±` -> `+/-`), temperature/angle degrees (`°` -> space-aware `deg`,
+// `℃` -> `deg C`, `℉` -> `deg F`), fullwidth ASCII alphanumerics/punctuation,
+// Unicode spaces (`U+00A0`, `U+1680`, `U+2000..U+200A`, `U+202F`, `U+205F`,
+// `U+3000` -> `' '`), zero-width format characters (`U+00AD`, `U+200B..U+200D`,
+// `U+2060`, `U+FEFF` -> ``), Latin-1 diacritics/ligatures, and Latin
+// Extended-A macrons (`ĀĒĪŌŪ` -> `AEIOU`, `āēīōū` -> `aeiou`) to 7-bit ASCII,
+// and unwrap `[reading|base]` -> `base` and `<base|reading>` -> `base` ruby
+// tags while leaving Japanese kana/kanji intact for `jp_char_count` detection.
 std::string sanitize_ascii(const std::string& text);
 
 // True iff every byte in `text` is NUL-free 7-bit ASCII (`0x01..0x7F`), safe
@@ -98,7 +112,10 @@ std::optional<std::string> refuse_cache_discard(std::size_t cache_entries,
                                                 const std::string& flag,
                                                 bool discard_cache);
 
-// True if en == jp and jp has non-ASCII bytes (a failed translation echo).
+// True if a cached `(jp, en)` entry is unusable and must be purged on resume:
+// sprite/asset keys (`_` prefix or `/` path), non-empty `jp` with empty `en`,
+// unchanged non-ASCII Japanese echo (`en == jp`), leaked Japanese kana/kanji
+// in `en`, or non-ASCII / embedded NUL bytes (`!is_ascii_clean(en)`).
 bool is_failed_entry(const std::string& jp, const std::string& en);
 
 // Remove failed entries so they re-queue. Returns how many were removed.
@@ -116,14 +133,44 @@ std::string build_user_prompt(const std::vector<std::string>& batch_lines,
                               const std::vector<std::string>& previous_context,
                               const std::vector<std::string>& context_after = {});
 
-// Parse Gemini's numbered response into {line_no -> translation}.
+// Permissive numbered-response parser: unwraps outer markdown ``` fences,
+// accepts `.`, `)`, `:`, `．`, `）`, `：` delimiters with ASCII/fullwidth digits
+// and optional `*`/`**` markdown emphasis, joins wrapped continuation lines
+// (including lines starting with bare digit+space like `20 minutes` or
+// decimals/times like `3.5` / `10:30`) with `' '`, never throws on integer
+// overflow, and cleans each entry with `strip_speaker_tags`.
 std::map<int, std::string> parse_numbered_response(const std::string& response_text);
+
+// Strict batch-response extractor guarding against line-number shifts and
+// `max_tokens` mid-sentence truncation:
+//   - Returns empty map when `expected_count == 0` or `stop_reason == "refusal"`.
+//   - Rejects (returns empty map) if any non-empty line outside outer ``` fences
+//     appears before item 1, has a malformed/negative/overflowed/empty opener,
+//     or violates contiguous `1, 2, ..., K` ordering (`K <= expected_count`).
+//   - When `stop_reason == "max_tokens"`, drops the last parsed entry (which may
+//     be cut off mid-sentence) unless a trailing unterminated bare opener `K+1.`
+//     already followed entry `K`, returning the salvaged prefix `1..M`.
+//   - For any other `stop_reason`, requires `entries.size() == expected_count`
+//     with no trailing bare opener; returns empty map on any count mismatch.
+std::map<int, std::string> extract_usable_batch_translations(
+    const std::string& response_text,
+    std::string_view stop_reason,
+    std::size_t expected_count);
 
 // Minimum unblocked batch size at which zero reasoning tokens on a guarded
 // Gemini 4 reasoning request (`carbon`, `neon`, `hydrogen` at `MEDIUM`/`HIGH`)
 // triggers the fail-fast circuit breaker.
 inline constexpr std::size_t kZeroThoughtMinBatchLines =
     vn::llm::kMinInitialBatchSliceForThoughtCheck;
+
+// Maximum consecutive top-level batches that fail with a generic `ApiError`
+// making zero progress before `translate_all` flushes the cache and aborts.
+inline constexpr int kMaxConsecutiveApiErrorBatches = 5;
+
+// Returns true iff an error message from the Gemini wire parser indicates an
+// empty non-thought candidate (e.g., a thought-token spiral exhausting
+// maxOutputTokens or an uncategorized blank refusal).
+bool is_empty_candidate_error_message(std::string_view message) noexcept;
 
 // Thrown when an unblocked batch (`batch_lines.size() >= 4`) on a guarded
 // Gemini 4 model configured with `thinkingLevel` `"MEDIUM"` or `"HIGH"` returns

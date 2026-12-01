@@ -51,6 +51,15 @@ constexpr UINT kCp932CodePage = 932u;
 constexpr DWORD kExecutableProtectMask =
     PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 constexpr std::wstring_view kRuntimeDumpFileName = L"sakura_runtime.bin";
+constexpr const wchar_t* kDumpRuntimeEnvVar = L"VN_DUMP_RUNTIME";
+constexpr std::size_t kEnvFlagBufferChars = 8u;
+
+bool IsRuntimeDumpEnabled() noexcept {
+    wchar_t value[kEnvFlagBufferChars]{};
+    const DWORD len = GetEnvironmentVariableW(
+        kDumpRuntimeEnvVar, value, static_cast<DWORD>(kEnvFlagBufferChars));
+    return len == 1u && value[0] == L'1';
+}
 
 // Strings present in the decrypted runtime engine image rather than in
 // Sakura.exe's 24 KB launcher stub.
@@ -333,6 +342,9 @@ void LogTopRegion(const ScoredRegion& r) {
 // sakura_runtime.bin next to Sakura.exe so Ghidra can analyze runtime-decrypted
 // sections with file offset N == VA (base + N).
 void DumpEngine() {
+    if (!IsRuntimeDumpEnabled()) {
+        return;
+    }
     const HANDLE proc = GetCurrentProcess();
     const HMODULE exe_module = GetModuleHandleW(nullptr);
     MODULEINFO mi{};
