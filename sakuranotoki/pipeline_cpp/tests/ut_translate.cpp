@@ -470,18 +470,48 @@ TEST(Translate, a_flag_that_deletes_a_paid_cache_is_refused_until_it_is_meant) {
     EXPECT_FALSE(tr::refuse_cache_discard(kPaidCacheLines, "--test", true).has_value());
 }
 
-// An echo -- the model handing back the line it was given -- is a failure only
-// when the line is Japanese.  Pure ASCII identity is a valid answer.
-TEST(Translate, failed_entry_predicate_only_fires_on_japanese_identity) {
+TEST(Translate, failed_entry_and_apply_line_result_reject_leaks_romaji_and_superseded_drift) {
     EXPECT_TRUE(tr::is_failed_entry("こんにちは", "こんにちは"));
     EXPECT_TRUE(tr::is_failed_entry("……", "……"));
     EXPECT_TRUE(tr::is_failed_entry("Eスbg152n", "Eスbg152n"));
+    EXPECT_TRUE(tr::is_failed_entry("こんにちは、藍。", "Hello, 藍"));
+    EXPECT_TRUE(tr::is_failed_entry("……どうして？", "...どうして?"));
+    EXPECT_TRUE(tr::is_failed_entry("テスト", "ｱ"));
+    EXPECT_TRUE(tr::is_failed_entry("ああー", "Ahh ー"));
+    EXPECT_TRUE(tr::is_failed_entry("僕は知らない。", "boku does not know."));
+    EXPECT_TRUE(tr::is_failed_entry("俺はお金がない。", "ore has no money."));
+    EXPECT_TRUE(tr::is_failed_entry("鳥谷の絵だ。", "It is Toriya's painting."));
+    EXPECT_TRUE(tr::is_failed_entry("寧は笑った。", "Yasushi laughed."));
+    EXPECT_TRUE(tr::is_failed_entry("女教師が来た。", "The Female Teacher arrived."));
+    EXPECT_TRUE(tr::is_failed_entry("「おはよう」", "\"Good morning."));  // unbalanced quote on closed JP
+    EXPECT_TRUE(tr::is_failed_entry(
+        "「あ、いや、その前、鳥谷真琴って",
+        "\"Ah, no -- before that, back when someone named Toriya Makoto"));  // superseded drift in split ruby
+    EXPECT_TRUE(tr::is_failed_entry("桜が舞う。", "　The blossoms scatter."));  // unasked U+3000
 
+    EXPECT_FALSE(tr::is_failed_entry(
+        "「あ、いや、その前、鳥谷真琴って",
+        "\"Ah, no -- before that, back when someone named Toritani Makoto"));  // split-ruby half-quote
+    EXPECT_FALSE(tr::is_failed_entry("　桜が舞う。", "　The blossoms scatter."));
+    EXPECT_FALSE(tr::is_failed_entry("鉄鉱石を運ぶ。", "Carrying iron ore."));
+    EXPECT_FALSE(tr::is_failed_entry("丁寧な仕事だ。", "It is polite work by Yasushi."));
+    EXPECT_FALSE(tr::is_failed_entry("女性教員が来た。", "The Female Teacher arrived."));
+    EXPECT_FALSE(tr::is_failed_entry("鳥谷の絵だ。", "It is Toritani's painting."));
     EXPECT_FALSE(tr::is_failed_entry("こんにちは", "Hello"));
     EXPECT_FALSE(tr::is_failed_entry("朝が来た。", "Morning came."));
     EXPECT_FALSE(tr::is_failed_entry("OK", "OK"));
     EXPECT_FALSE(tr::is_failed_entry("bg152n", "bg152n"));
     EXPECT_FALSE(tr::is_failed_entry("", ""));
+
+    // `apply_line_result` must also reject poisoned translations before `cache.set`.
+    tr::Cache cache;
+    std::vector<std::pair<std::string, std::string>> ctx;
+    tr::apply_line_result(cache, ctx, "Naoya", "鳥谷の絵だ。", "It is Toriya's painting.");
+    tr::apply_line_result(cache, ctx, "Naoya", "こんにちは、藍。", "Hello, 藍");
+    tr::apply_line_result(cache, ctx, "Naoya", "僕は行く。", "boku will go.");
+    EXPECT_EQ(cache.size(), 0U);
+    ASSERT_EQ(ctx.size(), 3U);
+    EXPECT_EQ(ctx[0].second, "鳥谷の絵だ。");
 }
 
 // The purge takes out exactly the echoes and leaves everything else where it
@@ -1772,9 +1802,15 @@ TEST(Translate, zero_thought_strike_one_refuses_cache_at_16_line_seam_and_strike
         std::size_t cursor = 0U;
 
         vn::llm::RawHttpResponse post_json(std::string_view /*target_path*/,
-                                           std::string_view /*json_body*/,
+                                           std::string_view json_body,
                                            int /*connect_timeout_sec*/,
                                            int /*read_timeout_sec*/) override {
+            const bj::object wire = bj::parse(json_body).as_object();
+            EXPECT_EQ(wire.at("generationConfig")
+                          .as_object()
+                          .at("maxOutputTokens")
+                          .as_int64(),
+                      tr::MAX_OUTPUT_TOKENS);
             if (cursor >= responses.size()) {
                 throw std::runtime_error("unexpected extra HTTP call");
             }
@@ -1868,4 +1904,24 @@ TEST(Translate, zero_thought_strike_one_refuses_cache_at_16_line_seam_and_strike
             std::chrono::seconds::zero()),
         snt::gemini::ZeroThoughtError);
     EXPECT_EQ(rate_cache.size(), 0U);
+}
+
+TEST(Translate, build_user_prompt_renders_read_only_context_inline_without_numbering) {
+    const std::string prompt = tr::build_user_prompt(
+        {
+            {"Naoya", "「未訳の一行目」"},
+            {"[READ-ONLY CONTEXT]", "[Misuzu] JP: 「既訳の中間行」 | EN: \"Cached middle line.\""},
+            {"Naoya", "「未訳の二行目」"},
+        },
+        {{"NARRATION", "JP: 　前の文。 | EN: 　Preceding line."}});
+    const std::size_t pos1 = prompt.find("1. [Naoya] 「未訳の一行目」\n");
+    const std::size_t pos_ro = prompt.find(
+        "[READ-ONLY CONTEXT] [Misuzu] JP: 「既訳の中間行」 | EN: \"Cached middle line.\"\n");
+    const std::size_t pos2 = prompt.find("2. [Naoya] 「未訳の二行目」\n");
+    ASSERT_NE(pos1, std::string::npos);
+    ASSERT_NE(pos_ro, std::string::npos);
+    ASSERT_NE(pos2, std::string::npos);
+    EXPECT_LT(pos1, pos_ro);
+    EXPECT_LT(pos_ro, pos2);
+    EXPECT_NE(prompt.find("Output EXACTLY 2 numbered translations"), std::string::npos);
 }

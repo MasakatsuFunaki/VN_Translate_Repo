@@ -18,6 +18,7 @@
 #include "translate/glossary.h"
 #include "translate/speaker_gate.h"
 #include "translate/translate_core.h"
+#include "translator_logic.h"
 #include "vn/llm/llm_client.h"
 
 #include <boost/json.hpp>
@@ -31,14 +32,19 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <map>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
+namespace runtime_proxy = ::tr;
+
+namespace snt::ct_roundtrip {
 namespace {
 
 namespace bj = boost::json;
@@ -176,11 +182,9 @@ TEST(TranslationPipelineRoundtripCt,
     const fs::path tsv_path = temp_dir.path() / fs::u8path("translations.tsv");
 
     tr::Cache cache;
-    for (const auto& [jp_name, en_name] : tr::name_translations_ordered()) {
-        cache.set_default(jp_name, en_name);
-    }
 
     const std::string kProsePinnedJp = "「鳥谷の絵を見に来たのか」";
+    const std::string kLegacyDocDriftedJp = "「鳥谷の工房は静かだった」";
     const std::string kIndentedNarrativeJp = "　桜の花びらが静かに舞う。";
     const std::string kTabbedSystemJp = "章\t一";
     const std::string kExemptJp = "「…………」";
@@ -200,7 +204,7 @@ TEST(TranslationPipelineRoundtripCt,
             return {
                 {kLineOne,
                  tr::unescape_line_breaks(tr::strip_speaker_tags(
-                     "[Naoya] \"Did you come to see Toriya's painting?\\nStep inside.\""))},
+                     "[Naoya] \"Did you come to see Toritani's painting?\\nStep inside.\""))},
                 {kLineTwo, "The cherry petals dance quietly."},
                 {kLineThree, "Chapter\tOne"},
             };
@@ -223,6 +227,12 @@ TEST(TranslationPipelineRoundtripCt,
         bj::object dlg = MakeScriptEntry("dialogue", kProsePinnedJp, "直哉");
         dlg["translated"] = kProsePinnedJp;  // stale JSON filled from reloaded cache
         doc_strings.push_back(std::move(dlg));
+    }
+    {
+        bj::object drifted = MakeScriptEntry("dialogue", kLegacyDocDriftedJp, "直哉");
+        // Legacy document entry with superseded "Toriya's" repaired by build_tsv:
+        drifted["translated"] = "\"Toriya's studio was quiet.\"";
+        doc_strings.push_back(std::move(drifted));
     }
     {
         bj::object narr = MakeScriptEntry("narrative", kIndentedNarrativeJp);
@@ -255,7 +265,7 @@ TEST(TranslationPipelineRoundtripCt,
 
     const std::map<std::string, std::string> emitted = ReadEmittedTsvTable(tsv_path);
     EXPECT_EQ(emitted.size(),
-              tr::name_translations_ordered().size() + kExpectedExtraRuntimeRows);
+              tr::name_translations_ordered().size() + kExpectedExtraRuntimeRows + 1U);
 
     for (const auto& [jp_name, en_name] : tr::name_translations_ordered()) {
         ASSERT_EQ(emitted.count(jp_name), 1U) << jp_name;
@@ -265,6 +275,18 @@ TEST(TranslationPipelineRoundtripCt,
     ASSERT_EQ(emitted.count(kProsePinnedJp), 1U);
     EXPECT_EQ(emitted.at(kProsePinnedJp),
               "\"Did you come to see Toritani's painting?\\nStep inside.\"");
+    ASSERT_EQ(emitted.count(kLegacyDocDriftedJp), 1U);
+    EXPECT_EQ(emitted.at(kLegacyDocDriftedJp), "\"Toritani's studio was quiet.\"");
+
+    // Verify real `sakuranotoki/proxy_dll` `::tr::load_tsv_file` & `::tr::lookup`!
+    std::unordered_map<std::string, std::string> runtime_table;
+    ASSERT_EQ(runtime_proxy::load_tsv_file(tsv_path.u8string(), runtime_table),
+              emitted.size());
+    std::string runtime_hit;
+    ASSERT_TRUE(runtime_proxy::lookup(runtime_table, kProsePinnedJp, runtime_hit));
+    EXPECT_EQ(runtime_hit, "\"Did you come to see Toritani's painting?\nStep inside.\"");
+    ASSERT_TRUE(runtime_proxy::lookup(runtime_table, kIndentedNarrativeJp, runtime_hit));
+    EXPECT_EQ(runtime_hit, "　The cherry petals dance quietly.");
 
     ASSERT_EQ(emitted.count(kIndentedNarrativeJp), 1U);
     EXPECT_EQ(emitted.at(kIndentedNarrativeJp),
@@ -285,11 +307,11 @@ TEST(TranslationPipelineRoundtripCt,
         .as_array()[kStaleDialogueEntryIndex]
         .as_object()["translated"] = *reloaded_cache.get(kProsePinnedJp);
     const snt::CoverageReport cov = snt::count_coverage(doc_root, doc_path.u8string());
-    EXPECT_EQ(cov.totals.total, kExpectedDocTotalEntries);
-    EXPECT_EQ(cov.totals.translated, kExpectedDocTranslatedEntries);
+    EXPECT_EQ(cov.totals.total, kExpectedDocTotalEntries + 1);
+    EXPECT_EQ(cov.totals.translated, kExpectedDocTranslatedEntries + 1);
     EXPECT_EQ(cov.totals.identity, kExpectedDocIdentityEntries);
     EXPECT_EQ(cov.totals.exempt, kExpectedDocExemptEntries);
-    EXPECT_EQ(cov.totals.translatable(), kExpectedDocTranslatedEntries);
+    EXPECT_EQ(cov.totals.translatable(), kExpectedDocTranslatedEntries + 1);
 
     snt::write_coverage_report(cov, cov_path.u8string());
     const bj::value parsed_cov = snt::json_parse_file(cov_path.u8string());
@@ -316,22 +338,28 @@ TEST(TranslationPipelineRoundtripCt,
         std::vector<std::int64_t> scripted_thoughts;
         std::size_t call_index = 0U;
 
-        vn::llm::RawHttpResponse post_json(std::string_view /*target_path*/,
+        vn::llm::RawHttpResponse post_json(std::string_view target_path,
                                            std::string_view json_body,
                                            int /*connect_timeout_sec*/,
                                            int /*read_timeout_sec*/) override {
+            EXPECT_NE(target_path.find("gemini-4-carbon:generateContent"),
+                      std::string_view::npos);
             if (call_index >= scripted_thoughts.size()) {
                 throw std::runtime_error("unexpected HTTP transport invocation");
             }
             const std::int64_t thoughts = scripted_thoughts[call_index++];
             const bj::object req = bj::parse(json_body).as_object();
+            const bj::object& gen_cfg = req.at("generationConfig").as_object();
+            EXPECT_EQ(gen_cfg.at("maxOutputTokens").as_int64(), tr::MAX_OUTPUT_TOKENS);
+            EXPECT_EQ(gen_cfg.at("thinkingConfig").as_object().at("thinkingLevel").as_string(),
+                      "MEDIUM");
+            EXPECT_NE(bj::serialize(req.at("systemInstruction")).find("Sakura no Toki"),
+                      std::string::npos);
             const std::string prompt(
                 req.at("contents").as_array()[0].as_object()
                     .at("parts").as_array()[0].as_object()
                     .at("text").as_string());
 
-            // Count numbered lines inside <lines_to_translate> so each batch gets
-            // deterministic per-call English translations.
             std::size_t count = 0U;
             const std::size_t start = prompt.find("<lines_to_translate>\n");
             const std::size_t end = prompt.find("</lines_to_translate>");
@@ -339,10 +367,14 @@ TEST(TranslationPipelineRoundtripCt,
                 for (std::size_t p = start + std::string_view("<lines_to_translate>\n").size();
                      p < end;) {
                     const std::size_t nl = prompt.find('\n', p);
-                    if (nl == std::string::npos || nl > end) {
+                    const std::size_t lend = (nl == std::string::npos || nl > end) ? end : nl;
+                    const std::string row = snt::trim(prompt.substr(p, lend - p));
+                    if (!row.empty() && row.rfind("[READ-ONLY CONTEXT]", 0U) != 0U) {
+                        ++count;
+                    }
+                    if (nl == std::string::npos || nl >= end) {
                         break;
                     }
-                    ++count;
                     p = nl + 1U;
                 }
             }
@@ -449,11 +481,14 @@ TEST(TranslationPipelineRoundtripCt,
     }();
     EXPECT_EQ(input_after_pass1, expected_input_bytes);
 
-    // On-disk cache must preserve Batch 1 + seeded + 84 glossary names, and contain
-    // ZERO entries from Strike-1 Batch 2 or Strike-2 Batch 3.
+    // On-disk cache must preserve Batch 1 + seeded (WITHOUT seeding single-kanji
+    // homographs `藍`, `雫`, `寧`, `猫`!), and contain ZERO entries from Strike-1 or Strike-2.
     const tr::Cache flushed = tr::load_cache(cache_path.u8string());
-    EXPECT_EQ(flushed.size(),
-              tr::name_translations_ordered().size() + kPreSeededExtraCount + kLinesPerBatch);
+    EXPECT_EQ(flushed.size(), kPreSeededExtraCount + kLinesPerBatch);
+    EXPECT_FALSE(flushed.contains("藍"));
+    EXPECT_FALSE(flushed.contains("雫"));
+    EXPECT_FALSE(flushed.contains("寧"));
+    EXPECT_FALSE(flushed.contains("猫"));
     ASSERT_EQ(batch_jp[0].size(), kLinesPerBatch);
     for (const std::string& jp : batch_jp[0]) {
         EXPECT_TRUE(flushed.contains(jp)) << "Batch-1 paid line lost on abort: " << jp;
@@ -563,10 +598,12 @@ TEST(TranslationPipelineRoundtripCt,
         std::vector<std::string> captured_bodies;
         std::vector<std::string> scripted_replies;
 
-        vn::llm::RawHttpResponse post_json(std::string_view /*target_path*/,
+        vn::llm::RawHttpResponse post_json(std::string_view target_path,
                                            std::string_view json_body,
                                            int /*connect_timeout_sec*/,
                                            int /*read_timeout_sec*/) override {
+            EXPECT_NE(target_path.find("gemini-4-carbon:generateContent"),
+                      std::string_view::npos);
             const std::size_t idx = captured_bodies.size();
             captured_bodies.emplace_back(json_body.data(), json_body.size());
             if (idx >= scripted_replies.size()) {
@@ -683,3 +720,374 @@ TEST(TranslationPipelineRoundtripCt,
     cg_opt.raw_transport = nullptr;
     EXPECT_EQ(snt::cg::run_find_narrative_cg(cg_opt), kExitOk);
 }
+
+TEST(TranslationPipelineRoundtripCt,
+     ChronologicalReadOnlyContextGuardsTwoTrackBisectionAndRuntimeProxyLookup) {
+    constexpr int kHttpStatusOk = 200;
+    constexpr int kHttpStatusForbidden = 403;
+    constexpr int kExitFailure = 1;
+    constexpr std::int64_t kHealthyThoughts = 290;
+
+    const std::string prev_jp = "　弓張の丘に春の風が吹く。";
+    const std::string prev_en = "　A spring breeze blows across the hill of Yumihari.";
+    const std::string u1_jp = "「藍の絵具はまだ残っているか」";
+    const std::string mid_jp = "「ええ、美術室にあるわ」";
+    const std::string mid_en = "\"Yes, it is in the art room.\"";
+    const std::string u2_jp = "「鳥谷の筆致を思い出していた」";
+    const std::string u3_jp = "　僕は静かに頷いた。";
+    const std::string after_jp = "　窓の外で桜が揺れた。";
+
+    auto make_wire_reply = [&](std::string_view text,
+                               std::string_view finish_reason = "STOP") {
+        bj::object resp;
+        resp["candidates"] = bj::array{
+            bj::object{
+                {"content",
+                 bj::object{
+                     {"parts",
+                      bj::array{
+                          bj::object{{"thought", true},
+                                     {"text", "Resolving Sakura no Toki scene continuity..."}},
+                          bj::object{{"text", std::string(text)}},
+                      }},
+                 }},
+                {"finishReason", std::string(finish_reason)},
+            },
+        };
+        resp["usageMetadata"] = bj::object{
+            {"promptTokenCount", 420},
+            {"candidatesTokenCount", 90},
+            {"thoughtsTokenCount", kHealthyThoughts},
+        };
+        return bj::serialize(resp);
+    };
+
+    const std::string kBlockedWireReply =
+        R"json({"promptFeedback":{"blockReason":"PROHIBITED_CONTENT"},"usageMetadata":{"promptTokenCount":180,"candidatesTokenCount":0,"thoughtsTokenCount":0}})json";
+
+    struct CapturedWireCall {
+        std::string target_path;
+        std::string system_text;
+        std::string user_prompt;
+        std::int64_t max_output_tokens = 0;
+        std::string thinking_level;
+    };
+
+    // Content-dispatching outer HTTP spy: inspects EVERY inbound `wire_request`
+    // and dispatches responses strictly by `<lines_to_translate>` / `<previous_context>`
+    // payload content rather than blind call-index counters.
+    class ContentDispatchingWireTransport final : public vn::llm::IRawHttpTransport {
+    public:
+        enum class Mode {
+            PoisonedPass,
+            RecoveryAndBisectionPass,
+            AuthErrorStormPass,
+        };
+
+        explicit ContentDispatchingWireTransport(
+            Mode m,
+            const std::function<std::string(std::string_view, std::string_view)>& reply_builder,
+            const std::string& blocked_json,
+            const std::string& u1,
+            const std::string& u2,
+            const std::string& u3,
+            const std::string& after)
+            : mode(m),
+              make_reply(reply_builder),
+              blocked_reply(blocked_json),
+              u1_key(u1),
+              u2_key(u2),
+              u3_key(u3),
+              after_key(after) {}
+
+        Mode mode;
+        const std::function<std::string(std::string_view, std::string_view)>& make_reply;
+        const std::string& blocked_reply;
+        const std::string& u1_key;
+        const std::string& u2_key;
+        const std::string& u3_key;
+        const std::string& after_key;
+        std::vector<CapturedWireCall> calls;
+
+        vn::llm::RawHttpResponse post_json(std::string_view target_path,
+                                           std::string_view wire_request,
+                                           int /*connect_timeout_sec*/,
+                                           int /*read_timeout_sec*/) override {
+            EXPECT_NE(target_path.find("gemini-4-carbon:generateContent"),
+                      std::string_view::npos);
+            const bj::object wire = bj::parse(wire_request).as_object();
+            const bj::object& gen_cfg = wire.at("generationConfig").as_object();
+            const std::int64_t max_tok = gen_cfg.at("maxOutputTokens").as_int64();
+            const std::string think_lvl(
+                gen_cfg.at("thinkingConfig").as_object().at("thinkingLevel").as_string());
+            const std::string sys_txt = bj::serialize(wire.at("systemInstruction"));
+            const std::string prompt(wire.at("contents")
+                                         .as_array()[0]
+                                         .as_object()
+                                         .at("parts")
+                                         .as_array()[0]
+                                         .as_object()
+                                         .at("text")
+                                         .as_string());
+
+            EXPECT_EQ(max_tok, tr::MAX_OUTPUT_TOKENS);
+            EXPECT_EQ(think_lvl, "MEDIUM");
+            EXPECT_FALSE(sys_txt.empty());
+            EXPECT_NE(prompt.find("<lines_to_translate>\n"), std::string::npos);
+
+            calls.push_back(CapturedWireCall{
+                std::string(target_path),
+                sys_txt,
+                prompt,
+                max_tok,
+                think_lvl,
+            });
+
+            if (mode == Mode::AuthErrorStormPass) {
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusForbidden,
+                    R"({"error":{"code":403,"status":"PERMISSION_DENIED","message":"Revoked key"}})"};
+            }
+
+            const std::size_t lt_open = prompt.find("<lines_to_translate>\n");
+            const std::size_t lt_close = prompt.find("</lines_to_translate>");
+            const std::string lt_block =
+                (lt_open != std::string::npos && lt_close != std::string::npos && lt_close > lt_open)
+                    ? prompt.substr(lt_open, lt_close - lt_open)
+                    : std::string{};
+            const bool has_prev_ctx = prompt.find("</previous_context>") != std::string::npos;
+            const bool has_u1 = lt_block.find(u1_key) != std::string::npos;
+            const bool has_u2 = lt_block.find(u2_key) != std::string::npos;
+            const bool has_u3 = lt_block.find(u3_key) != std::string::npos;
+            const bool has_after = lt_block.find(after_key) != std::string::npos;
+
+            if (mode == Mode::PoisonedPass) {
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusOk,
+                    make_reply("1. \"Hello, 藍, is the paint left?\"\n"
+                               "2. \"I remembered Toriya's brushwork.\"\n"
+                               "3. 　boku nodded quietly.\n",
+                               "STOP")};
+            }
+
+            // RecoveryAndBisectionPass: dispatch purely by requested slice & context!
+            if (has_u1 && has_u2 && has_u3) {
+                return vn::llm::RawHttpResponse{kHttpStatusOk, blocked_reply};
+            }
+            if (has_u1 && !has_u2) {
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusOk,
+                    make_reply("1. \"Is there still any indigo pigment left?\"\n", "STOP")};
+            }
+            if (has_u2 && has_u3) {
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusOk,
+                    make_reply("1. \"I was remembering Toritani's brushwork.\"\n"
+                               "2. 　I quietly nod",
+                               "MAX_TOKENS")};
+            }
+            if (has_u3 && !has_u2) {
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusOk,
+                    make_reply("1. 　I nodded quietly.\n", "STOP")};
+            }
+            if (has_after) {
+                if (has_prev_ctx) {
+                    return vn::llm::RawHttpResponse{kHttpStatusOk, blocked_reply};
+                }
+                return vn::llm::RawHttpResponse{
+                    kHttpStatusOk,
+                    make_reply("1. 　Cherry blossoms swayed outside the window.\n", "STOP")};
+            }
+            throw std::runtime_error("unexpected <lines_to_translate> slice in ContentDispatchingWireTransport");
+        }
+    };
+
+    const ScopedTempDir temp_dir(kUnicodeTempPrefix);
+    const fs::path input_path = temp_dir.path() / fs::u8path("extracted_text.json");
+    const fs::path cache_path = temp_dir.path() / fs::u8path("translation_cache_gemini.json");
+    const fs::path output_path = temp_dir.path() / fs::u8path("translated_text.json");
+    const fs::path tsv_path = temp_dir.path() / fs::u8path("translations.tsv");
+
+    bj::array scene_strings;
+    scene_strings.push_back(MakeScriptEntry("narrative", prev_jp));
+    scene_strings.push_back(MakeScriptEntry("dialogue", u1_jp, "直哉"));
+    scene_strings.push_back(MakeScriptEntry("dialogue", mid_jp, "心鈴"));
+    scene_strings.push_back(MakeScriptEntry("dialogue", u2_jp, "直哉"));
+    scene_strings.push_back(MakeScriptEntry("narrative", u3_jp));
+    scene_strings.push_back(MakeScriptEntry("narrative", after_jp));
+
+    const std::string kRosterCachedJp = "「おはようございます」";
+    const std::string kRosterCachedEn = "\"Good morning to you.\"";
+    bj::array roster_strings;
+    for (const auto& [jp_speaker, en_speaker] : tr::name_translations_ordered()) {
+        (void)en_speaker;
+        roster_strings.push_back(MakeScriptEntry("name", jp_speaker));
+        roster_strings.push_back(
+            MakeScriptEntry("dialogue", kRosterCachedJp, jp_speaker.c_str()));
+    }
+    for (std::size_t i = 0; i < tr::DOSSIER_LINE_THRESHOLD; ++i) {
+        roster_strings.push_back(MakeScriptEntry("dialogue", kRosterCachedJp, "直哉"));
+    }
+
+    bj::object extracted_root;
+    extracted_root["script\\00_sparse.ast"] = bj::object{
+        {"jp_strings", static_cast<std::int64_t>(scene_strings.size())},
+        {"strings", std::move(scene_strings)},
+    };
+    extracted_root["script\\01_roster.ast"] = bj::object{
+        {"jp_strings", static_cast<std::int64_t>(roster_strings.size())},
+        {"strings", std::move(roster_strings)},
+    };
+    snt::write_file_text(input_path.u8string(), snt::json_pretty(bj::value(extracted_root), 2));
+
+    tr::Cache pre_cache;
+    pre_cache.set(kRosterCachedJp, kRosterCachedEn);
+    pre_cache.set(prev_jp, prev_en);
+    pre_cache.set(mid_jp, mid_en);
+    tr::save_cache(pre_cache, cache_path.u8string());
+
+    // Pass 1 (`test_mode = true, num_batches = 1, batch_size = 3`):
+    // Window covers `[u1_jp, mid_jp (READ-ONLY), u2_jp, u3_jp]` with `after_jp` in `<context_after>`.
+    // Poisoned candidates ("Hello, 藍", superseded "Toriya", romaji "boku") are rejected before `cache.set`!
+    std::function<std::string(std::string_view, std::string_view)> reply_fn = make_wire_reply;
+    ContentDispatchingWireTransport pass1_transport(
+        ContentDispatchingWireTransport::Mode::PoisonedPass,
+        reply_fn, kBlockedWireReply, u1_jp, u2_jp, u3_jp, after_jp);
+
+    tr::TranslateOptions opt;
+    opt.batch_size = 3;
+    opt.test_mode = true;
+    opt.num_batches = 1;
+    opt.input_file = input_path.u8string();
+    opt.cache_file = cache_path.u8string();
+    opt.output_file = output_path.u8string();
+    opt.tsv_file = tsv_path.u8string();
+    opt.raw_transport = &pass1_transport;
+
+    ASSERT_EQ(tr::translate_all(opt), kExitOk);
+    ASSERT_FALSE(pass1_transport.calls.empty());
+    ASSERT_TRUE(fs::exists(tsv_path));
+    {
+        std::unordered_map<std::string, std::string> pass1_table;
+        ASSERT_NE(runtime_proxy::load_tsv_file(tsv_path.u8string(), pass1_table), SIZE_MAX);
+        std::string check_en;
+        EXPECT_TRUE(runtime_proxy::lookup(pass1_table, mid_jp, check_en));
+        EXPECT_FALSE(runtime_proxy::lookup(pass1_table, u1_jp, check_en));
+        EXPECT_FALSE(runtime_proxy::lookup(pass1_table, u2_jp, check_en));
+        EXPECT_FALSE(runtime_proxy::lookup(pass1_table, u3_jp, check_en));
+        EXPECT_FALSE(runtime_proxy::lookup(pass1_table, after_jp, check_en));
+    }
+
+    for (const CapturedWireCall& call : pass1_transport.calls) {
+        const std::string& prompt = call.user_prompt;
+        const std::size_t prev_end = prompt.find("</previous_context>");
+        ASSERT_NE(prev_end, std::string::npos);
+        const std::string prev_section = prompt.substr(0U, prev_end);
+        EXPECT_NE(prev_section.find("[NARRATION] JP: " + prev_jp + " | EN: " + prev_en),
+                  std::string::npos);
+        EXPECT_EQ(prev_section.find(mid_jp), std::string::npos)
+            << "chronological inversion regressed: mid-batch cached line leaked into <previous_context>";
+
+        const std::size_t pos_u1 = prompt.find("1. [Naoya] " + u1_jp);
+        const std::size_t pos_ro = prompt.find(
+            "[READ-ONLY CONTEXT] [Misuzu] JP: " + mid_jp + " | EN: " + mid_en);
+        const std::size_t pos_u2 = prompt.find("2. [Naoya] " + u2_jp);
+        const std::size_t pos_u3 = prompt.find("3. [NARRATION] " + u3_jp);
+        const std::size_t pos_after = prompt.find("<context_after>\n[NARRATION] " + after_jp);
+        ASSERT_NE(pos_u1, std::string::npos);
+        ASSERT_NE(pos_ro, std::string::npos);
+        ASSERT_NE(pos_u2, std::string::npos);
+        ASSERT_NE(pos_u3, std::string::npos);
+        ASSERT_NE(pos_after, std::string::npos);
+        EXPECT_LT(pos_u1, pos_ro);
+        EXPECT_LT(pos_ro, pos_u2);
+        EXPECT_LT(pos_u2, pos_u3);
+        EXPECT_LT(pos_u3, pos_after);
+    }
+
+    const tr::Cache cache_after_pass1 = tr::load_cache(cache_path.u8string());
+    EXPECT_FALSE(cache_after_pass1.contains(u1_jp));
+    EXPECT_FALSE(cache_after_pass1.contains(u2_jp));
+    EXPECT_FALSE(cache_after_pass1.contains(u3_jp));
+    EXPECT_FALSE(cache_after_pass1.contains("藍"));
+
+    // Pass 2: Exercise Track A (`PROHIBITED_CONTENT` refusal bisection + `{}` leaf isolation)
+    // and Track B (`MAX_TOKENS` tail continuation retaining full `system_prompt` + `<previous_context>`),
+    // dispatched strictly by inbound request content!
+    opt.test_mode = false;
+    ContentDispatchingWireTransport pass2_transport(
+        ContentDispatchingWireTransport::Mode::RecoveryAndBisectionPass,
+        reply_fn, kBlockedWireReply, u1_jp, u2_jp, u3_jp, after_jp);
+    opt.raw_transport = &pass2_transport;
+
+    ASSERT_EQ(tr::translate_all(opt), kExitOk);
+    ASSERT_FALSE(pass2_transport.calls.empty());
+
+    bool saw_track_b_continuation = false;
+    bool saw_leaf_isolation = false;
+    for (const CapturedWireCall& call : pass2_transport.calls) {
+        const std::size_t lt_open = call.user_prompt.find("<lines_to_translate>\n");
+        const std::size_t lt_close = call.user_prompt.find("</lines_to_translate>");
+        ASSERT_NE(lt_open, std::string::npos);
+        ASSERT_NE(lt_close, std::string::npos);
+        const std::string lt_block = call.user_prompt.substr(lt_open, lt_close - lt_open);
+        if (lt_block.find(u3_jp) != std::string::npos &&
+            lt_block.find(u2_jp) == std::string::npos) {
+            saw_track_b_continuation = true;
+            EXPECT_NE(call.system_text.find("Sakura no Toki"), std::string::npos);
+            EXPECT_NE(call.user_prompt.find("</previous_context>"), std::string::npos);
+            EXPECT_NE(call.user_prompt.find("remembering Toritani's brushwork"), std::string::npos);
+        }
+        if (lt_block.find(after_jp) != std::string::npos &&
+            call.user_prompt.find("</previous_context>") == std::string::npos) {
+            saw_leaf_isolation = true;
+            EXPECT_NE(call.system_text.find("<character_names>"), std::string::npos);
+            EXPECT_EQ(call.user_prompt.find("</context_after>"), std::string::npos);
+        }
+    }
+    EXPECT_TRUE(saw_track_b_continuation);
+    EXPECT_TRUE(saw_leaf_isolation);
+
+    // Verify end-to-end runtime table via real `sakuranotoki/proxy_dll` `::tr::load_tsv_file` & `::tr::lookup`!
+    std::unordered_map<std::string, std::string> proxy_table;
+    ASSERT_NE(runtime_proxy::load_tsv_file(tsv_path.u8string(), proxy_table), SIZE_MAX);
+    std::string out_en;
+    ASSERT_TRUE(runtime_proxy::lookup(proxy_table, u1_jp, out_en));
+    EXPECT_EQ(out_en, "\"Is there still any indigo pigment left?\"");
+    ASSERT_TRUE(runtime_proxy::lookup(proxy_table, u2_jp, out_en));
+    EXPECT_EQ(out_en, "\"I was remembering Toritani's brushwork.\"");
+    ASSERT_TRUE(runtime_proxy::lookup(proxy_table, u3_jp, out_en));
+    EXPECT_EQ(out_en, "　I nodded quietly.");
+    ASSERT_TRUE(runtime_proxy::lookup(proxy_table, after_jp, out_en));
+    EXPECT_EQ(out_en, "　Cherry blossoms swayed outside the window.");
+    ASSERT_TRUE(runtime_proxy::lookup(proxy_table, "藍", out_en));
+    EXPECT_EQ(out_en, "Ai");
+
+    // Pass 3: Sustained 403 error storm on 4 new uncached batches must trip the
+    // consecutive-API-error circuit breaker, exit non-zero, and leave the previously
+    // built `translations.tsv` byte-for-byte intact!
+    const snt::Bytes good_tsv_bytes = snt::read_file(tsv_path.u8string());
+    bj::array storm_strings;
+    for (int i = 0; i < 4; ++i) {
+        storm_strings.push_back(
+            MakeScriptEntry("narrative", "　嵐の未訳行その" + std::to_string(i + 1) + "。"));
+    }
+    extracted_root["script\\02_storm.ast"] = bj::object{
+        {"jp_strings", static_cast<std::int64_t>(storm_strings.size())},
+        {"strings", std::move(storm_strings)},
+    };
+    snt::write_file_text(input_path.u8string(), snt::json_pretty(bj::value(extracted_root), 2));
+
+    ContentDispatchingWireTransport storm_transport(
+        ContentDispatchingWireTransport::Mode::AuthErrorStormPass,
+        reply_fn, kBlockedWireReply, u1_jp, u2_jp, u3_jp, after_jp);
+    opt.batch_size = 1;
+    opt.raw_transport = &storm_transport;
+    EXPECT_EQ(tr::translate_all(opt), kExitFailure);
+    EXPECT_LT(storm_transport.calls.size(), 4U)
+        << "circuit breaker must halt before attempting the 4th consecutive failing batch";
+    EXPECT_EQ(snt::read_file(tsv_path.u8string()), good_tsv_bytes);
+}
+
+}  // namespace snt::ct_roundtrip
