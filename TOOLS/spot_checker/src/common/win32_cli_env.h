@@ -56,4 +56,22 @@ std::string resolve_game_dir(std::string_view game_dir_opt,
                              std::string_view game_name_opt,
                              const std::filesystem::path& repo_root);
 
+// Resolves a UTF-8 CLI path argument (`raw_path`), supporting both absolute
+// and relative paths consistently across working directories:
+// - Empty or ASCII-whitespace-only `raw_path` returns an empty path.
+// - Leading/trailing ASCII whitespace is trimmed before path conversion.
+// - If `raw_path` is absolute: returns `weakly_canonical` (falling back to
+//   `lexically_normal` if canonicalization fails).
+// - If `raw_path` is relative:
+//     1. Checks `effective_cwd / rel` first (using `current_path()` when `cwd`
+//        is empty); if it exists, returns its canonical/normalized path.
+//     2. Else if `repo_root` is non-empty and `repo_root / rel` exists,
+//        returns its canonical/normalized path.
+//     3. Otherwise returns `(effective_cwd / rel)` normalized.
+// Trailing non-root directory separators are stripped for deterministic output.
+std::filesystem::path resolve_cli_path(
+    std::string_view raw_path,
+    const std::filesystem::path& cwd = {},
+    const std::filesystem::path& repo_root = {});
+
 }  // namespace spot_checker

@@ -28,6 +28,7 @@ namespace fs = std::filesystem;
 
 constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
 constexpr std::string_view kScriptOutputDir = "script_output";
+constexpr std::string_view kExtractedJsonFile = "extracted_text.json";
 constexpr std::string_view kTranslatedJsonFile = "translated_text.json";
 constexpr std::string_view kTonePrimaryFile = "TONE_OF_NOVEL.md";
 constexpr std::string_view kToneFallbackFile = "TONE.md";
@@ -36,6 +37,8 @@ constexpr std::string_view kJsonSuffix = ".json";
 
 constexpr unsigned char kMinPrintableByte = 0x20U;
 constexpr unsigned char kAsciiLimitByte = 0x80U;
+constexpr char32_t kIdeographicSpaceCp = 0x3000U;
+constexpr char32_t kBomCp = 0xFEFFU;
 constexpr char32_t kPuaFirst = 0xE000U;
 constexpr char32_t kPuaLast = 0xF8FFU;
 constexpr char32_t kHalfwidthCjkPunctFirst = 0xFF61U;
@@ -202,6 +205,50 @@ bool is_excluded_entry_type(std::string_view type) noexcept {
            type == "label" || type == "name" || type == "NAME";
 }
 
+bool has_markup_or_jp_prose_punctuation(std::string_view text) noexcept {
+    if (text.find('<') != std::string_view::npos ||
+        text.find('>') != std::string_view::npos) {
+        return true;
+    }
+    std::size_t idx = 0;
+    while (idx < text.size()) {
+        const char32_t cp = utf8_next(text, idx);
+        if (cp == U'「' || cp == U'」' || cp == U'『' || cp == U'』' ||
+            cp == U'（' || cp == U'）' || cp == U'。' || cp == U'、' ||
+            cp == U'！' || cp == U'？' || cp == U'…' || cp == U'―' ||
+            cp == U'—') {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_untranslated_asset_or_blank(std::string_view jp_text) {
+    const std::string trimmed = trim_unicode(jp_text);
+    if (trimmed.empty()) {
+        return true;
+    }
+    std::size_t idx = 0;
+    while (idx < trimmed.size()) {
+        const char32_t cp = utf8_next(trimmed, idx);
+        if (cp == U' ' || cp == U'\t' || cp == U'\r' || cp == U'\n' ||
+            cp == kIdeographicSpaceCp || cp == kBomCp) {
+            return false;
+        }
+    }
+    if (trimmed.front() == '_') {
+        return true;
+    }
+    if (has_markup_or_jp_prose_punctuation(trimmed)) {
+        return false;
+    }
+    if (trimmed.find('/') != std::string::npos) {
+        return true;
+    }
+    return trimmed.find('@') != std::string::npos &&
+           trimmed.find('_') != std::string::npos;
+}
+
 bool is_standalone_speaker_tag(std::string_view jp,
                                std::string_view en) noexcept {
     if (has_binary_or_pua_noise(jp) || has_binary_or_pua_noise(en)) {
@@ -232,9 +279,12 @@ bool is_standalone_speaker_tag(std::string_view jp,
         cand.find("、") != std::string::npos) {
         return false;
     }
+    if (cand.front() == '-' || cand.find("--") != std::string_view::npos) {
+        return false;
+    }
     for (const char ch : cand) {
         if (ch == '"' || ch == '\'' || ch == '.' || ch == ',' || ch == ';' ||
-            ch == ':' || ch == '!' || ch == '[' || ch == '-') {
+            ch == ':' || ch == '!' || ch == '[') {
             return false;
         }
     }
@@ -275,9 +325,11 @@ std::string extract_crlf_dialogue_speaker(std::string_view text) {
         prefix.rfind("　", 0) == 0 || prefix.rfind("（", 0) == 0) {
         return {};
     }
+    const bool allow_h_parens = has_speaker_h_tag_suffix(prefix);
     for (const char ch : prefix) {
         if (ch == '"' || ch == '\'' || ch == '.' || ch == ',' || ch == ';' ||
-            ch == ':' || ch == '!' || ch == '?' || ch == '[' || ch == '(') {
+            ch == ':' || ch == '!' || ch == '?' || ch == '[' ||
+            (ch == '(' && !allow_h_parens)) {
             return {};
         }
     }
@@ -545,10 +597,14 @@ ScriptRepository::ScriptRepository(IFileStore& store, ICryptSync& crypt) noexcep
     : store_(store), crypt_(crypt) {}
 
 Result<LoadedCorpus> ScriptRepository::parse_corpus_memory(
-    std::string_view translated_json_utf8,
-    std::string_view tone_markdown_utf8) {
-    const JsonFormatStyle style = detect_json_format_style(translated_json_utf8);
-    const std::string_view body = strip_utf8_bom(translated_json_utf8);
+    std::string_view corpus_json_utf8,
+    std::string_view tone_markdown_utf8,
+    bool allow_untranslated) {
+    const JsonFormatStyle style = detect_json_format_style(corpus_json_utf8);
+    const std::string_view body = strip_utf8_bom(corpus_json_utf8);
+
+    const std::string_view source_label =
+        allow_untranslated ? "corpus JSON" : "translated_text.json";
 
     boost::system::error_code ec;
     const bj::value root =
@@ -556,12 +612,13 @@ Result<LoadedCorpus> ScriptRepository::parse_corpus_memory(
     if (ec) {
         return Result<LoadedCorpus>::failure(
             ErrorCode::CorruptJson,
-            "invalid JSON in translated_text.json: " + ec.message());
+            "invalid JSON in " + std::string(source_label) + ": " +
+                ec.message());
     }
     if (!root.is_object()) {
         return Result<LoadedCorpus>::failure(
             ErrorCode::CorruptJson,
-            "translated_text.json root must be a JSON object");
+            std::string(source_label) + " root must be a JSON object");
     }
 
     LoadedCorpus corpus;
@@ -641,12 +698,19 @@ Result<LoadedCorpus> ScriptRepository::parse_corpus_memory(
                 hj != nullptr && hj->is_bool() && !hj->as_bool()) {
                 continue;
             }
-            if (!has_japanese(jp_text) || en_text.empty()) {
+            if (!has_japanese(jp_text) ||
+                (!allow_untranslated && en_text.empty())) {
                 continue;
             }
-            if (has_binary_or_pua_noise(jp_text) ||
-                (jp_text == en_text &&
-                 is_engine_asset_or_command_token(jp_text, en_text))) {
+            if (has_binary_or_pua_noise(jp_text)) {
+                continue;
+            }
+            if (en_text.empty()) {
+                if (is_untranslated_asset_or_blank(jp_text)) {
+                    continue;
+                }
+            } else if (jp_text == en_text &&
+                       is_engine_asset_or_command_token(jp_text, en_text)) {
                 continue;
             }
 
@@ -853,27 +917,41 @@ Result<std::string> ScriptRepository::apply_improvements_memory(
 }
 
 Result<LoadedCorpus> ScriptRepository::load_from_game_dir(
-    const std::filesystem::path& game_root) const {
+    const std::filesystem::path& game_root,
+    const CorpusLoadOptions& options) const {
     if (game_root.empty()) {
         return Result<LoadedCorpus>::failure(
             ErrorCode::InvalidArgument, "game_root path is empty");
     }
 
-    const Status dec_status = crypt_.decrypt_if_needed(game_root);
-    if (!dec_status.is_ok()) {
-        return Result<LoadedCorpus>::failure(dec_status);
+    const fs::path script_out_dir = game_root / kScriptOutputDir;
+    const fs::path extracted_path = script_out_dir / kExtractedJsonFile;
+    const fs::path translated_path = script_out_dir / kTranslatedJsonFile;
+
+    fs::path corpus_path;
+    if (options.prefer_extracted_json && store_.exists(extracted_path)) {
+        corpus_path = extracted_path;
+    } else {
+        const Status dec_status = crypt_.decrypt_if_needed(game_root);
+        if (!dec_status.is_ok()) {
+            return Result<LoadedCorpus>::failure(dec_status);
+        }
+        if (store_.exists(translated_path)) {
+            corpus_path = translated_path;
+        } else if (options.allow_untranslated && store_.exists(extracted_path)) {
+            corpus_path = extracted_path;
+        } else {
+            const std::string err_msg =
+                options.prefer_extracted_json
+                    ? ("neither extracted_text.json nor translated_text.json found under " +
+                       path_to_utf8(script_out_dir))
+                    : ("translated_text.json not found at " +
+                       path_to_utf8(translated_path));
+            return Result<LoadedCorpus>::failure(ErrorCode::IoError, err_msg);
+        }
     }
 
-    const fs::path translated_path =
-        game_root / kScriptOutputDir / kTranslatedJsonFile;
-    if (!store_.exists(translated_path)) {
-        return Result<LoadedCorpus>::failure(
-            ErrorCode::IoError,
-            "translated_text.json not found at " +
-                path_to_utf8(translated_path));
-    }
-
-    const auto json_res = store_.read_text(translated_path);
+    const auto json_res = store_.read_text(corpus_path);
     if (!json_res.is_ok()) {
         return Result<LoadedCorpus>::failure(json_res.status());
     }
@@ -895,7 +973,13 @@ Result<LoadedCorpus> ScriptRepository::load_from_game_dir(
         tone_md = tone_res.value();
     }
 
-    return parse_corpus_memory(json_res.value(), tone_md);
+    Result<LoadedCorpus> parsed = parse_corpus_memory(
+        json_res.value(), tone_md, options.allow_untranslated);
+    if (!parsed.is_ok()) {
+        return parsed;
+    }
+    parsed.value().source_path = path_to_utf8(corpus_path);
+    return parsed;
 }
 
 Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(

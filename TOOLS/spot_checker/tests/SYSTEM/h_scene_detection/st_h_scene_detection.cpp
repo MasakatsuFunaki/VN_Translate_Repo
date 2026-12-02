@@ -1058,5 +1058,188 @@ TEST(HSceneDetectionSystemTest,
     EXPECT_FALSE(has_any_tmp_files(game_dir));
 }
 
+TEST(HSceneDetectionSystemTest,
+     DumpHScenesOfflineOnUntranslatedMultiSchemaAndTranslatedFallbackProducesValidJson) {
+    const auto exe = locate_installed_spot_check_exe();
+    ASSERT_TRUE(std::filesystem::is_regular_file(exe))
+        << "Missing staged packaged binary at: " << wide_to_utf8(exe.wstring());
+
+    const std::vector<std::pair<std::string, std::string>> env_sentinel{
+        {"GEMINI_API_KEY", "offline_sentinel_tripwire_key"}};
+
+    // 1. Untranslated sandbox with ONLY `script_output/extracted_text.json`
+    //    combining `{lines:[{content}]}`, `{strings:[{text}]}`, and direct array
+    //    `[{jp}]` schemas + asset noise + pre-existing stale/unrelated files.
+    TempSandbox sandbox("st_dump_h_scenes_offline");
+    const auto raw_game_dir = sandbox.path() / "RawUntranslatedNovel";
+    std::ostringstream raw_json;
+    raw_json << "{\n"
+             << "  \"script_lines.hcb\": {\n"
+             << "    \"lines\": [\n"
+             << "      {\"idx\": 0, \"type\": \"STRING\", \"content\": \"KURO_h01a1\"},\n"
+             << "      {\"idx\": 1, \"type\": \"NAME\", \"content\": \"蒼井 遥\"},\n";
+    for (std::size_t i = 0; i < 6U; ++i) {
+        raw_json << "      {\"idx\": " << (2U + i)
+                 << ", \"type\": \"MESSAGE\", \"content\": "
+                 << json_escape(kCleanBaselinePool[i].jp) << "},\n";
+    }
+    for (std::size_t i = 0; i < 20U; ++i) {
+        raw_json << "      {\"idx\": " << (8U + i)
+                 << ", \"type\": \"MESSAGE\", \"content\": "
+                 << json_escape(kPureVocalErogePool[i % kPureVocalErogePool.size()].jp)
+                 << "},\n";
+    }
+    for (std::size_t i = 0; i < 3U; ++i) {
+        raw_json << "      {\"idx\": " << (28U + i)
+                 << ", \"type\": \"MESSAGE\", \"content\": "
+                 << json_escape(kCleanBaselinePool[6U + i].jp) << "}"
+                 << (i + 1U < 3U ? "," : "") << "\n";
+    }
+    raw_json << "    ]\n  },\n"
+             << "  \"script_strings.ks\": {\n"
+             << "    \"strings\": [\n"
+             << "      {\"type\": \"dialogue\", \"text\": \"無視\", \"has_jp\": false},\n";
+    for (std::size_t i = 0; i < 18U; ++i) {
+        raw_json << "      {\"type\": \"dialogue\", \"speaker\": \"蒼井 遥\", \"text\": "
+                 << json_escape(kInterleavedLiteraryErogePool[
+                        i % kInterleavedLiteraryErogePool.size()].jp)
+                 << "}" << (i + 1U < 18U ? "," : "") << "\n";
+    }
+    raw_json << "    ]\n  },\n"
+             << "  \"script_clean_direct\": [\n"
+             << "    {\"jp\": " << json_escape(kCleanBaselinePool[0].jp) << "},\n"
+             << "    {\"jp\": " << json_escape(kCleanBaselinePool[1].jp) << "}\n"
+             << "  ]\n}\n";
+
+    const std::string extracted_bytes = raw_json.str();
+    const auto extracted_path = sandbox.write_bytes(
+        "RawUntranslatedNovel/script_output/extracted_text.json",
+        extracted_bytes);
+    const auto stale_path = sandbox.write_bytes(
+        "RawUntranslatedNovel/script_output/h_scenes/h_scene_999_stale_0-10.json",
+        "{\"stale\":true}\n");
+    const auto unrelated_path = sandbox.write_bytes(
+        "RawUntranslatedNovel/script_output/h_scenes/keep.txt",
+        "do not remove\n");
+
+    // 1a. Default output dir (`<game_dir>/script_output/h_scenes/`) via `--game-dir`.
+    const auto run_default = run_process_utf8(
+        exe,
+        {"--game-dir", wide_to_utf8(raw_game_dir.wstring()), "--dump-h-scenes"},
+        sandbox.path(),
+        kCliTimeoutMs,
+        env_sentinel);
+    ASSERT_FALSE(run_default.launch_failed) << run_default.launch_error;
+    ASSERT_FALSE(run_default.timed_out);
+    EXPECT_EQ(run_default.exit_code, 0) << "stderr: " << run_default.stderr_text;
+    EXPECT_TRUE(run_default.stderr_text.empty()) << run_default.stderr_text;
+    EXPECT_NE(run_default.stdout_text.find("h_scene_001_"), std::string::npos);
+
+    EXPECT_EQ(TempSandbox::read_bytes(extracted_path), extracted_bytes);
+    EXPECT_FALSE(std::filesystem::exists(
+        raw_game_dir / "script_output" / "translated_text.json"));
+    EXPECT_FALSE(std::filesystem::exists(stale_path));
+    EXPECT_EQ(TempSandbox::read_bytes(unrelated_path), "do not remove\n");
+    EXPECT_FALSE(has_any_tmp_files(raw_game_dir));
+
+    const auto default_h_dir = raw_game_dir / "script_output" / "h_scenes";
+    const auto index_path = default_h_dir / "index.json";
+    ASSERT_TRUE(std::filesystem::is_regular_file(index_path));
+    const auto idx_obj =
+        boost::json::parse(TempSandbox::read_bytes(index_path)).as_object();
+    EXPECT_EQ(idx_obj.at("h_scene_interval_count").to_number<std::size_t>(), 2U);
+    EXPECT_EQ(idx_obj.at("context_lines").to_number<std::size_t>(), 5U);
+    const auto& ivs = idx_obj.at("intervals").as_array();
+    ASSERT_EQ(ivs.size(), 2U);
+
+    for (const auto& iv_val : ivs) {
+        const auto& iv = iv_val.as_object();
+        const std::string fname(iv.at("filename").as_string());
+        const auto iv_file = default_h_dir / std::filesystem::path(utf8_to_wide(fname));
+        ASSERT_TRUE(std::filesystem::is_regular_file(iv_file)) << fname;
+        const auto parsed =
+            boost::json::parse(TempSandbox::read_bytes(iv_file)).as_object();
+        const auto& lines = parsed.at("lines").as_array();
+        ASSERT_EQ(lines.size(), iv.at("line_count").to_number<std::size_t>());
+        EXPECT_EQ(lines[0].as_object().if_contains("en"), nullptr);
+    }
+
+    // Check script-boundary context clamping on interval #1 (`context_before` = 5, `context_after` = 3).
+    const auto iv1_file =
+        default_h_dir /
+        std::filesystem::path(
+            utf8_to_wide(std::string(ivs[0].as_object().at("filename").as_string())));
+    const auto iv1_doc =
+        boost::json::parse(TempSandbox::read_bytes(iv1_file)).as_object();
+    EXPECT_EQ(iv1_doc.at("context_before").as_array().size(), 5U);
+    EXPECT_EQ(iv1_doc.at("context_after").as_array().size(), 3U);
+
+    // 1b. `--game <GameName> --dump-h-scenes --out <external_dir>` writes strictly
+    //     outside `<game_dir>`.
+    const auto custom_out = sandbox.path() / "custom_dump_out";
+    const auto run_custom = run_process_utf8(
+        exe,
+        {"--game", "RawUntranslatedNovel", "--dump-h-scenes", "--out",
+         wide_to_utf8(custom_out.wstring())},
+        sandbox.path(),
+        kCliTimeoutMs,
+        env_sentinel);
+    ASSERT_FALSE(run_custom.launch_failed) << run_custom.launch_error;
+    ASSERT_FALSE(run_custom.timed_out);
+    EXPECT_EQ(run_custom.exit_code, 0) << "stderr: " << run_custom.stderr_text;
+    EXPECT_TRUE(run_custom.stderr_text.empty()) << run_custom.stderr_text;
+    ASSERT_TRUE(std::filesystem::is_regular_file(custom_out / "index.json"));
+
+    // 2. Translated fallback sandbox with ONLY `script_output/translated_text.json`
+    //    (`{"scripts": {...}}` wrapper, NO `extracted_text.json`) + external `--out`:
+    //    0 writes inside `<game_dir>` and `"en"` preserved in dumped interval JSON.
+    const auto tr_game_dir = sandbox.path() / "TranslatedOnlyNovel";
+    std::ostringstream tr_json;
+    tr_json << "{\"scripts\": {\"fallback_scene.ks\": [\n";
+    for (std::size_t i = 0; i < 20U; ++i) {
+        const auto& row = kPureVocalErogePool[i % kPureVocalErogePool.size()];
+        tr_json << "  {\"jp\": " << json_escape(row.jp)
+                << ", \"en\": " << json_escape(row.en) << "}"
+                << (i + 1U < 20U ? "," : "") << "\n";
+    }
+    tr_json << "]}}\n";
+    const std::string tr_bytes = tr_json.str();
+    const auto tr_path = sandbox.write_bytes(
+        "TranslatedOnlyNovel/script_output/translated_text.json", tr_bytes);
+    const auto tr_out = sandbox.path() / "translated_dump_out";
+
+    const auto run_fallback = run_process_utf8(
+        exe,
+        {"--game-dir", wide_to_utf8(tr_game_dir.wstring()),
+         "--dump-h-scenes", "--out", wide_to_utf8(tr_out.wstring())},
+        sandbox.path(),
+        kCliTimeoutMs,
+        env_sentinel);
+    ASSERT_FALSE(run_fallback.launch_failed) << run_fallback.launch_error;
+    ASSERT_FALSE(run_fallback.timed_out);
+    EXPECT_EQ(run_fallback.exit_code, 0) << "stderr: " << run_fallback.stderr_text;
+    EXPECT_TRUE(run_fallback.stderr_text.empty()) << run_fallback.stderr_text;
+
+    // Zero writes inside `TranslatedOnlyNovel`.
+    EXPECT_FALSE(std::filesystem::exists(tr_game_dir / "script_output" / "h_scenes"));
+    EXPECT_EQ(TempSandbox::read_bytes(tr_path), tr_bytes);
+    EXPECT_FALSE(has_any_tmp_files(tr_game_dir));
+
+    const auto tr_idx =
+        boost::json::parse(TempSandbox::read_bytes(tr_out / "index.json"))
+            .as_object();
+    EXPECT_EQ(tr_idx.at("h_scene_interval_count").to_number<std::size_t>(), 1U);
+    const std::string tr_fname(
+        tr_idx.at("intervals").as_array()[0].as_object().at("filename").as_string());
+    const auto tr_iv =
+        boost::json::parse(
+            TempSandbox::read_bytes(
+                tr_out / std::filesystem::path(utf8_to_wide(tr_fname))))
+            .as_object();
+    ASSERT_EQ(tr_iv.at("lines").as_array().size(), 20U);
+    EXPECT_EQ(tr_iv.at("lines").as_array()[0].as_object().at("en").as_string(),
+              kPureVocalErogePool[0].en);
+}
+
 }  // namespace
 }  // namespace spot_checker

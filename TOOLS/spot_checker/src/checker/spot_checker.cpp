@@ -14,6 +14,7 @@
 #include "client/argon_client.h"
 #include "common/utf8_text.h"
 #include "common/win32_cli_env.h"
+#include "detector/h_scene_dumper.h"
 #include "detector/hotspot_detector.h"
 #include "domain/tone_glossary.h"
 #include "domain/vn_line_syntax.h"
@@ -45,6 +46,7 @@ namespace fs = std::filesystem;
 
 constexpr double kMinValidConfidenceExclusive = 0.0;
 constexpr double kMaxValidConfidenceInclusive = 1.0;
+constexpr double kMinValidBudgetEur = 0.0;
 constexpr double kMqmSortTieEpsilon = 1e-9;
 constexpr double kPercentMultiplier = 100.0;
 constexpr std::size_t kMinScaledNmsSeparation = 1;
@@ -53,6 +55,7 @@ constexpr double kMinScaledGaussianSigma = 1.0;
 constexpr std::size_t kBisectHalfDivisor = 2;
 constexpr std::size_t kProgressBufferBytes = 256;
 constexpr std::string_view kScriptOutputDir = "script_output";
+constexpr std::string_view kDefaultHScenesDir = "h_scenes";
 constexpr std::string_view kDefaultCheckpointFilename = "argon_spot_check.json";
 constexpr std::string_view kHotspotModeName = "hotspot";
 constexpr std::string_view kLinearModeName = "linear";
@@ -346,18 +349,21 @@ CheckpointState build_checkpoint_state(
 
 void record_llm_usage(const LlmResponse& resp,
                       bool is_radar,
-                      std::size_t& run_api_calls,
-                      TokenUsageSummary& usage) noexcept {
-    ++run_api_calls;
-    ++usage.api_calls;
-    if (is_radar) {
-        ++usage.radar_calls_made;
-    } else {
-        ++usage.repair_calls_made;
-    }
-    usage.prompt_tokens += resp.prompt_tokens;
-    usage.output_tokens += resp.output_tokens;
-    usage.thought_tokens += resp.thought_tokens;
+                      TokenUsageSummary& run_usage,
+                      TokenUsageSummary& total_usage) noexcept {
+    const auto accumulate = [&](TokenUsageSummary& target) noexcept {
+        ++target.api_calls;
+        if (is_radar) {
+            ++target.radar_calls_made;
+        } else {
+            ++target.repair_calls_made;
+        }
+        target.prompt_tokens += resp.prompt_tokens;
+        target.output_tokens += resp.output_tokens;
+        target.thought_tokens += resp.thought_tokens;
+    };
+    accumulate(run_usage);
+    accumulate(total_usage);
 }
 
 }  // namespace
@@ -365,6 +371,7 @@ void record_llm_usage(const LlmResponse& resp,
 struct SpotChecker::Impl {
     SpotCheckConfig config;
     std::string output_json_path;
+    std::string corpus_source_path;
     ToneGlossary glossary;
     std::string system_prompt;
     std::vector<ScriptEntry> entries;
@@ -400,7 +407,8 @@ struct SpotChecker::Impl {
         req.user_prompt = std::move(user_prompt);
         req.thinking_level = config.thinking_level;
         req.thinking_budget = kDefaultThinkingBudgetTokens;
-        req.max_output_tokens = kDefaultMaxOutputTokens;
+        req.max_output_tokens = static_cast<int>(
+            select_spot_check_max_output_tokens(config.thinking_level));
         req.json_mode = true;
         return ensure_transport().generate(req);
     }
@@ -419,6 +427,7 @@ struct SpotChecker::Impl {
         rep.total_entries = entries.size();
 
         if (!entries.empty()) {
+            rep.h_scene_spans = detect_h_scene_spans(entries);
             const OlsModel ols = detector.fit_length_regression(entries);
             rep.ols_slope = ols.beta;
             rep.ols_intercept = ols.alpha;
@@ -441,11 +450,18 @@ struct SpotChecker::Impl {
         log_sink->info("Scan-only complete: " +
                        std::to_string(rep.total_entries) + " entries, " +
                        std::to_string(rep.hotspots_detected) +
-                       " hotspots detected (0 API calls)");
+                       " hotspots detected, " +
+                       std::to_string(rep.h_scene_spans.size()) +
+                       " H-scene intervals (0 API calls)");
         return Result<SpotCheckReport>::success(std::move(rep));
     }
 
     Result<SpotCheckReport> run() {
+        if (config.dump_h_scenes) {
+            return Result<SpotCheckReport>::failure(
+                ErrorCode::InvalidArgument,
+                "config.dump_h_scenes requires calling dump_h_scenes()");
+        }
         if (config.scan_only) {
             return run_scan_only();
         }
@@ -552,10 +568,10 @@ struct SpotChecker::Impl {
 
         std::vector<bool> h_scene_mask;
         IntervalTracker h_scene_tracker;
+        rep.h_scene_spans = detect_h_scene_spans(working_entries);
         if (config.skip_h_scenes) {
-            const auto h_spans = detect_h_scene_spans(working_entries);
             h_scene_mask.assign(working_entries.size(), false);
-            for (const auto& [h_off, h_len] : h_spans) {
+            for (const auto& [h_off, h_len] : rep.h_scene_spans) {
                 h_scene_tracker.mark_visited(h_off, h_len);
                 const std::size_t h_end = std::min(
                     working_entries.size(), saturated_add(h_off, h_len));
@@ -704,7 +720,27 @@ struct SpotChecker::Impl {
             return Status::ok();
         };
 
-        std::size_t run_api_calls = 0;
+        TokenUsageSummary run_usage;
+        bool budget_stopped = false;
+        const auto log_budget_stop = [&]() {
+            if (budget_stopped) {
+                return;
+            }
+            budget_stopped = true;
+            const double run_eur =
+                estimate_spot_check_cost_eur(run_usage, config.model);
+            const double total_eur =
+                estimate_spot_check_cost_eur(rep.token_usage, config.model);
+            char budget_buf[kProgressBufferBytes]{};
+            std::snprintf(
+                budget_buf,
+                sizeof(budget_buf),
+                "[BUDGET] Reached --max-budget-eur %.4f (run EUR %.4f, total EUR %.4f) -- stopping cleanly with checkpoint saved.",
+                config.max_budget_eur,
+                run_eur,
+                total_eur);
+            log_sink->info(budget_buf);
+        };
         const bool window_budget_open =
             (config.max_windows == 0 || rep.windows_checked < config.max_windows);
 
@@ -717,7 +753,11 @@ struct SpotChecker::Impl {
                  r < config.radar_calls && !work_queue.empty();
                  ++r) {
                 if (config.max_api_calls > 0 &&
-                    run_api_calls >= config.max_api_calls) {
+                    run_usage.api_calls >= config.max_api_calls) {
+                    break;
+                }
+                if (budget_cap_reached(run_usage, config)) {
+                    log_budget_stop();
                     break;
                 }
 
@@ -816,7 +856,7 @@ struct SpotChecker::Impl {
                     return Result<SpotCheckReport>::failure(llm_res.status());
                 }
                 record_llm_usage(
-                    llm_res.value(), true, run_api_calls, rep.token_usage);
+                    llm_res.value(), true, run_usage, rep.token_usage);
                 ++rep.radar_calls_made;
                 rep.radar_passages_triaged += raw_pack.size();
 
@@ -940,6 +980,10 @@ struct SpotChecker::Impl {
                 rep.windows_checked >= config.max_windows) {
                 break;
             }
+            if (budget_stopped || budget_cap_reached(run_usage, config)) {
+                log_budget_stop();
+                break;
+            }
 
             const WorkItem item = work_queue.front();
             work_queue.pop_front();
@@ -1053,7 +1097,7 @@ struct SpotChecker::Impl {
             }
 
             if (config.max_api_calls > 0 &&
-                run_api_calls >= config.max_api_calls) {
+                run_usage.api_calls >= config.max_api_calls) {
                 break;
             }
 
@@ -1064,7 +1108,7 @@ struct SpotChecker::Impl {
                 return Result<SpotCheckReport>::failure(llm_res.status());
             }
             record_llm_usage(
-                llm_res.value(), false, run_api_calls, rep.token_usage);
+                llm_res.value(), false, run_usage, rep.token_usage);
 
             if (llm_res.value().content_blocked &&
                 (!prompt_slice.context_before.empty() ||
@@ -1074,13 +1118,17 @@ struct SpotChecker::Impl {
                         ? kDefaultBlockReason
                         : std::string_view(llm_res.value().finish_reason);
                 if (config.max_api_calls > 0 &&
-                    run_api_calls >= config.max_api_calls) {
+                    run_usage.api_calls >= config.max_api_calls) {
                     log_sink->warn(
                         "[Window offset=" + std::to_string(cur_offset) +
                         ", len=" + std::to_string(slice.target.size()) +
                         "] Content blocked with context (" +
                         std::string(ctx_reason) +
                         "); max_api_calls reached before context-stripped retry");
+                    break;
+                }
+                if (budget_cap_reached(run_usage, config)) {
+                    log_budget_stop();
                     break;
                 }
                 log_sink->warn(
@@ -1101,7 +1149,7 @@ struct SpotChecker::Impl {
                     return Result<SpotCheckReport>::failure(llm_res.status());
                 }
                 record_llm_usage(
-                    llm_res.value(), false, run_api_calls, rep.token_usage);
+                    llm_res.value(), false, run_usage, rep.token_usage);
             }
 
             if (llm_res.value().content_blocked) {
@@ -1299,10 +1347,17 @@ struct SpotChecker::Impl {
             return Result<SpotCheckReport>::failure(final_save_st);
         }
 
+        rep.run_token_usage = run_usage;
         return Result<SpotCheckReport>::success(std::move(rep));
     }
 
     Result<ApplyReport> apply_improvements() {
+        if (config.dump_h_scenes) {
+            return Result<ApplyReport>::failure(
+                ErrorCode::InvalidArgument,
+                "config.dump_h_scenes requires calling dump_h_scenes(), not "
+                "apply_improvements()");
+        }
         const fs::path ckpt_path = default_checkpoint_path();
         if (!file_store->exists(ckpt_path)) {
             return Result<ApplyReport>::failure(
@@ -1359,6 +1414,34 @@ struct SpotChecker::Impl {
 
         return Result<ApplyReport>::success(report);
     }
+
+    Result<HSceneDumpReport> dump_h_scenes() {
+        if (!config.dump_h_scenes) {
+            return Result<HSceneDumpReport>::failure(
+                ErrorCode::InvalidArgument,
+                "dump_h_scenes() requires config.dump_h_scenes == true");
+        }
+        fs::path out_dir = path_from_utf8(output_json_path);
+        if (out_dir.empty()) {
+            out_dir = path_from_utf8(config.game_dir) / kScriptOutputDir /
+                      kDefaultHScenesDir;
+        }
+        HSceneDumpOptions opts;
+        opts.input_path = corpus_source_path;
+        opts.context_lines = kDefaultHSceneDumpContextLines;
+
+        Result<HSceneDumpReport> res =
+            dump_h_scene_intervals(entries, out_dir, *file_store, opts);
+        if (!res.is_ok()) {
+            return res;
+        }
+        const HSceneDumpReport& rep = res.value();
+        log_sink->info("H-scene dump complete: " +
+                       std::to_string(rep.intervals.size()) + " intervals (" +
+                       std::to_string(rep.h_scene_total_lines) + " lines) -> " +
+                       rep.output_dir + " (0 API calls)");
+        return res;
+    }
 };
 
 SpotChecker::SpotChecker(std::unique_ptr<Impl> impl) noexcept
@@ -1369,6 +1452,11 @@ Result<SpotChecker> SpotChecker::create(SpotCheckConfig config,
     if (trim_ascii_view(config.game_dir).empty()) {
         return Result<SpotChecker>::failure(
             ErrorCode::InvalidArgument, "game_dir must not be empty");
+    }
+    if (config.dump_h_scenes && config.scan_only) {
+        return Result<SpotChecker>::failure(
+            ErrorCode::InvalidArgument,
+            "dump_h_scenes and scan_only are mutually exclusive");
     }
     if (config.window_size == 0) {
         return Result<SpotChecker>::failure(
@@ -1388,6 +1476,12 @@ Result<SpotChecker> SpotChecker::create(SpotCheckConfig config,
     if (!std::isfinite(config.z_threshold)) {
         return Result<SpotChecker>::failure(
             ErrorCode::InvalidArgument, "z_threshold must be finite");
+    }
+    if (!std::isfinite(config.max_budget_eur) ||
+        config.max_budget_eur < kMinValidBudgetEur) {
+        return Result<SpotChecker>::failure(
+            ErrorCode::InvalidArgument,
+            "max_budget_eur must be finite and >= 0.0");
     }
 
     if (vn::llm::is_disallowed_model(config.model)) {
@@ -1416,7 +1510,15 @@ Result<SpotChecker> SpotChecker::create(SpotCheckConfig config,
     config.thinking_level = normalize_thinking_level(config.thinking_level);
 
     auto impl = std::make_unique<Impl>();
-    if (!config.scan_only && trim_ascii_view(config.out_path).empty()) {
+    if (config.dump_h_scenes) {
+        config.auto_apply = false;
+        if (trim_ascii_view(config.out_path).empty()) {
+            const fs::path default_dump_dir =
+                path_from_utf8(config.game_dir) / kScriptOutputDir /
+                kDefaultHScenesDir;
+            config.out_path = path_to_utf8(default_dump_dir);
+        }
+    } else if (!config.scan_only && trim_ascii_view(config.out_path).empty()) {
         const fs::path default_out =
             path_from_utf8(config.game_dir) / kScriptOutputDir /
             kDefaultCheckpointFilename;
@@ -1456,12 +1558,18 @@ Result<SpotChecker> SpotChecker::create(SpotCheckConfig config,
     impl->transport = deps.transport;
 
     const ScriptRepository repo(*impl->file_store, *impl->crypt_sync);
+    CorpusLoadOptions load_opts;
+    if (impl->config.dump_h_scenes) {
+        load_opts.allow_untranslated = true;
+        load_opts.prefer_extracted_json = true;
+    }
     Result<LoadedCorpus> loaded =
-        repo.load_from_game_dir(path_from_utf8(impl->config.game_dir));
+        repo.load_from_game_dir(path_from_utf8(impl->config.game_dir), load_opts);
     if (!loaded.is_ok()) {
         return Result<SpotChecker>::failure(loaded.status());
     }
 
+    impl->corpus_source_path = std::move(loaded.value().source_path);
     impl->entries = std::move(loaded.value().entries);
     impl->glossary = std::move(loaded.value().glossary);
     impl->system_prompt =
@@ -1482,6 +1590,10 @@ Result<ApplyReport> SpotChecker::apply_improvements() {
     return impl_->apply_improvements();
 }
 
+Result<HSceneDumpReport> SpotChecker::dump_h_scenes() {
+    return impl_->dump_h_scenes();
+}
+
 const SpotCheckConfig& SpotChecker::config() const noexcept {
     return impl_->config;
 }
@@ -1496,6 +1608,10 @@ const std::string& SpotChecker::system_prompt() const noexcept {
 
 const std::string& SpotChecker::output_json_path() const noexcept {
     return impl_->output_json_path;
+}
+
+const std::string& SpotChecker::corpus_source_path() const noexcept {
+    return impl_->corpus_source_path;
 }
 
 }  // namespace spot_checker

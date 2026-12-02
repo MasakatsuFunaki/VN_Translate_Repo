@@ -81,14 +81,38 @@ target_link_libraries(spot_checker_argon_client PRIVATE
 )
 
 # --------------------------------------------------------------------
+# L3..L4: Local Ollama path resolver, `/api/tags` + `/api/chat` wire codec,
+# and PIMPL Boost.Beast + Win32 Job Object `OllamaClient` (`ILlmTransport`).
+# --------------------------------------------------------------------
+add_library(spot_checker_ollama_client STATIC
+    src/client/ollama_path_resolver.cpp
+    src/client/ollama_path_resolver.h
+    src/client/ollama_wire_codec.cpp
+    src/client/ollama_wire_codec.h
+    src/client/ollama_client.cpp
+    src/client/ollama_client.h
+)
+target_link_libraries(spot_checker_ollama_client PUBLIC
+    spot_checker_foundation
+)
+target_link_libraries(spot_checker_ollama_client PRIVATE
+    Boost::json
+    Boost::headers
+    ws2_32
+)
+
+# --------------------------------------------------------------------
 # L3..L5: Statistical hotspot detector, window planner, prompt codec,
-# deterministic post-edit validator, checkpoint store, and SpotChecker facade.
+# deterministic post-edit validator, checkpoint store, SpotChecker facade,
+# and local IntervalTranslator facade.
 # --------------------------------------------------------------------
 add_library(spot_checker_engine STATIC
     src/detector/weakness_signals.cpp
     src/detector/weakness_signals.h
     src/detector/hotspot_detector.cpp
     src/detector/hotspot_detector.h
+    src/detector/h_scene_dumper.cpp
+    src/detector/h_scene_dumper.h
     src/checker/window_planner.cpp
     src/checker/window_planner.h
     src/checker/prompt_codec.cpp
@@ -99,6 +123,8 @@ add_library(spot_checker_engine STATIC
     src/checker/spot_check_checkpoint.h
     src/checker/spot_checker.cpp
     src/checker/spot_checker.h
+    src/checker/interval_translator.cpp
+    src/checker/interval_translator.h
 )
 target_link_libraries(spot_checker_engine PUBLIC
     spot_checker_foundation
@@ -116,6 +142,7 @@ add_executable(01_spot_check
 )
 target_link_libraries(01_spot_check PRIVATE
     spot_checker_engine
+    spot_checker_ollama_client
     Boost::program_options
 )
 
@@ -135,19 +162,26 @@ if(ENABLE_TESTS)
     add_subdirectory(tests/UT/json_format_style)
     add_subdirectory(tests/UT/script_repository)
     add_subdirectory(tests/UT/argon_wire_codec)
+    add_subdirectory(tests/UT/ollama_path_resolver)
+    add_subdirectory(tests/UT/ollama_wire_codec)
     add_subdirectory(tests/UT/weakness_signals)
     add_subdirectory(tests/UT/hotspot_detector)
+    add_subdirectory(tests/UT/h_scene_dumper)
     add_subdirectory(tests/UT/window_planner)
     add_subdirectory(tests/UT/prompt_codec)
     add_subdirectory(tests/UT/spot_check_checkpoint)
+    add_subdirectory(tests/UT/spot_checker)
     add_subdirectory(tests/UT/fix_validator)
+    add_subdirectory(tests/UT/interval_translator)
 
     # Tier 2: Component Tests (CT)
     add_subdirectory(tests/COMPONENT/spot_checker)
+    add_subdirectory(tests/COMPONENT/interval_translator)
 
     # Tier 3: System Tests (ST)
     add_subdirectory(tests/SYSTEM/cli_offline)
     add_subdirectory(tests/SYSTEM/h_scene_detection)
+    add_subdirectory(tests/SYSTEM/local_interval_translate)
     add_subdirectory(tests/SYSTEM/all_games_scan)
     add_subdirectory(tests/SYSTEM/live_argon_api)
 endif()

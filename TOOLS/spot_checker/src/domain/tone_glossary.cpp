@@ -246,6 +246,11 @@ std::size_t count_third_person_pronouns(std::string_view text) noexcept {
 
 std::string ToneGlossary::strip_translator_formatting_rules(
     std::string_view raw_tone_md) {
+    constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+    if (raw_tone_md.size() >= kUtf8Bom.size() &&
+        raw_tone_md.compare(0, kUtf8Bom.size(), kUtf8Bom) == 0) {
+        raw_tone_md.remove_prefix(kUtf8Bom.size());
+    }
     std::string out(raw_tone_md);
     erase_xml_section(out, kFormattingRulesOpen, kFormattingRulesClose);
     erase_xml_section(out, kBatchRulesOpen, kBatchRulesClose);
