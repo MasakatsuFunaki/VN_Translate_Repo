@@ -163,7 +163,7 @@ bj::object MakeEntry(std::string_view type, std::string_view text) {
     return entry;
 }
 
-TEST(GeminiArgonLiveSystem, MizunaCeLiveBatchPreservesSpeakerPlatesAndResumesWithZeroApiCalls) {
+TEST(LiveGeminiSystemTest, MizunaCeLiveBatchPreservesSpeakerPlatesAndResumesWithZeroApiCalls) {
     const fs::path exe_dir = CurrentTestExecutableDir();
     const fs::path checkout_root =
         !exe_dir.empty() ? FindGameCheckoutRootFrom(exe_dir)

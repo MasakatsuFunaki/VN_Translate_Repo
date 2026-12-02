@@ -30,5 +30,5 @@ target_link_libraries(ut_paths PRIVATE shell32)
 
 exm_ct_test(ct_menu_and_corpus)
 exm_st_test(st_live_game)
-exm_st_test(st_gemini_argon ../src/apps/paths.cpp)
-target_link_libraries(st_gemini_argon PRIVATE shell32)
+exm_st_test(st_live_gemini ../src/apps/paths.cpp)
+target_link_libraries(st_live_gemini PRIVATE shell32)
