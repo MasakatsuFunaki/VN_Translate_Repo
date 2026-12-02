@@ -9,6 +9,7 @@
 
 #include "common/util.h"
 #include "translate/glossary.h"
+#include "translate/translate_core.h"
 
 #include <cstddef>
 #include <cstdio>
@@ -252,7 +253,8 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
             ++total_seen;
             if (en.empty() || en == jp) {
                 const auto cit = cache.find(jp);
-                if (cit != cache.end() && cit->second != jp) {
+                if (cit != cache.end() && cit->second != jp &&
+                    !translate::is_failed_entry(jp, cit->second)) {
                     en = cit->second;
                     ++cache_fills;
                 }
@@ -305,6 +307,10 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
             ++repinned;
         }
         value = normalize_leading_space(jp, value);
+        if (!include_untranslated && translate::is_failed_entry(jp, value)) {
+            ++untranslated;
+            continue;
+        }
         if (flow_breaks) {
             const std::string ran_together = run_together(value);
             if (ran_together != value) {
@@ -315,7 +321,7 @@ int run_build(const std::string& translated_file, const std::string& cache_file,
         out += esc(jp) + "\t" + esc(value) + "\n";
         shipped.emplace(jp, value);
     }
-    write_file(out_tsv, out);
+    write_file_atomic(out_tsv, out);
 
     std::vector<std::pair<std::string, std::string>> plates;
     plates.reserve(name_keys.size());

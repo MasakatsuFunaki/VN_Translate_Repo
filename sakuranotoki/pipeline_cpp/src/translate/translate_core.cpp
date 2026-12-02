@@ -12,6 +12,7 @@
 #include "common/util.h"
 #include "glossary.h"
 #include "speaker_gate.h"
+#include "vn/llm/text_guard.h"
 #include "vn/llm/zero_thought_guard.h"
 
 #include <algorithm>
@@ -146,9 +147,145 @@ constexpr std::size_t kContextTrimMultiplier = 2;
 constexpr int kExitOk = 0;
 constexpr int kExitFailure = 1;
 constexpr int kExitGateFailed = 2;
+constexpr int kMaxConsecutiveApiErrors = 3;
 constexpr std::size_t kStatsBufChars = 64;
 constexpr double kBytesPerKilobyte = 1024.0;
 constexpr double kBytesPerMegabyte = kBytesPerKilobyte * kBytesPerKilobyte;
+constexpr std::string_view kReadOnlyContextTag = "[READ-ONLY CONTEXT]";
+
+struct ConsecutiveApiAbortError final : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+bool has_non_ascii_byte(std::string_view s) noexcept {
+    return std::any_of(s.begin(), s.end(), [](char c) {
+        return static_cast<unsigned char>(c) >= kNonAsciiThreshold;
+    });
+}
+
+std::string format_snt_jp_en(std::string_view jp, std::string_view en) {
+    if (en.empty() || en == jp) {
+        return "JP: " + std::string(jp);
+    }
+    return "JP: " + std::string(jp) + " | EN: " + std::string(en);
+}
+
+std::size_t count_substr(std::string_view text, std::string_view token) noexcept {
+    if (token.empty()) {
+        return 0U;
+    }
+    std::size_t count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = text.find(token, pos)) != std::string_view::npos) {
+        ++count;
+        pos += token.size();
+    }
+    return count;
+}
+
+// Artemis `.ast` ruby blocks split spoken dialogue across adjacent string
+// entries (e.g. `"「あ、いや、その前、鳥谷真琴って"` with no closing `"」"`).
+// Enforce balanced ASCII `"` quotes whenever `jp` itself has balanced corner
+// brackets, while allowing half-quoted fragments when `jp` is split mid-quote.
+bool jp_has_balanced_corner_quotes(std::string_view jp) noexcept {
+    return count_substr(jp, "「") == count_substr(jp, "」") &&
+           count_substr(jp, "『") == count_substr(jp, "』");
+}
+
+vn::llm::PreCacheGuardOptions make_snt_guard_options(bool check_balanced_quotes) {
+    vn::llm::PreCacheGuardOptions o;
+    o.allow_leading_fullwidth_space = true;
+    o.allowed_romaji_tokens = {
+        "onii-chan", "onee-chan", "onii-san",  "onee-san",
+        "nii-chan",  "nee-chan",  "nii-san",   "nee-san",
+        "onii-sama", "onee-sama", "ojou-sama",
+    };
+    o.parity.check_newline_parity = false;
+    o.parity.require_outer_quotes_when_jp_bracketed = false;
+    o.parity.check_balanced_ascii_quotes = check_balanced_quotes;
+
+    const auto& term_list = terminology_translations();
+    for (const auto& [jp, old_en] : superseded_renderings()) {
+        std::vector<std::string_view> canon;
+        for (const auto& [t_jp, t_en] : term_list) {
+            if (t_jp == jp) {
+                canon.emplace_back(t_en);
+                break;
+            }
+        }
+        o.glossary_rules.push_back(
+            vn::llm::GlossaryGuardRule{jp, std::move(canon), {old_en}, {}, true});
+    }
+
+    const auto& names_map = name_translations();
+    for (const auto& [jp, old_en] : superseded_name_renderings()) {
+        std::vector<std::string_view> canon;
+        if (const auto it = names_map.find(jp); it != names_map.end()) {
+            canon.emplace_back(it->second);
+        }
+        std::vector<std::string_view> neg_guards;
+        bool is_person = true;
+        if (jp == "寧") {
+            neg_guards = {"丁寧", "寧ろ", "安寧", "帰寧"};
+        } else if (jp == "女教師") {
+            is_person = false;
+        }
+        o.glossary_rules.push_back(vn::llm::GlossaryGuardRule{
+            jp, std::move(canon), {old_en}, std::move(neg_guards), is_person});
+    }
+
+    for (const auto& [jp, en] : prompt_name_translations()) {
+        (void)jp;
+        o.known_proper_nouns.emplace_back(en);
+    }
+    for (const auto& [jp, en] : term_list) {
+        (void)jp;
+        o.known_proper_nouns.emplace_back(en);
+    }
+    for (const std::string_view ref_name :
+         {"Wittgenstein", "Kant", "Cezanne", "Picasso", "Rilke", "Gyoshu", "Jakuchu", "Hakuki"}) {
+        o.known_proper_nouns.push_back(ref_name);
+    }
+    return o;
+}
+
+const vn::llm::PreCacheGuardOptions& snt_guard_options(bool check_balanced_quotes) {
+    static const vn::llm::PreCacheGuardOptions kBalancedOpts =
+        make_snt_guard_options(/*check_balanced_quotes=*/true);
+    static const vn::llm::PreCacheGuardOptions kSplitQuoteOpts =
+        make_snt_guard_options(/*check_balanced_quotes=*/false);
+    return check_balanced_quotes ? kBalancedOpts : kSplitQuoteOpts;
+}
+
+vn::llm::PreCacheVerdict check_snt_line(std::string_view jp, std::string_view en) {
+    return vn::llm::check_pre_cache_line(
+        jp, en, snt_guard_options(jp_has_balanced_corner_quotes(jp)));
+}
+
+const std::string& snt_sfw_leaf_system_prompt() {
+    static const std::string prompt = [] {
+        std::string s =
+            "You are a Japanese-to-English literary visual novel translator.\n"
+            "<character_names>\n";
+        for (const auto& [jp, en] : prompt_name_translations()) {
+            s += "- " + jp + " = " + en + "\n";
+        }
+        s += "</character_names>\n<terminology>\n";
+        for (const auto& [jp, en] : terminology_translations()) {
+            s += "- " + jp + " = " + en + "\n";
+        }
+        s +=
+            "</terminology>\n<formatting_rules>\n"
+            "1. Output ONLY `1. <English translation>`.\n"
+            "2. Convert 「...」 to \"...\" and 『...』 to '...'.\n"
+            "3. Preserve leading 　 (U+3000) paragraph indent when present.\n"
+            "4. Use ASCII punctuation (-- for dashes, ... for ellipses).\n"
+            "5. Do NOT include [SPEAKER] tags or translator notes.\n"
+            "</formatting_rules>";
+        return s;
+    }();
+    return prompt;
+}
 
 // U+3000 IDEOGRAPHIC SPACE.
 constexpr std::string_view kIdeographicSpace = "　";
@@ -449,10 +586,125 @@ bool answer_was_cut(const std::string& stop_reason) {
            stop_reason == "model_context_window_exceeded";
 }
 
+struct SntWindowItem {
+    std::string speaker;
+    std::string jp;
+    std::string cached_en;
+    bool was_uncached = false;
+};
+
+std::optional<std::string> resolve_snt_entry_en(const bj::object& entry,
+                                                const std::string& jp,
+                                                const Cache& cache) {
+    if (const std::string* en = cache.get(jp)) {
+        if (*en != jp && !is_failed_entry(jp, *en)) {
+            return *en;
+        }
+    }
+    if (entry_type(entry) == "name") {
+        const auto& names = name_translations();
+        if (const auto it = names.find(jp); it != names.end()) {
+            return it->second;
+        }
+    }
+    return std::nullopt;
+}
+
+struct RawGeminiCallResult {
+    Answer answer;
+    UsageStats usage;
+    bool zero_thought_refused = false;
+};
+
+RawGeminiCallResult invoke_snt_gemini_raw(
+    gemini::Client& client,
+    std::string user_prompt,
+    const std::string& sys_prompt,
+    std::size_t uncached_count,
+    bool is_top_level,
+    UsageStats* out_usage = nullptr) {
+    bj::object body;
+    body["model"] = MODEL;
+    const bool guarded_mode = vn::llm::is_guarded_thinking_mode(MODEL, THINKING_LEVEL);
+    body["max_tokens"] = guarded_mode
+                             ? MAX_OUTPUT_TOKENS
+                             : compute_max_tokens(static_cast<int>(uncached_count));
+    body["slice_size"] = is_top_level ? static_cast<std::int64_t>(uncached_count)
+                                      : std::int64_t{0};
+    bj::object sys_block;
+    sys_block["type"] = "text";
+    sys_block["text"] = sys_prompt;
+    sys_block["cache_control"] = bj::object{{"type", "ephemeral"}};
+    body["system"] = bj::array{std::move(sys_block)};
+    bj::object msg;
+    msg["role"] = "user";
+    msg["content"] = std::move(user_prompt);
+    body["messages"] = bj::array{std::move(msg)};
+
+    std::string effective_thinking_level;
+    switch (reasoning_control(MODEL)) {
+    case ReasoningControl::ThinkingLevel:
+        effective_thinking_level = THINKING_LEVEL;
+        body["thinking_config"] = bj::object{{"thinking_level", THINKING_LEVEL}};
+        break;
+    case ReasoningControl::None:
+        break;
+    }
+
+    const bj::value response = client.messages(bj::value(std::move(body)));
+    RawGeminiCallResult out;
+    out.answer = read_answer(response);
+    out.usage = read_usage(response);
+    if (out_usage != nullptr) {
+        *out_usage = out.usage;
+    }
+
+    std::int64_t cache_create = 0;
+    if (const auto* u_v = response.get_object().if_contains("usage");
+        u_v != nullptr && u_v->is_object()) {
+        if (const auto* cc = u_v->get_object().if_contains("cache_creation_input_tokens");
+            cc != nullptr && cc->is_int64()) {
+            cache_create = cc->get_int64();
+        }
+    }
+
+    const std::string summary =
+        "lines=" + std::to_string(uncached_count) + " stop_reason=" +
+        (out.answer.stop_reason.empty() ? std::string("(absent)") : out.answer.stop_reason) +
+        " in=" + std::to_string(out.usage.input_tokens) +
+        " out=" + std::to_string(out.usage.output_tokens) +
+        " thought=" + std::to_string(out.usage.thought_tokens) +
+        " cache_read=" + std::to_string(out.usage.cache_read_input_tokens) +
+        " cache_create=" + std::to_string(cache_create);
+
+    append_raw_answer(summary, out.answer.text);
+    log_info("=== GEMINI RAW ANSWER (" + summary + ") ===");
+    log_info(out.answer.text.substr(0, RAW_ANSWER_PREVIEW));
+    if (out.answer.text.size() > RAW_ANSWER_PREVIEW && !raw_answer_log().empty()) {
+        log_info("  [preview cut -- full answer appended to " + raw_answer_log() + "]");
+    }
+    log_info("=== END RAW ANSWER ===");
+
+    constexpr std::int64_t kZeroThoughtThreshold = 0;
+    if (is_top_level &&
+        vn::llm::is_guarded_thinking_mode(MODEL, effective_thinking_level) &&
+        uncached_count >= vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
+        out.answer.stop_reason != "refusal" &&
+        out.usage.thought_tokens <= kZeroThoughtThreshold) {
+        log_info("    WARNING: guarded Gemini 4 batch returned 0 thought tokens "
+                 "(strike 1, lines=" +
+                 std::to_string(uncached_count) +
+                 ") -- refusing to cache non-thinking output so the batch re-queues");
+        out.zero_thought_refused = true;
+    }
+    return out;
+}
+
 bool translate_script(gemini::LazyClient& client, const bj::object& script,
                       Cache& cache, int batch_size,
                       const std::function<void(const Cache&)>& save_fn,
-                      bool test_mode, int* batches_remaining) {
+                      bool test_mode, int* batches_remaining,
+                      int* consecutive_api_errors = nullptr) {
     const auto* strings_v = script.if_contains("strings");
     if (strings_v == nullptr || !strings_v->is_array()) {
         return false;
@@ -472,49 +724,300 @@ bool translate_script(gemini::LazyClient& client, const bj::object& script,
     }
 
     std::vector<std::pair<std::string, std::string>> previous_context;
+    const std::size_t max_uncached = static_cast<std::size_t>(std::max(1, batch_size));
     bool stopped_early = false;
 
-    for (std::size_t batch_start = 0; batch_start < annotated.size();
-         batch_start += static_cast<std::size_t>(batch_size)) {
-        const std::size_t batch_end = std::min(
-            annotated.size(), batch_start + static_cast<std::size_t>(batch_size));
+    auto call_with_rate_limit = [&](gemini::Client& api,
+                                    std::string prompt,
+                                    const std::string& sys_prompt,
+                                    std::size_t uncached_n,
+                                    bool is_top_level) -> RawGeminiCallResult {
+        try {
+            return invoke_snt_gemini_raw(
+                api, prompt, sys_prompt, uncached_n, is_top_level);
+        } catch (const gemini::ZeroThoughtError&) {
+            throw;
+        } catch (const gemini::RateLimitError&) {
+            log_info("    Rate limited, waiting " +
+                     std::to_string(RATE_LIMIT_WAIT.count()) + "s...");
+            std::this_thread::sleep_for(RATE_LIMIT_WAIT);
+            return invoke_snt_gemini_raw(
+                api, std::move(prompt), sys_prompt, uncached_n, is_top_level);
+        }
+    };
 
-        std::vector<std::pair<std::string, std::string>> needs_api;
-        for (std::size_t i = batch_start; i < batch_end; ++i) {
-            const auto& [speaker, entry_ptr] = annotated[i];
-            const auto& entry = *entry_ptr;
-            std::string jp(entry.at("text").get_string());
-            if (const std::string* en = cache.get(jp)) {
-                previous_context.emplace_back(speaker, *en);
+    auto build_window_lines = [](const std::vector<SntWindowItem>& win) {
+        std::vector<std::pair<std::string, std::string>> lines;
+        lines.reserve(win.size());
+        for (const SntWindowItem& item : win) {
+            if (item.was_uncached) {
+                lines.emplace_back(item.speaker, item.jp);
             } else {
-                needs_api.emplace_back(speaker, jp);
+                lines.emplace_back(
+                    std::string(kReadOnlyContextTag),
+                    "[" + item.speaker + "] " + format_snt_jp_en(item.jp, item.cached_en));
             }
         }
+        return lines;
+    };
 
-        if (needs_api.empty()) {
-            continue;
+    auto store_prefix_results = [&](const std::vector<std::pair<std::string, std::string>>& uncached_list,
+                                    const std::map<int, std::string>& translations,
+                                    std::size_t limit_count) {
+        std::vector<std::pair<std::string, std::string>> dummy_ctx;
+        for (std::size_t i = 0u; i < limit_count && i < uncached_list.size(); ++i) {
+            const auto it = translations.find(static_cast<int>(i + 1u));
+            const std::string candidate = (it != translations.end()) ? strip(it->second) : std::string{};
+            apply_line_result(cache, dummy_ctx, uncached_list[i].first, uncached_list[i].second, candidate);
+        }
+    };
+
+    std::function<void(gemini::Client&,
+                       const std::vector<SntWindowItem>&,
+                       const std::vector<std::pair<std::string, std::string>>&,
+                       const std::vector<std::pair<std::string, std::string>>&,
+                       bool)>
+        execute_window = [&](gemini::Client& api,
+                             const std::vector<SntWindowItem>& win,
+                             const std::vector<std::pair<std::string, std::string>>& slice_prev,
+                             const std::vector<std::pair<std::string, std::string>>& slice_after,
+                             bool is_top_level) {
+            std::vector<std::pair<std::string, std::string>> uncached_list;
+            for (const SntWindowItem& w : win) {
+                if (w.was_uncached) {
+                    uncached_list.emplace_back(w.speaker, w.jp);
+                }
+            }
+            if (uncached_list.empty()) {
+                return;
+            }
+            const std::size_t uncached_n = uncached_list.size();
+            const RawGeminiCallResult res = call_with_rate_limit(
+                api,
+                build_user_prompt(build_window_lines(win), slice_prev, slice_after),
+                system_prompt(),
+                uncached_n,
+                is_top_level);
+            if (res.zero_thought_refused) {
+                return;
+            }
+
+            // Track A: `stop_reason == "refusal"` (`content_blocked`) ONLY -> bisect
+            // down to `size == 1`, then `{}` leaf isolation with SFW glossary.
+            if (res.answer.stop_reason == "refusal") {
+                if (uncached_n == 1u) {
+                    log_info("    Content-blocked leaf line -- retrying isolated leaf with SFW glossary");
+                    const RawGeminiCallResult leaf = call_with_rate_limit(
+                        api,
+                        build_user_prompt({uncached_list[0]}, {}, {}),
+                        snt_sfw_leaf_system_prompt(),
+                        1u,
+                        /*is_top_level=*/false);
+                    const auto leaf_tr = usable_translations(leaf.answer, 1u);
+                    store_prefix_results(uncached_list, leaf_tr, 1u);
+                    return;
+                }
+
+                const std::size_t left_target = uncached_n / 2u;
+                std::size_t seen_u = 0u;
+                std::size_t split_idx = 0u;
+                for (; split_idx < win.size(); ++split_idx) {
+                    if (win[split_idx].was_uncached) {
+                        ++seen_u;
+                        if (seen_u == left_target) {
+                            ++split_idx;
+                            break;
+                        }
+                    }
+                }
+                const std::vector<SntWindowItem> left_win(
+                    win.begin(), win.begin() + static_cast<std::ptrdiff_t>(split_idx));
+                const std::vector<SntWindowItem> right_win(
+                    win.begin() + static_cast<std::ptrdiff_t>(split_idx), win.end());
+
+                std::vector<std::pair<std::string, std::string>> left_after;
+                for (const SntWindowItem& rw : right_win) {
+                    if (left_after.size() >= static_cast<std::size_t>(CONTEXT_AFTER)) {
+                        break;
+                    }
+                    left_after.emplace_back(
+                        rw.speaker,
+                        rw.was_uncached ? rw.jp : format_snt_jp_en(rw.jp, rw.cached_en));
+                }
+                for (const auto& ca : slice_after) {
+                    if (left_after.size() >= static_cast<std::size_t>(CONTEXT_AFTER)) {
+                        break;
+                    }
+                    left_after.push_back(ca);
+                }
+
+                execute_window(api, left_win, slice_prev, left_after, /*is_top_level=*/false);
+
+                std::vector<std::pair<std::string, std::string>> right_prev = slice_prev;
+                for (const SntWindowItem& lw : left_win) {
+                    const std::string* en = cache.get(lw.jp);
+                    const std::string resolved =
+                        en ? *en : (!lw.cached_en.empty() ? lw.cached_en : lw.jp);
+                    right_prev.emplace_back(lw.speaker, format_snt_jp_en(lw.jp, resolved));
+                }
+                execute_window(api, right_win, right_prev, slice_after, /*is_top_level=*/false);
+                return;
+            }
+
+            // Track B: `!content_blocked` -> keep full `system_prompt()`, `<previous_context>`,
+            // and `<context_after>`.
+            const auto usable = usable_translations(res.answer, uncached_n);
+            if (answer_was_cut(res.answer.stop_reason)) {
+                std::size_t salvaged = 0u;
+                while (salvaged < uncached_n &&
+                       usable.count(static_cast<int>(salvaged + 1u)) != 0u) {
+                    ++salvaged;
+                }
+                if (salvaged > 0u) {
+                    store_prefix_results(uncached_list, usable, salvaged);
+                    std::size_t seen_u = 0u;
+                    std::size_t tail_start = 0u;
+                    std::vector<std::pair<std::string, std::string>> tail_prev = slice_prev;
+                    for (; tail_start < win.size(); ++tail_start) {
+                        const SntWindowItem& w = win[tail_start];
+                        const std::string* en = cache.get(w.jp);
+                        const std::string resolved =
+                            en ? *en : (!w.cached_en.empty() ? w.cached_en : w.jp);
+                        tail_prev.emplace_back(w.speaker, format_snt_jp_en(w.jp, resolved));
+                        if (w.was_uncached) {
+                            ++seen_u;
+                            if (seen_u == salvaged) {
+                                ++tail_start;
+                                break;
+                            }
+                        }
+                    }
+                    if (tail_start < win.size()) {
+                        const std::vector<SntWindowItem> tail_win(
+                            win.begin() + static_cast<std::ptrdiff_t>(tail_start), win.end());
+                        execute_window(api, tail_win, tail_prev, slice_after, /*is_top_level=*/false);
+                    }
+                    return;
+                }
+            }
+
+            if (usable.size() == uncached_n) {
+                store_prefix_results(uncached_list, usable, uncached_n);
+                return;
+            }
+
+            // Single retry with full context when `end_turn` output is misaligned/incomplete.
+            const RawGeminiCallResult retry_res = call_with_rate_limit(
+                api,
+                build_user_prompt(build_window_lines(win), slice_prev, slice_after),
+                system_prompt(),
+                uncached_n,
+                /*is_top_level=*/false);
+            const auto retry_usable = usable_translations(retry_res.answer, uncached_n);
+            if (retry_usable.size() == uncached_n) {
+                store_prefix_results(uncached_list, retry_usable, uncached_n);
+            }
+        };
+
+    std::size_t cursor = 0u;
+    while (cursor < annotated.size()) {
+        // Advance past contiguous leading cached prefix lines into `<previous_context>`.
+        while (cursor < annotated.size()) {
+            const auto& [speaker, entry_ptr] = annotated[cursor];
+            const std::string jp(entry_ptr->at("text").get_string());
+            const auto resolved = resolve_snt_entry_en(*entry_ptr, jp, cache);
+            if (!resolved.has_value()) {
+                break;
+            }
+            previous_context.emplace_back(speaker, format_snt_jp_en(jp, *resolved));
+            ++cursor;
+        }
+        if (cursor >= annotated.size()) {
+            break;
+        }
+
+        // Slice a contiguous window up to `max_uncached` uncached lines, keeping
+        // mid-window cached turns inline as `[READ-ONLY CONTEXT]` in true
+        // chronological order (NEVER pushing mid-window cached lines into
+        // `previous_context` ahead of earlier uncached lines!).
+        std::vector<SntWindowItem> window;
+        std::size_t uncached_in_win = 0u;
+        std::size_t consecutive_cached_run = 0u;
+        while (cursor < annotated.size() && uncached_in_win < max_uncached) {
+            const auto& [speaker, entry_ptr] = annotated[cursor];
+            const std::string jp(entry_ptr->at("text").get_string());
+            const auto resolved = resolve_snt_entry_en(*entry_ptr, jp, cache);
+            if (resolved.has_value()) {
+                if (consecutive_cached_run >= static_cast<std::size_t>(CONTEXT_WINDOW)) {
+                    break;
+                }
+                ++consecutive_cached_run;
+                window.push_back(SntWindowItem{speaker, jp, *resolved, false});
+                ++cursor;
+                continue;
+            }
+            consecutive_cached_run = 0u;
+            ++uncached_in_win;
+            window.push_back(SntWindowItem{speaker, jp, {}, true});
+            ++cursor;
+        }
+
+        // Rewind trailing cached tail so it sits in `<context_after>` and rolls
+        // naturally into `<previous_context>` on the next batch.
+        while (!window.empty() && !window.back().was_uncached) {
+            window.pop_back();
+            --cursor;
         }
 
         std::vector<std::pair<std::string, std::string>> context_after;
         const std::size_t after_end = std::min(
-            annotated.size(), batch_end + static_cast<std::size_t>(CONTEXT_AFTER));
-        context_after.reserve(after_end - batch_end);
-        for (std::size_t i = batch_end; i < after_end; ++i) {
+            annotated.size(), cursor + static_cast<std::size_t>(CONTEXT_AFTER));
+        context_after.reserve(after_end - cursor);
+        for (std::size_t i = cursor; i < after_end; ++i) {
             const auto& [speaker, entry_ptr] = annotated[i];
             const std::string jp(entry_ptr->at("text").get_string());
-            if (const std::string* en = cache.get(jp)) {
-                context_after.emplace_back(speaker, *en);
-            } else {
-                context_after.emplace_back(speaker, jp);
-            }
+            const auto resolved = resolve_snt_entry_en(*entry_ptr, jp, cache);
+            context_after.emplace_back(
+                speaker,
+                resolved.has_value() ? format_snt_jp_en(jp, *resolved) : jp);
         }
 
         gemini::Client& api = client.get();
         print_context_window(previous_context);
 
-        translate_batch(cache, previous_context, needs_api, [&] {
-            return call_gemini(api, needs_api, previous_context, context_after);
-        });
+        try {
+            execute_window(api, window, previous_context, context_after, /*is_top_level=*/true);
+            if (consecutive_api_errors != nullptr) {
+                *consecutive_api_errors = 0;
+            }
+        } catch (const gemini::ZeroThoughtError&) {
+            throw;
+        } catch (const ConsecutiveApiAbortError&) {
+            throw;
+        } catch (const std::exception& e) {
+            log_info(std::string("    Batch error: ") + e.what());
+            if (consecutive_api_errors != nullptr) {
+                ++(*consecutive_api_errors);
+                if (*consecutive_api_errors >= kMaxConsecutiveApiErrors) {
+                    if (save_fn) {
+                        save_fn(cache);
+                    }
+                    throw ConsecutiveApiAbortError(
+                        "Aborting after " + std::to_string(*consecutive_api_errors) +
+                        " consecutive API failures: " + e.what());
+                }
+            }
+        }
+
+        // Advance `previous_context` strictly in chronological window order!
+        for (const SntWindowItem& w : window) {
+            const std::string* en = cache.get(w.jp);
+            const std::string resolved =
+                (en != nullptr && *en != w.jp && !is_failed_entry(w.jp, *en))
+                    ? *en
+                    : (!w.cached_en.empty() ? w.cached_en : w.jp);
+            previous_context.emplace_back(w.speaker, format_snt_jp_en(w.jp, resolved));
+        }
 
         const std::size_t max_retained_context =
             CONTEXT_WINDOW * kContextTrimMultiplier;
@@ -680,15 +1183,13 @@ void save_cache(const Cache& cache, const std::string& cache_file) {
 }
 
 bool is_failed_entry(const std::string& jp, const std::string& en) {
-    if (jp != en) {
+    if (jp.empty() && en.empty()) {
         return false;
     }
-    for (char c : jp) {
-        if (static_cast<unsigned char>(c) >= kNonAsciiThreshold) {
-            return true;
-        }
+    if (jp == en) {
+        return has_non_ascii_byte(jp);
     }
-    return false;
+    return !check_snt_line(jp, en).accepted;
 }
 
 std::size_t purge_failed_entries(Cache& cache) {
@@ -712,6 +1213,14 @@ void apply_line_result(Cache& cache,
                        const std::string& speaker, const std::string& jp,
                        const std::string& en) {
     if (en.empty()) {
+        previous_context.emplace_back(speaker, jp);
+        return;
+    }
+    const vn::llm::PreCacheVerdict verdict = check_snt_line(jp, en);
+    if (!verdict.accepted) {
+        log_info("    REJECTED [" +
+                 std::string(vn::llm::reject_reason_name(verdict.reason)) +
+                 "]: " + verdict.detail + " -- leaving line queued");
         previous_context.emplace_back(speaker, jp);
         return;
     }
@@ -745,9 +1254,19 @@ std::string build_user_prompt(
         user_prompt += "</previous_context>\n\n";
     }
     user_prompt += "<lines_to_translate>\n";
+    std::size_t uncached_count = 0u;
+    bool has_read_only = false;
     for (std::size_t i = 0; i < batch_lines.size(); ++i) {
-        user_prompt += std::to_string(i + 1) + ". [" + batch_lines[i].first + "] " +
-                       batch_lines[i].second + "\n";
+        if (batch_lines[i].first == kReadOnlyContextTag ||
+            batch_lines[i].first == "READ-ONLY CONTEXT") {
+            has_read_only = true;
+            user_prompt += std::string(kReadOnlyContextTag) + " " +
+                           batch_lines[i].second + "\n";
+        } else {
+            ++uncached_count;
+            user_prompt += std::to_string(uncached_count) + ". [" +
+                           batch_lines[i].first + "] " + batch_lines[i].second + "\n";
+        }
     }
     user_prompt += "</lines_to_translate>\n\n";
     if (!context_after.empty()) {
@@ -761,12 +1280,19 @@ std::string build_user_prompt(
         user_prompt += "</context_after>\n\n";
     }
     user_prompt +=
-        "Translate the " + std::to_string(batch_lines.size()) +
+        "Translate the " + std::to_string(uncached_count) +
         " numbered lines inside <lines_to_translate>. "
         "Use <previous_context> (if present) for scene continuity, and "
         "<context_after> (if present) for lookahead context (such as upcoming "
-        "wordplay, puns, or literal-vs-figurative reveals), but do NOT translate them. "
-        "Output EXACTLY " + std::to_string(batch_lines.size()) +
+        "wordplay, puns, or literal-vs-figurative reveals), but do NOT translate them. ";
+    if (has_read_only) {
+        user_prompt +=
+            "Lines marked [READ-ONLY CONTEXT] inside <lines_to_translate> are already "
+            "translated in chronological order for continuity -- do NOT output or number "
+            "[READ-ONLY CONTEXT] lines. ";
+    }
+    user_prompt +=
+        "Output EXACTLY " + std::to_string(uncached_count) +
         " numbered translations, one per line, "
         "following the formatting rules in the system prompt.";
     return user_prompt;
@@ -1000,76 +1526,24 @@ std::map<int, std::string> call_gemini(
     const std::vector<std::pair<std::string, std::string>>& previous_context,
     const std::vector<std::pair<std::string, std::string>>& context_after,
     UsageStats* out_usage) {
-    bj::object body;
-    body["model"] = MODEL;
-    body["max_tokens"] = compute_max_tokens(static_cast<int>(batch_lines.size()));
-    body["slice_size"] = static_cast<std::int64_t>(batch_lines.size());
-    bj::object sys_block;
-    sys_block["type"] = "text";
-    sys_block["text"] = system_prompt();
-    sys_block["cache_control"] = bj::object{{"type", "ephemeral"}};
-    body["system"] = bj::array{std::move(sys_block)};
-    bj::object msg;
-    msg["role"] = "user";
-    msg["content"] = build_user_prompt(batch_lines, previous_context, context_after);
-    body["messages"] = bj::array{std::move(msg)};
-
-    std::string effective_thinking_level;
-    switch (reasoning_control(MODEL)) {
-    case ReasoningControl::ThinkingLevel:
-        effective_thinking_level = THINKING_LEVEL;
-        body["thinking_config"] = bj::object{{"thinking_level", THINKING_LEVEL}};
-        break;
-    case ReasoningControl::None:
-        break;
-    }
-
-    const bj::value response = client.messages(bj::value(std::move(body)));
-    const Answer answer = read_answer(response);
-    const UsageStats usage = read_usage(response);
-    if (out_usage != nullptr) {
-        *out_usage = usage;
-    }
-
-    std::int64_t cache_create = 0;
-    if (const auto* u_v = response.get_object().if_contains("usage");
-        u_v != nullptr && u_v->is_object()) {
-        if (const auto* cc = u_v->get_object().if_contains("cache_creation_input_tokens");
-            cc != nullptr && cc->is_int64()) {
-            cache_create = cc->get_int64();
+    std::size_t uncached_count = 0u;
+    for (const auto& [speaker, jp] : batch_lines) {
+        (void)jp;
+        if (speaker != kReadOnlyContextTag && speaker != "READ-ONLY CONTEXT") {
+            ++uncached_count;
         }
     }
-
-    const std::string summary =
-        "lines=" + std::to_string(batch_lines.size()) + " stop_reason=" +
-        (answer.stop_reason.empty() ? std::string("(absent)") : answer.stop_reason) +
-        " in=" + std::to_string(usage.input_tokens) +
-        " out=" + std::to_string(usage.output_tokens) +
-        " thought=" + std::to_string(usage.thought_tokens) +
-        " cache_read=" + std::to_string(usage.cache_read_input_tokens) +
-        " cache_create=" + std::to_string(cache_create);
-
-    append_raw_answer(summary, answer.text);
-    log_info("=== GEMINI RAW ANSWER (" + summary + ") ===");
-    log_info(answer.text.substr(0, RAW_ANSWER_PREVIEW));
-    if (answer.text.size() > RAW_ANSWER_PREVIEW && !raw_answer_log().empty()) {
-        log_info("  [preview cut -- full answer appended to " + raw_answer_log() + "]");
-    }
-    log_info("=== END RAW ANSWER ===");
-
-    constexpr std::int64_t kZeroThoughtThreshold = 0;
-    if (vn::llm::is_guarded_thinking_mode(MODEL, effective_thinking_level) &&
-        batch_lines.size() >= vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
-        answer.stop_reason != "refusal" &&
-        usage.thought_tokens <= kZeroThoughtThreshold) {
-        log_info("    WARNING: guarded Gemini 4 batch returned 0 thought tokens "
-                 "(strike 1, lines=" +
-                 std::to_string(batch_lines.size()) +
-                 ") -- refusing to cache non-thinking output so the batch re-queues");
+    const RawGeminiCallResult res = invoke_snt_gemini_raw(
+        client,
+        build_user_prompt(batch_lines, previous_context, context_after),
+        system_prompt(),
+        uncached_count,
+        /*is_top_level=*/true,
+        out_usage);
+    if (res.zero_thought_refused) {
         return {};
     }
-
-    return usable_translations(answer, batch_lines.size());
+    return usable_translations(res.answer, uncached_count);
 }
 
 void translate_batch(Cache& cache,
@@ -1189,9 +1663,9 @@ int translate_all(const TranslateOptions& opt) {
                  (purged > 0 ? "  (those lines re-queue)" : ""));
     }
 
-    for (const auto& [jp, en] : name_translations_ordered()) {
-        cache.set_default(jp, en);
-    }
+    // Never seed `name_translations_ordered()` (including single-kanji/common-noun
+    // homographs `藍`, `雫`, `寧`, `水菜`, `猫`, etc.) into dialogue `cache`.
+    // Speaker plates (`type == "name"`) resolve directly via `name_translations()`.
 
     std::vector<std::tuple<std::string, std::int64_t, std::int64_t>> scripts_with_text;
     std::int64_t total_uncached = 0;
@@ -1213,8 +1687,9 @@ int translate_all(const TranslateOptions& opt) {
             }
             std::int64_t uncached = 0;
             for (const auto& ev : strings_v->get_array()) {
-                if (!cache.contains(
-                        std::string(ev.get_object().at("text").get_string()))) {
+                const auto& eobj = ev.get_object();
+                const std::string jp(eobj.at("text").get_string());
+                if (!resolve_snt_entry_en(eobj, jp, cache).has_value()) {
                     ++uncached;
                 }
             }
@@ -1239,6 +1714,7 @@ int translate_all(const TranslateOptions& opt) {
         log_info("\n=== Translating in script order ===");
         std::int64_t done_lines = 0;
         std::int64_t done_scripts = 0;
+        int consecutive_api_errors = 0;
         const auto start = std::chrono::steady_clock::now();
 
         try {
@@ -1257,7 +1733,8 @@ int translate_all(const TranslateOptions& opt) {
                 const bool stopped = translate_script(
                     client, all_scripts.at(script_name).get_object(), cache, opt.batch_size,
                     [&](const Cache& c) { save_cache(c, opt.cache_file); },
-                    opt.test_mode, opt.test_mode ? &batches_remaining : nullptr);
+                    opt.test_mode, opt.test_mode ? &batches_remaining : nullptr,
+                    &consecutive_api_errors);
                 done_lines += total_in_script;
                 ++done_scripts;
 
@@ -1280,6 +1757,10 @@ int translate_all(const TranslateOptions& opt) {
             save_cache(cache, opt.cache_file);
             log_info("\nTranslation pass done. Cache: " + std::to_string(cache.size()) +
                      " entries");
+        } catch (const ConsecutiveApiAbortError& abort_err) {
+            save_cache(cache, opt.cache_file);
+            log_info(std::string("\n[ERROR] ") + abort_err.what());
+            return kExitFailure;
         } catch (const gemini::ZeroThoughtError& e) {
             save_cache(cache, opt.cache_file);
             log_info(std::string("\n[ERROR] Zero-thought circuit breaker tripped: ") +
@@ -1300,15 +1781,19 @@ int translate_all(const TranslateOptions& opt) {
         for (auto& ev : strings_v->get_array()) {
             auto& entry = ev.get_object();
             std::string jp(entry.at("text").get_string());
-            if (const std::string* en = cache.get(jp)) {
+            const std::string* en = cache.get(jp);
+            if (en != nullptr && *en != jp && !is_failed_entry(jp, *en)) {
                 entry["translated"] = *en;
+            } else if (const auto resolved = resolve_snt_entry_en(entry, jp, cache);
+                       resolved.has_value() && *resolved != jp) {
+                entry["translated"] = *resolved;
             } else {
                 entry["translated"] = jp;
             }
         }
     }
 
-    write_file(opt.output_file, json_dump(all_scripts_v));
+    write_file_atomic(opt.output_file, json_dump(all_scripts_v));
     char sz[kStatsBufChars];
     std::snprintf(
         sz, sizeof(sz), "%.1f MB",

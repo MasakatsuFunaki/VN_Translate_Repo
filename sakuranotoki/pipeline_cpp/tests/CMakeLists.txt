@@ -43,7 +43,10 @@ target_link_libraries(ut_paths PRIVATE
 )
 gtest_discover_tests(ut_paths PROPERTIES LABELS "UT")
 
-snt_ct_test(ct_translation_roundtrip)
+add_executable(ct_translation_roundtrip ct_translation_roundtrip.cpp ../../proxy_dll/src/translator_logic.cpp)
+target_include_directories(ct_translation_roundtrip PRIVATE ../../proxy_dll/src)
+target_link_libraries(ct_translation_roundtrip PRIVATE snt_core GTest::gtest GTest::gtest_main)
+gtest_discover_tests(ct_translation_roundtrip PROPERTIES LABELS "CT")
 
 snt_st_test(st_corpus)
 target_compile_definitions(st_corpus PRIVATE
