@@ -587,8 +587,10 @@ TEST(TranslateSystemTest, MovingWindowCarbonJudgeAuditAcrossThreeNovelWindows) {
         return "[NARRATION] " + clean_jp;
     };
 
-    const fs::path cache_path = proj_dir / "script_output" / "translation_cache_gemini.json";
-    TranslationCache disk_cache = LoadCache(cache_path.u8string());
+    const ScopedTempDir judge_sandbox("oretsuba_st_judge_cache");
+    const fs::path repo_cache_path = proj_dir / "script_output" / "translation_cache_gemini.json";
+    const fs::path sandbox_cache_path = judge_sandbox.path() / "translation_cache_gemini.json";
+    TranslationCache disk_cache = LoadCache(repo_cache_path.u8string());
     bool cache_updated = false;
 
     GeminiClient client(api_key, kDefaultModel, proj_dir.u8string());
@@ -642,8 +644,8 @@ TEST(TranslateSystemTest, MovingWindowCarbonJudgeAuditAcrossThreeNovelWindows) {
         }
         judge_payload << "\n";
     }
-    if (cache_updated && fs::is_regular_file(cache_path)) {
-        SaveCache(cache_path.u8string(), disk_cache);
+    if (cache_updated) {
+        SaveCache(sandbox_cache_path.u8string(), disk_cache);
     }
 
     bj::object judge_req;

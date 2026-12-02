@@ -295,5 +295,33 @@ TEST(TsvParserUnitTest, PreservesTwoCharHeaderDelimiterAndHandlesCp932TrailByteB
         "#Sora\\02_03_004$&$\"Hello there.\"$");
 }
 
+TEST(TsvParserUnitTest, ReloadingShrinkingTsvClearsStaleEntriesAndAlignsBuiltinSpeakersWithGlossary) {
+    TranslationCatalog catalog;
+    ASSERT_EQ(
+        catalog.LoadFromString(
+            "「一行目」\t\"First line.\"\n"
+            "「二行目」\t\"Second line.\"\n"),
+        2U);
+    EXPECT_EQ(catalog.Size(), 2U);
+    EXPECT_TRUE(catalog.LookupTranslation("「一行目」").has_value());
+    EXPECT_TRUE(catalog.LookupTranslation("「二行目」").has_value());
+
+    // Shrinking reload ({A, B} -> {A}) must purge stale entry B completely.
+    ASSERT_EQ(catalog.LoadFromString("「一行目」\t\"Updated first line.\"\n"), 1U);
+    EXPECT_EQ(catalog.Size(), 1U);
+    EXPECT_EQ(catalog.LookupTranslation("「一行目」").value_or(""), "\"Updated first line.\"");
+    EXPECT_FALSE(catalog.LookupTranslation("「二行目」").has_value());
+
+    // Builtin fallback speakers match pipeline glossary spellings even on an empty TSV.
+    ASSERT_EQ(catalog.LoadFromString(""), 0U);
+    EXPECT_EQ(catalog.Size(), 0U);
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("京")).value_or(""), "Kyo");
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("優")).value_or(""), "Yu");
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("蔵人")).value_or(""), "Kurando");
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("狩男")).value_or(""), "Karuo");
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("プラチナ")).value_or(""), "Platinum");
+    EXPECT_EQ(catalog.LookupSpeaker(TranslationCatalog::Utf8ToCp932("香田")).value_or(""), "Kohda");
+}
+
 }  // namespace
 }  // namespace oretsuba::proxy

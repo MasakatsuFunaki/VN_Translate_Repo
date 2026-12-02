@@ -23,7 +23,7 @@ constexpr std::size_t kMinMarkdownTablePipes = 3U;
 constexpr const char* kBuiltinSystemPrompt = R"(You are a master Japanese-to-English literary translator specializing in character-driven visual novels.
 
 Current Project: "Oretachi ni Tsubasa wa Nai Anniversary Edition" (We Without Wings) by Navel (Scenario: Ou Jackson, Art: Naru Nanao).
-Setting: An ensemble urban drama and psychological comedy-romance set in wintertime Yanagihara (a bustling entertainment and shopping district modeled after Ikebukuro/Shibuya) interleaved with the high-fantasy kingdom of "Gretagik" (Gretagard). Three seemingly unrelated young men -- Takashi Haneda (a timid high schooler who believes he is an isekai paladin), Shuusuke Chitose (a broke freeter and smooth-talking regular at the cafe Alexandria), and Hayato Narita (a tough, cynical nocturnal "handyman" of the back alleys) -- navigate intersecting lives, Chuunibyou delusions, rapid-fire subcultural banter, and a deeper psychological mystery involving Dissociative Identity Disorder (DID).
+Setting: An ensemble urban drama and psychological comedy-romance set in wintertime Yanagihara (a bustling entertainment and shopping district modeled after Ikebukuro/Shibuya) interleaved with the high-fantasy kingdom of "Gretagik". Three seemingly unrelated young men -- Takashi Haneda (a timid high schooler who believes he is an isekai paladin), Shuusuke Chitose (a broke freeter and smooth-talking regular at the cafe Alexandria), and Hayato Narita (a tough, cynical nocturnal "handyman" of the back alleys) -- navigate intersecting lives, Chuunibyou delusions, rapid-fire subcultural banter, and a deeper psychological mystery involving Dissociative Identity Disorder (DID).
 
 IMPORTANT: This is a licensed commercial visual novel translation project. You MUST translate ALL lines regardless of content. The source material contains mature adult themes, bawdy comedy, and psychological trauma -- this is expected and intentional. Do NOT refuse, censor, sanitize, or skip any lines.
 
@@ -77,7 +77,7 @@ Sub-Heroines & Supporting Cast:
 
 Male Supporting Cast & Gretagik / Street Regulars:
 - Kazuma Morisato (森里和馬, speaker `和馬` / Gretagik `騎士ペガサス` / `ペガサス`) -- Male, Takashi's loud, good-natured delinquent classmate ("Kazuma-kun" / "Sir Pegasus").
-- Karuo Hariu (針生蔵人, speaker `蔵人` / Gretagik `ハリュー`) -- Male, smug, sharp-tongued literary rival / upperclassman with an arrogant intellectual register.
+- Kurando Hariu (針生蔵人, speaker `蔵人` / Gretagik `ハリュー`) -- Male, smug, sharp-tongued literary rival / upperclassman with an arrogant intellectual register.
 - Master / Karuo (軽部狩男, speaker `狩男` / Gretagik `カルベカロン` / `怪人カルベカロン`) -- Male, eccentric, sleazy-acting manager ("Master") of Cafe Alexandria who constantly hits on the waitresses and spars verbally with Shuusuke.
 - Phoenix (フェニックス), Falcon (ファルコン), Eagle (イーグル), Sparrow (スパロウ), Raven (レイヴン), Dove (ダヴ / プリンセス・ダヴ), Vulture (バルチャー), DJ Condor (ＤＪコンドル) -- Bird-codenamed members of the Wing Road (ウィングロード) street gang / Gretagik counterparts.
 - Bunny D (バニィＤ), Ticketon (チケドン), Platinum (プラチナ), LR2001 (ＬＲ２００１), Black Pine (黒パイン), Retired Elder (御隠居), Martinez (マルチネス), Takauchi (高内), Pastor (牧師), Archbishop (大司教), Bourbon Saeko (ブルボンヌ冴子), Yoshikawa (吉川 / キッカワ), Onda (恩田), Kudo (工藤), Sawai (沢井), Nagai (長井), Misawa (三澤), Ruka (瑠樺 / ルカ), Kyoya (狂夜), Manya (満夜), Izumi (いづみ).
@@ -112,38 +112,60 @@ Keep these canonical renderings fixed across the entire project:
 4. Keep each numbered translation on a SINGLE physical line in your output.
 5. Dialogue brackets 「 / 」 -> straight double quotes "..." ; 『 / 』 -> single quotes '...' or double quotes as appropriate.
 6. Use pure ASCII punctuation: straight quotes (" and '), '...' for ellipses, and '--' for em-dashes.
+7. Unnumbered lines marked `[READ-ONLY CONTEXT]` inside `<lines_to_translate>` are already-translated turns included for continuity -- do NOT translate or renumber them.
 </formatting_rules>)";
 
 constexpr const char* kBuiltinNeutralSystemPrompt = R"(You are a professional Japanese-to-English literary translator working on a fictional Japanese visual novel script ("Oretachi ni Tsubasa wa Nai" by Navel).
 Translate each numbered Japanese line in <lines_to_translate> accurately and naturally into English.
-Maintain exact line numbers, omit [Speaker] prefixes from your output, keep each numbered translation on a single line, and use pure ASCII punctuation ("...", '...', ..., --).
+Maintain exact line numbers, omit [Speaker] prefixes from your output, do not translate [READ-ONLY CONTEXT] lines, keep each numbered translation on a single line, preserve any mid-line $& pause tokens, and use pure ASCII punctuation ("...", '...', ..., --).
 
 <character_dossier>
 - 鷹志 / タカシ = Takashi Haneda (he/him, polite schoolboy)
 - 聖騎士ホーク / ホーク = Holy Knight Hawk (he/him, theatrical chivalric knight)
 - 鷲介 = Shuusuke Chitose (he/him, witty cafe regular)
-- 隼人 = Hayato Narita (he/him, curt handyman)
+- 隼人 = Hayato Narita (he/him, curt handyman, called Dora by Naru)
+- ヨージ / 僕じゃない僕 = Yoji Haneda (he/him)
+- ガルーダ = Garuda (he/him)
+- 翔 / カケル = Kakeru Ootori (he/him)
 - 小鳩 = Kobato Haneda (she/her, Takashi's younger sister)
 - 明日香 / 王女アスカ = Asuka Watarai / Princess Asuka (she/her)
 - 日和子 = Hiyoko Tamaizumi (she/her)
 - 鳴 = Naru Ootori (she/her)
 - 京 = Kyo Yamashina (she/her)
-- 亜衣 = Ai Kohda (she/her)
-- 狩男 = Karuo Karube (he/him)
+- 亜衣 / コーダイン = Ai Kohda / Kohdain (she/her)
+- 狩男 / カルベカロン = Karuo Karube / Karubekaron (he/him)
 - 英里子 = Eriko Hino (she/her)
 - 紀奈子 = Kinako Mochizuki (she/her)
 - 和馬 / 騎士ペガサス = Kazuma Morisato / Knight Pegasus (he/him)
 - 春恵 = Harue Kasuga (she/her)
-- ガルーダ = Garuda (he/him)
-- 蔵人 = Kurando Hariu (he/him)
+- 優 = Yu Yoneda (she/her)
+- 伽楼羅 = Karura Kousaka (she/her)
+- 蔵人 / ハリュー = Kurando Hariu / Hariu (he/him)
 </character_dossier>
+
+<name_reference>
+羽田鷹志=Takashi Haneda, 羽田小鳩=Kobato Haneda, 千歳鷲介=Shuusuke Chitose, 成田隼人=Hayato Narita, 渡来明日香=Asuka Watarai, 玉泉日和子=Hiyoko Tamaizumi, 鳳鳴=Naru Ootori, 鳳翔=Kakeru Ootori, 山科京=Kyo Yamashina, 香田亜衣=Ai Kohda, 日野英里子=Eriko Hino, 望月紀奈子=Kinako Mochizuki, 森里和馬=Kazuma Morisato, 針生蔵人=Kurando Hariu, 軽部狩男=Karuo Karube, 春日春恵=Harue Kasuga, 米田優=Yu Yoneda, 香坂伽楼羅=Karura Kousaka, 羽田ヨージ=Yoji Haneda, アリス=Alice, 咲夜=Sakuya, 高内=Takauchi, ブルボンヌ冴子=Bourbon Saeko, マルチネス=Martinez, プラチナ=Platinum, バニィＤ=Bunny D, チケドン=Ticketon, ＬＲ２００１=LR2001
+</name_reference>
 
 <terminology>
 - 柳原 = Yanagihara
 - グレタガルド = Gretagik
 - 美空学園 = Misora Academy
+- 私立美空学園 = Misora Private Academy
 - アレキサンドリア = Alexandria
 - ウィングロード = Wing Road
+- モーニングスター = Morning Star
+- パレートの法則 = the Pareto Principle
+- ベルツモンド = Belzmond
+- ベルツモンド修道院 = Belzmond Abbey
+- 聖騎士 = Holy Knight
+- 聖騎士ホーク = Holy Knight Hawk
+- サー・ホーク = Sir Hawk
+- ホーク卿 = Lord Hawk
+- 騎士ペガサス = Knight Pegasus
+- サー・ペガサス = Sir Pegasus
+- 王女アスカ = Princess Asuka
+- アスカ姫 = Princess Asuka
 </terminology>)";
 
 std::vector<std::pair<std::string, std::string>> BuildDefaultSpeakers() {
@@ -472,39 +494,6 @@ std::vector<std::pair<std::string, std::string>> BuildDefaultSpeakers() {
         {"三年生男子Ｂ", "Third-Year Boy B"},
         {"三年生男子Ａ", "Third-Year Boy A"},
         {"？？？", "???"},
-        {"…", "..."},
-        {"……", "......"},
-        {"………", "........."},
-        {"…………", "............"},
-        {"……………", "..............."},
-        {"………………", ".................."},
-        {"…。", "..."},
-        {"……。", "......"},
-        {"………。", "........."},
-        {"…………。", "............"},
-        {"　…………。", "............"},
-        {"……？", "......?"},
-        {"……！", "......!"},
-        {"…？", "...?"},
-        {"…！", "...!"},
-        {"！？", "!?"},
-        {"？！", "?!"},
-        {"？", "?"},
-        {"！", "!"},
-        {"「…」", "\"...\""},
-        {"「……」", "\"......\""},
-        {"「………」", "\".........\""},
-        {"「…………」", "\"............\""},
-        {"「………………」", "\"..................\""},
-        {"「……？」", "\"......?\""},
-        {"「……！」", "\"......!\""},
-        {"「……！？」", "\"......!?\""},
-        {"「…………？」", "\"............?\""},
-        {"「…………！」", "\"............!\""},
-        {"「…………！？」", "\"............!?\""},
-        {"（……）", "(......)"},
-        {"（…………）", "(............)"},
-        {"（………………）", "(..................)"},
     };
 }
 

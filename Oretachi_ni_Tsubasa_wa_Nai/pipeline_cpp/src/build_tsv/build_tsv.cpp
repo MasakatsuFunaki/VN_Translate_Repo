@@ -443,7 +443,7 @@ struct TsvBuilder::Impl {
             tsv_buffer += en_col;
             tsv_buffer += '\n';
         }
-        WriteFileBytes(out_tsv, tsv_buffer);
+        WriteFileAtomic(out_tsv, tsv_buffer);
 
         LogInfo("Generated " + out_tsv);
         LogInfo("  Entries:    " + FormatWithCommas(static_cast<long long>(summary.entry_count)) +

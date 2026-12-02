@@ -89,8 +89,19 @@ public:
 
         std::map<int, std::string> out;
         for (std::size_t i = 0; i < prompt_lines.size(); ++i) {
-            out[static_cast<int>(i + 1U)] =
-                "Translated line #" + std::to_string(i + 1U);
+            const std::string& pline = prompt_lines[i];
+            const bool has_gretagik =
+                pline.find("グレタガルド") != std::string::npos;
+            const bool is_corner_quoted =
+                pline.find("「") != std::string::npos ||
+                pline.find("『") != std::string::npos;
+            std::string body = has_gretagik
+                                   ? ("Is this Gretagik? Line #" + std::to_string(i + 1U) + ".")
+                                   : ("Translated line #" + std::to_string(i + 1U) + ".");
+            if (is_corner_quoted) {
+                body = "\"" + body + "\"";
+            }
+            out[static_cast<int>(i + 1U)] = std::move(body);
         }
         return out;
     }
@@ -574,7 +585,7 @@ TEST(TranslateUnitTest, GeminiClientTracksThoughtTelemetryAcrossValidFailingVali
     static constexpr std::int64_t kFirstCallThoughts = 960;
     static constexpr std::int64_t kSecondCallThoughts = 640;
     static constexpr std::int64_t kCombinedThoughts = 1600;
-    static constexpr std::int64_t kSingleLineBatchMaxTokensFloor = vn::llm::kMinOutputTokensFloor;
+    static constexpr std::int64_t kExpectedMediumMaxOutputTokens = vn::llm::kMaxOutputTokensCeiling;
 
     std::vector<std::string> captured_targets;
     std::vector<bj::value> captured_requests;
@@ -656,7 +667,7 @@ TEST(TranslateUnitTest, GeminiClientTracksThoughtTelemetryAcrossValidFailingVali
               "/v1beta/models/gemini-4-carbon:generateContent?key=synthetic-unit-key");
     const auto& wire_gen_cfg =
         captured_requests[0].as_object().at("generationConfig").as_object();
-    EXPECT_EQ(wire_gen_cfg.at("maxOutputTokens").as_int64(), kSingleLineBatchMaxTokensFloor);
+    EXPECT_EQ(wire_gen_cfg.at("maxOutputTokens").as_int64(), kExpectedMediumMaxOutputTokens);
     EXPECT_EQ(wire_gen_cfg.at("thinkingConfig").as_object().at("thinkingLevel").as_string(),
               "MEDIUM");
     EXPECT_EQ(wire_gen_cfg.at("thinkingConfig").as_object().if_contains("thinkingBudget"),
@@ -1070,8 +1081,9 @@ TEST(TranslateUnitTest, GeminiClientRefusesStrikeOneCachingAndPreservesBatchZero
                std::to_string(thoughts) + "}}";
     };
 
-    // Part A: Unparseable Batch 1 reply must NOT call record_top_level_batch_completed(),
-    // so the immediate context-free retry on Batch 1 still enforces 1-strike abort at 4 lines.
+    // Part A: Unparseable top-level Batch 1 reply splits into 2 + 2 contextual Track A
+    // sub-slices (`is_top_level = false`) and must NOT call record_top_level_batch_completed(),
+    // so the next top-level Batch of 4 lines still enforces 1-strike abort on 0 thoughts.
     {
         std::size_t calls = 0U;
         auto unparsed_then_zero_transport = [&](std::string_view /*target*/,
@@ -1094,6 +1106,12 @@ TEST(TranslateUnitTest, GeminiClientRefusesStrikeOneCachingAndPreservesBatchZero
                     })json",
                 };
             }
+            if (calls <= 3U) {
+                return HttpResponse{
+                    kHttpOk,
+                    make_numbered_wire_reply(2U, 300),
+                };
+            }
             return HttpResponse{
                 kHttpOk,
                 make_numbered_wire_reply(kInitialGuardLines, 0),
@@ -1101,6 +1119,14 @@ TEST(TranslateUnitTest, GeminiClientRefusesStrikeOneCachingAndPreservesBatchZero
         };
 
         GeminiClient client("synthetic-unit-key", kDefaultModel, {}, unparsed_then_zero_transport);
+        const auto recovered_split = TranslateBatchWithFallback(
+            client,
+            make_lines(kInitialGuardLines),
+            {"[Takashi] Prior context"},
+            {"[Asuka] Lookahead context"});
+        EXPECT_EQ(recovered_split.size(), kInitialGuardLines);
+        EXPECT_EQ(calls, 3U);
+
         EXPECT_THROW(
             (void)TranslateBatchWithFallback(
                 client,
@@ -1108,7 +1134,7 @@ TEST(TranslateUnitTest, GeminiClientRefusesStrikeOneCachingAndPreservesBatchZero
                 {"[Takashi] Prior context"},
                 {"[Asuka] Lookahead context"}),
             ZeroThoughtError);
-        EXPECT_EQ(calls, 2U);
+        EXPECT_EQ(calls, 4U);
     }
 
     // Part B: After valid Batch 1, 15-line 0-thought batch is accepted (B-1), 16-line 0-thought
@@ -1271,4 +1297,260 @@ TEST(TranslateUnitTest, StrictCp932ValidationAndLatinFoldingGuardCacheIntegrity)
     EXPECT_EQ(cache.Size(), kExpectedSurvivingCacheEntries);
     EXPECT_NE(cache.Find("鷹志"), nullptr);
     EXPECT_NE(cache.Find("「クレープだよ！」"), nullptr);
+}
+
+TEST(TranslateUnitTest, ShiftProofParserSalvagesMaxTokensAndPreservesNumericContinuations) {
+    // Wrapped numeric phrases ("20 minutes", bare "12", "3.14", "10:30") must join
+    // onto the active entry rather than hijacking numbered indices.
+    const StrictParsedBatch multi = ParseNumberedResponseStrict(
+        "1. \"Wait here for\n20 minutes or\n12\nseconds at\n10:30.\"\n"
+        "2. Pi is roughly\n3.14 in class.\n",
+        2);
+    EXPECT_EQ(multi.rejected, 0);
+    ASSERT_EQ(multi.entries.size(), 2U);
+    EXPECT_EQ(multi.entries.at(1), "\"Wait here for 20 minutes or 12 seconds at 10:30.\"");
+    EXPECT_EQ(multi.entries.at(2), "Pi is roughly 3.14 in class.");
+
+    // Gapped, duplicate, out-of-range, and bare [Speaker]-only lines reject on STOP.
+    const char* const kInvalidBatches[] = {
+        "1. \"One.\"\n3. \"Shifted after missing two.\"\n",
+        "1. \"One.\"\n1. \"Duplicate one.\"\n",
+        "1. [Takashi]\n2. \"Two.\"\n",
+        "1. \"One.\"\n2. \"Two.\"\n3. \"Extra.\"\n",
+    };
+    for (const char* raw : kInvalidBatches) {
+        SCOPED_TRACE(raw);
+        const BatchSliceOutcome out = ExtractUsableBatchTranslations(raw, "STOP", 2U);
+        EXPECT_EQ(out.kind, BatchStopKind::UnusableUnblocked);
+        EXPECT_TRUE(out.translations.empty());
+    }
+
+    // MAX_TOKENS unwraps an unclosed leading ``` fence and salvages 1..(K-1) only.
+    const BatchSliceOutcome salvaged = ExtractUsableBatchTranslations(
+        "```text\n1. \"First complete.\"\n2. \"Second complete.\"\n3. \"Cut off mid",
+        "MAX_TOKENS",
+        4U);
+    EXPECT_EQ(salvaged.kind, BatchStopKind::MaxTokensPartial);
+    ASSERT_EQ(salvaged.translations.size(), 2U);
+    EXPECT_EQ(salvaged.translations.at(1), "\"First complete.\"");
+    EXPECT_EQ(salvaged.translations.at(2), "\"Second complete.\"");
+    EXPECT_EQ(salvaged.translations.count(3), 0U);
+}
+
+TEST(TranslateUnitTest, SpeakerGatePreservesAbbreviationPeriodsAndMultiPauseCountsWithoutCollision) {
+    SpeakerGate gate;
+    const std::string abbrev = gate.PreserveInlineControls(
+        "「ミスターは待った。$&それから歩いた。」",
+        "\"Mr. Smith waited quietly. Then he walked toward Yanagihara.\"");
+    EXPECT_EQ(abbrev.find("Mr.$&"), std::string::npos) << abbrev;
+    EXPECT_EQ(abbrev.find("Mr. $&"), std::string::npos) << abbrev;
+    EXPECT_NE(abbrev.find("quietly. $&Then"), std::string::npos) << abbrev;
+
+    const std::string with_wrap_bs = gate.PreserveInlineControls(
+        "「一歩目！$&二歩目！$&三歩目！」",
+        "\"Step one!\\Step two! Step three!\"");
+    EXPECT_EQ(with_wrap_bs.find("\\$&"), std::string::npos) << with_wrap_bs;
+    std::size_t pause_count = 0U;
+    for (std::size_t pos = 0U;
+         (pos = with_wrap_bs.find("$&", pos)) != std::string::npos;
+         pos += 2U) {
+        ++pause_count;
+    }
+    EXPECT_EQ(pause_count, 2U);
+}
+
+TEST(TranslateUnitTest, TwoTrackRecoveryDistinguishesUnblockedSplitFromRefusalLeafIsolation) {
+    namespace bj = boost::json;
+    static constexpr unsigned kHttpOk = static_cast<unsigned>(vn::llm::kHttpStatusOk);
+
+    // Track A: Thought-spiral ("no non-thought text output") on 4 lines splits into 2 + 2
+    // while preserving <previous_context>, <context_after>, and full SystemPrompt.
+    {
+        std::vector<bj::object> wire_reqs;
+        GeminiClient client(
+            "synthetic-unit-key",
+            kDefaultModel,
+            {},
+            [&](std::string_view /*target*/,
+                std::string_view body,
+                int /*timeout_sec*/) -> HttpResponse {
+                wire_reqs.push_back(bj::parse(body).as_object());
+                if (wire_reqs.size() == 1U) {
+                    return HttpResponse{
+                        kHttpOk,
+                        R"json({
+                          "candidates": [{
+                            "content": {"role": "model", "parts": [{"thought": true, "text": "overthinking"}]},
+                            "finishReason": "MAX_TOKENS"
+                          }],
+                          "usageMetadata": {"promptTokenCount": 200, "thoughtsTokenCount": 65536}
+                        })json",
+                    };
+                }
+                return HttpResponse{
+                    kHttpOk,
+                    R"json({
+                      "candidates": [{
+                        "content": {"role": "model", "parts": [
+                          {"thought": true, "text": "ok"},
+                          {"text": "1. \"Sub line one.\"\n2. \"Sub line two.\""}
+                        ]},
+                        "finishReason": "STOP"
+                      }],
+                      "usageMetadata": {"promptTokenCount": 120, "candidatesTokenCount": 16, "thoughtsTokenCount": 240}
+                    })json",
+                };
+            });
+
+        const auto res = TranslateBatchWithFallback(
+            client,
+            {"[Takashi] 「一」", "[Kobato] 「二」", "[Asuka] 「三」", "[Shuusuke] 「四」"},
+            {"[Hayato] JP: 「前」 | EN: \"Prior.\""},
+            {"[Naru] 「後」"});
+        ASSERT_EQ(res.size(), 4U);
+        ASSERT_EQ(wire_reqs.size(), 3U);
+        for (std::size_t i = 0U; i < wire_reqs.size(); ++i) {
+            SCOPED_TRACE(i);
+            const std::string sys_txt(
+                wire_reqs[i].at("systemInstruction").as_object().at("parts").as_array()[0]
+                    .as_object().at("text").as_string());
+            const std::string usr_txt(
+                wire_reqs[i].at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                    .as_object().at("text").as_string());
+            EXPECT_NE(sys_txt.find("Oretachi ni Tsubasa wa Nai Anniversary Edition"),
+                      std::string::npos);
+            EXPECT_NE(usr_txt.find("<previous_context>"), std::string::npos);
+            EXPECT_NE(usr_txt.find("<context_after>"), std::string::npos);
+        }
+    }
+
+    // Track B: PROHIBITED_CONTENT on line 2 of 4 bisects WITH context + SystemPrompt down to
+    // size == 1, then retries ONLY the refused size == 1 leaf with {} + NeutralSystemPrompt
+    // (containing <name_reference>), clipping the blocked leaf out of right-half context.
+    {
+        std::vector<bj::object> wire_reqs;
+        GeminiClient client(
+            "synthetic-unit-key",
+            kDefaultModel,
+            {},
+            [&](std::string_view /*target*/,
+                std::string_view body,
+                int /*timeout_sec*/) -> HttpResponse {
+                const bj::object req_obj = bj::parse(body).as_object();
+                wire_reqs.push_back(req_obj);
+                const std::string usr_txt(
+                    req_obj.at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                        .as_object().at("text").as_string());
+                const std::string sys_txt(
+                    req_obj.at("systemInstruction").as_object().at("parts").as_array()[0]
+                        .as_object().at("text").as_string());
+
+                const std::size_t lt_open = usr_txt.find("<lines_to_translate>");
+                const std::size_t lt_close = usr_txt.find("</lines_to_translate>");
+                const std::string lt_sec = usr_txt.substr(lt_open, lt_close - lt_open);
+                const bool has_spicy = lt_sec.find("「過激台詞」") != std::string::npos;
+                const bool is_neutral = sys_txt.find("<name_reference>") != std::string::npos;
+
+                if (has_spicy && !is_neutral) {
+                    return HttpResponse{
+                        kHttpOk,
+                        R"json({"candidates":[{"content":{"parts":[]},"finishReason":"PROHIBITED_CONTENT"}]})json",
+                    };
+                }
+                if (has_spicy && is_neutral) {
+                    return HttpResponse{
+                        kHttpOk,
+                        R"json({
+                          "candidates":[{"content":{"parts":[{"text":"1. \"Isolated neutral leaf.\""}]},"finishReason":"STOP"}],
+                          "usageMetadata":{"promptTokenCount":80,"candidatesTokenCount":8,"thoughtsTokenCount":100}
+                        })json",
+                    };
+                }
+                const bool has_two = lt_sec.find("\n2. ") != std::string::npos;
+                const std::string reply_txt =
+                    has_two ? "1. \"Clean A.\"\n2. \"Clean B.\"" : "1. \"Clean single.\"";
+                bj::object ok_resp;
+                ok_resp["candidates"] = bj::array{bj::object{
+                    {"content", bj::object{{"parts", bj::array{bj::object{{"text", reply_txt}}}}}},
+                    {"finishReason", "STOP"},
+                }};
+                ok_resp["usageMetadata"] = bj::object{
+                    {"promptTokenCount", 100},
+                    {"candidatesTokenCount", 12},
+                    {"thoughtsTokenCount", 200},
+                };
+                return HttpResponse{kHttpOk, bj::serialize(ok_resp)};
+            });
+
+        const auto res = TranslateBatchWithFallback(
+            client,
+            {"[Takashi] 「無実一」", "[Asuka] 「過激台詞」", "[Kobato] 「無実三」", "[Shuusuke] 「無実四」"},
+            {"[Hayato] JP: 「導入」 | EN: \"Intro.\""},
+            {"[Naru] 「展望」"});
+        ASSERT_EQ(res.size(), 4U);
+        EXPECT_EQ(res.at(2), "\"Isolated neutral leaf.\"");
+
+        std::size_t neutral_leaf_calls = 0U;
+        for (std::size_t i = 0U; i < wire_reqs.size(); ++i) {
+            const std::string sys_txt(
+                wire_reqs[i].at("systemInstruction").as_object().at("parts").as_array()[0]
+                    .as_object().at("text").as_string());
+            const std::string usr_txt(
+                wire_reqs[i].at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                    .as_object().at("text").as_string());
+            if (sys_txt.find("<name_reference>") != std::string::npos) {
+                ++neutral_leaf_calls;
+                EXPECT_EQ(usr_txt.find("2. "), std::string::npos);
+                EXPECT_EQ(usr_txt.find("<previous_context>"), std::string::npos);
+                EXPECT_EQ(usr_txt.find("<context_after>"), std::string::npos);
+                EXPECT_NE(sys_txt.find("針生蔵人=Kurando Hariu"), std::string::npos);
+                EXPECT_NE(sys_txt.find("グレタガルド = Gretagik"), std::string::npos);
+            } else {
+                EXPECT_NE(usr_txt.find("<previous_context>"), std::string::npos);
+            }
+        }
+        EXPECT_EQ(neutral_leaf_calls, 1U);
+
+        // Final call (right half [3, 4]) must have clipped the blocked leaf out of <previous_context>.
+        const std::string right_usr_txt(
+            wire_reqs.back().at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                .as_object().at("text").as_string());
+        EXPECT_EQ(right_usr_txt.find("「過激台詞」"), std::string::npos);
+        EXPECT_NE(right_usr_txt.find("\"Clean single.\""), std::string::npos);
+    }
+}
+
+TEST(TranslateUnitTest, PreCacheTextGuardRejectsRomajiJapaneseGlossaryDriftAndParityViolations) {
+    struct GuardCase {
+        const char* name;
+        const char* jp;
+        const char* en;
+        bool expect_failed;
+    };
+    constexpr GuardCase kCases[] = {
+        {"valid_gretagik_dialogue", "「ここはグレタガルドなのか？」", "\"Is this Gretagik?\"", false},
+        {"valid_kurando_hariu", "「針生蔵人の原稿だ」", "\"It's Kurando Hariu's manuscript.\"", false},
+        {"valid_mineral_ore_exempt", "「鉄鉱石を運ぶ」", "\"Hauling iron ore.\"", false},
+        {"valid_onii_chan_when_in_jp", "「お兄ちゃん、行こう！」", "\"Onii-chan, let's go!\"", false},
+        {"valid_midline_pause_parity", "「待て！$&行くな！」", "\"Wait!$&Don't go!\"", false},
+        {"reject_romaji_boku", "「僕は知らない」", "\"Boku doesn't know.\"", true},
+        {"reject_romaji_ore_pronoun", "「俺はお金がない」", "\"Ore has no money.\"", true},
+        {"reject_translator_note", "「先輩だ」", "\"He's my senpai (TL: upperclassman).\"", true},
+        {"reject_leaked_kanji_name", "「こんにちは、人見」", "\"Hello, 人見.\"", true},
+        {"reject_leaked_hiragana", "「……どうして？」", "\"...どうして?\"", true},
+        {"reject_halfwidth_katakana", "「テスト」", "\"Test ｱ\"", true},
+        {"reject_fullwidth_ascii", "「テスト」", "\"Test Ａ\"", true},
+        {"reject_hariu_karuo_drift", "「針生蔵人が来た」", "\"Karuo Hariu arrived.\"", true},
+        {"reject_gretagard_drift", "「ここはグレタガルドだ」", "\"This is Gretagard.\"", true},
+        {"reject_unknown_alias_on_takashi", "「羽田鷹志は走る」", "\"Takeshi Haneda runs.\"", true},
+        {"reject_dropped_dollar_amp", "「待て！$&行くな！」", "\"Wait! Don't go!\"", true},
+        {"reject_extra_dollar_amp", "「待て！」", "\"Wait!$&Stop!\"", true},
+        {"reject_unbalanced_quotes", "「おはよう」", "\"Good \"morning.\"", true},
+        {"reject_missing_outer_quotes", "「おはよう」", "Good morning.", true},
+    };
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_EQ(IsFailedEntry(tc.jp, tc.en), tc.expect_failed)
+            << "jp=" << tc.jp << " en=" << tc.en;
+    }
 }
