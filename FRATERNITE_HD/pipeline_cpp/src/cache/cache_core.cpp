@@ -11,6 +11,7 @@
 #include "cache/glossary.h"
 #include "cache/speaker_gate.h"
 #include "common/util.h"
+#include "vn/llm/text_guard.h"
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +24,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
@@ -38,15 +40,10 @@ namespace {
 constexpr char32_t kOpenBracket = 0x300C;   // 「
 constexpr char32_t kCloseBracket = 0x300D;  // 」
 constexpr char32_t kOpenDouble = 0x300E;    // 『
+constexpr char32_t kCloseDouble = 0x300F;   // 』
 constexpr char32_t kCjkSymbolsBegin = 0x3000;
 constexpr char32_t kCjkSymbolsEnd = 0x303F;
 constexpr char32_t kFullwidthOpenParen = 0xFF08;
-constexpr char32_t kHiraganaBegin = 0x3041;
-constexpr char32_t kHiraganaEnd = 0x3096;
-constexpr char32_t kKatakanaBegin = 0x30A1;
-constexpr char32_t kKatakanaEnd = 0x30FA;
-constexpr char32_t kKanjiBegin = 0x4E00;
-constexpr char32_t kKanjiEnd = 0x9FFF;
 constexpr char32_t kFullwidthZero = 0xFF10;
 constexpr char32_t kFullwidthNine = 0xFF19;
 
@@ -141,21 +138,28 @@ bool is_small_kana_only(const std::string& text) {
     return any;
 }
 
-// Strip a leading [SPEAKER] tag. Accepts '&' for names like "R&B".
+// Strip a leading [SPEAKER] tag. Accepts digits, '-', and '&' so real glossary
+// tags like "[Man 1]", "[Middle-aged Man (Sonoda H)]", and "[R&B]" strip cleanly.
 std::string strip_speaker_tag(const std::string& line) {
     const std::vector<char32_t> cps = utf8_decode(line);
     if (cps.empty() || cps[0] != '[') {
         return line;
     }
     const auto tag_char = [](char32_t cp) {
-        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') || cp == '(' ||
-               cp == ')' || cp == '\'' || cp == '&' || cp == '?' || is_unicode_space(cp);
+        return (cp >= 'A' && cp <= 'Z') || (cp >= 'a' && cp <= 'z') ||
+               (cp >= '0' && cp <= '9') || cp == '-' || cp == '(' || cp == ')' ||
+               cp == '\'' || cp == '&' || cp == '?' || is_unicode_space(cp);
     };
     std::size_t i = 1;
+    bool has_alpha_or_qmark = false;
     while (i < cps.size() && tag_char(cps[i])) {
+        if ((cps[i] >= 'A' && cps[i] <= 'Z') || (cps[i] >= 'a' && cps[i] <= 'z') ||
+            cps[i] == '?') {
+            has_alpha_or_qmark = true;
+        }
         ++i;
     }
-    if (i == 1 || i >= cps.size() || cps[i] != ']') {
+    if (!has_alpha_or_qmark || i == 1 || i >= cps.size() || cps[i] != ']') {
         return line;
     }
     ++i;
@@ -233,7 +237,9 @@ std::pair<long long, bool> translate_file(const bj::object& fdata, Cache& cache,
             const std::size_t idx = translatable[k];
             const auto& s = strings[idx].get_object();
             const std::string text = json_str(s, "text");
-            if (!cache.get(text)) {
+            const bool is_known_name =
+                json_str(s, "type") == "name" && name_translations().count(text) != 0;
+            if (!cache.get(text) && !is_known_name) {
                 throw std::runtime_error(
                     "Offline build: missing cached translation; live API client removed for finished game");
             }
@@ -373,17 +379,67 @@ std::string sanitize_ascii(const std::string& text) {
     return s;
 }
 
-bool en_has_japanese_content(const std::string& en) {
-    std::size_t i = 0;
-    while (i < en.size()) {
-        const char32_t cp = utf8_next(en, i);
-        if ((cp >= kHiraganaBegin && cp <= kHiraganaEnd) ||
-            (cp >= kKatakanaBegin && cp <= kKatakanaEnd) ||
-            (cp >= kKanjiBegin && cp <= kKanjiEnd)) {
-            return true;
-        }
+namespace {
+
+constexpr std::string_view kOpenSingleUtf8 = "\xE3\x80\x8C";   // 「
+constexpr std::string_view kCloseSingleUtf8 = "\xE3\x80\x8D";  // 」
+constexpr std::string_view kOpenDoubleUtf8 = "\xE3\x80\x8E";   // 『
+constexpr std::string_view kCloseDoubleUtf8 = "\xE3\x80\x8F";  // 』
+
+// FRATERNITE_HD formats spoken lines as `Speaker「Quote」` or `Speaker『Quote』`.
+// Strip a single matched `<ascii_speaker>「...」` / `<ascii_speaker>『...』`
+// wrapper so `vn::llm::has_leaked_japanese` allows valid corner-bracket framing
+// while still rejecting non-ASCII speaker prefixes, unclosed brackets, or any
+// inner CJK/kana/katakana/punctuation leak.
+std::string_view strip_valid_frat_quote_envelope(std::string_view en) noexcept {
+    while (!en.empty() &&
+           (en.back() == ' ' || en.back() == '\t' || en.back() == '\r' || en.back() == '\n')) {
+        en.remove_suffix(1u);
     }
-    return false;
+    while (!en.empty() && (en.front() == ' ' || en.front() == '\t')) {
+        en.remove_prefix(1u);
+    }
+    for (const auto& [open_br, close_br] :
+         {std::pair{kOpenSingleUtf8, kCloseSingleUtf8},
+          std::pair{kOpenDoubleUtf8, kCloseDoubleUtf8}}) {
+        if (en.size() < open_br.size() + close_br.size() ||
+            en.compare(en.size() - close_br.size(), close_br.size(), close_br) != 0) {
+            continue;
+        }
+        const std::size_t open_pos = en.find(open_br);
+        if (open_pos == std::string_view::npos) {
+            continue;
+        }
+        const std::string_view prefix = en.substr(0u, open_pos);
+        const bool ascii_prefix = std::all_of(prefix.begin(), prefix.end(), [](char c) {
+            return static_cast<unsigned char>(c) < kFirstNonAsciiByte;
+        });
+        if (!ascii_prefix) {
+            return en;
+        }
+        return en.substr(open_pos + open_br.size(),
+                         en.size() - open_pos - open_br.size() - close_br.size());
+    }
+    return en;
+}
+
+bool has_non_ascii_byte(std::string_view s) noexcept {
+    return std::any_of(s.begin(), s.end(), [](char c) {
+        return static_cast<unsigned char>(c) >= kFirstNonAsciiByte;
+    });
+}
+
+}  // namespace
+
+bool en_has_japanese_content(const std::string& en) {
+    if (en.find('\0') != std::string::npos) {
+        return true;
+    }
+    const std::string_view inner = strip_valid_frat_quote_envelope(en);
+    if (vn::llm::has_leaked_japanese(inner)) {
+        return true;
+    }
+    return !vn::llm::check_romaji_or_note_leak("", inner).accepted;
 }
 
 std::string postprocess(const std::string& original, const std::string& translated) {
@@ -392,26 +448,41 @@ std::string postprocess(const std::string& original, const std::string& translat
     }
     std::string t = sanitize_ascii(translated);
 
-    // Romanise a leading JP name. Longest-first so 園田 doesn't eat into 園田Ｈ.
-    const std::string open = utf8_encode_cp(kOpenBracket);
+    // Romanise a leading JP name across both 「...」 and 『...』 brackets.
+    // Longest-first so 園田 doesn't eat into 園田Ｈ.
+    const std::string open_single = utf8_encode_cp(kOpenBracket);
+    const std::string close_single = utf8_encode_cp(kCloseBracket);
+    const std::string open_double = utf8_encode_cp(kOpenDouble);
+    const std::string close_double = utf8_encode_cp(kCloseDouble);
     for (const auto& [jp_name, en_name] : names_by_len_desc()) {
         if (en_name.empty()) {
             continue;
         }
-        const std::string prefix = jp_name + open;
-        if (t.rfind(prefix, 0) == 0) {
-            t = en_name + open + t.substr(prefix.size());
+        bool replaced = false;
+        for (const std::string& open_br : {open_single, open_double}) {
+            const std::string prefix = jp_name + open_br;
+            if (t.rfind(prefix, 0) == 0) {
+                t = en_name + open_br + t.substr(prefix.size());
+                replaced = true;
+                break;
+            }
+        }
+        if (replaced) {
             break;
         }
     }
-    // Re-attach dropped brackets.
+    // Re-attach dropped brackets, preserving 『...』 when the source used double brackets.
     if (const auto m = inline_speaker_match(original)) {
-        if (t.find(open) == std::string::npos &&
-            t.find(utf8_encode_cp(kOpenDouble)) == std::string::npos) {
+        if (t.find(open_single) == std::string::npos &&
+            t.find(open_double) == std::string::npos) {
             const auto& map = name_translations();
             const auto it = map.find(*m);
             if (it != map.end()) {
-                t = it->second + open + trim(t) + utf8_encode_cp(kCloseBracket);
+                const bool uses_double =
+                    original.compare(m->size(), open_double.size(), open_double) == 0;
+                const std::string& open_br = uses_double ? open_double : open_single;
+                const std::string& close_br = uses_double ? close_double : close_single;
+                t = it->second + open_br + trim(t) + close_br;
             }
         }
     }
@@ -472,15 +543,23 @@ void save_cache(const Cache& cache, const std::string& cache_file) {
 }
 
 bool is_failed_entry(const std::string& jp, const std::string& en) {
-    if (jp != en) {
-        return false;
+    if (en.find('\0') != std::string::npos) {
+        return true;
     }
-    for (char c : jp) {
-        if (static_cast<unsigned char>(c) >= kFirstNonAsciiByte) {
-            return true;
-        }
+    if (!jp.empty() && trim(en).empty() && !trim(jp).empty()) {
+        return true;
     }
-    return false;
+    if (jp == en) {
+        return has_non_ascii_byte(jp);
+    }
+    const std::string_view inner = strip_valid_frat_quote_envelope(en);
+    if (jp.find("ローマ字") == std::string::npos && en_has_japanese_content(en)) {
+        return true;
+    }
+    if (vn::llm::has_leaked_japanese(inner)) {
+        return true;
+    }
+    return !vn::llm::check_romaji_or_note_leak(jp, inner).accepted;
 }
 
 std::size_t purge_failed_entries(Cache& cache) {
@@ -519,7 +598,10 @@ std::map<int, std::string> parse_translations(const std::string& response_text,
         if (!match_numbered(line, num, rest)) {
             continue;
         }
-        std::string text = trim(rest);
+        std::string text = trim(strip_speaker_tag(trim(rest)));
+        if (!rest.empty() && text.empty()) {
+            num = kInvalidDigit;
+        }
         text = replace_all(text, "\\r\\n", "\r\n");
         text = replace_all(text, "\\n", "\n");
         parsed.emplace_back(num, std::move(text));
@@ -614,10 +696,9 @@ int translate_all(const TranslateOptions& opt) {
                  (purged ? "  (those lines re-queue)" : ""));
     }
 
-    // Glossary pre-population; re-setting an existing key does not move it.
-    for (const auto& [jp, en] : name_translations_ordered()) {
-        cache.set(jp, en);
-    }
+    // Never seed `name_translations_ordered()` into `cache`: speaker homographs
+    // such as {"愛", "Ai"} or {"父", "Father"} would silently overwrite prose lines.
+    // Speaker plates (`type == "name"`) resolve directly via `name_translations()`.
 
     std::vector<std::string> file_order;
     for (const auto& f : story_order()) {
@@ -644,7 +725,11 @@ int translate_all(const TranslateOptions& opt) {
         const auto& strings = fdata.at("strings").get_array();
         std::size_t uncached = 0;
         for (std::size_t i : idxs) {
-            if (!cache.contains(json_str(strings[i].get_object(), "text"))) {
+            const auto& s = strings[i].get_object();
+            const std::string text = json_str(s, "text");
+            const bool is_known_name =
+                json_str(s, "type") == "name" && name_translations().count(text) != 0;
+            if (!cache.contains(text) && !is_known_name) {
                 ++uncached;
             }
         }
@@ -712,12 +797,23 @@ int translate_all(const TranslateOptions& opt) {
         for (auto& sv : strings->get_array()) {
             auto& s = sv.get_object();
             const std::string text = json_str(s, "text");
+            if (json_str(s, "type") == "name") {
+                const auto& names = name_translations();
+                if (const auto it = names.find(text); it != names.end()) {
+                    s["translated"] = it->second;
+                    continue;
+                }
+            }
             const std::string* en = cache.get(text);
-            s["translated"] = (en && *en != text) ? *en : text;
+            if (en && *en != text && !is_failed_entry(text, *en)) {
+                s["translated"] = postprocess(text, *en);
+            } else {
+                s["translated"] = text;
+            }
         }
     }
 
-    write_file_text(opt.output_file, json_pretty(all_data_v, kTranslatedJsonIndent));
+    write_file_atomic_text(opt.output_file, json_pretty(all_data_v, kTranslatedJsonIndent));
     char sz[kFileSizeBufSize];
     std::snprintf(sz, sizeof(sz), "%.1f MB",
                   static_cast<double>(fs::file_size(fs::u8path(opt.output_file))) /

@@ -55,7 +55,7 @@ std::optional<std::string> inline_speaker_match(const std::string& text);
 std::string extract_speaker(const std::string& text);
 std::string sanitize_ascii(const std::string& text);
 
-// Sound marks (U+309B/U+309C/U+30FC) excluded so onomatopoeia survives.
+// True when `en` contains leaked Japanese characters/marks or untagged romaji.
 bool en_has_japanese_content(const std::string& en);
 
 std::string postprocess(const std::string& original, const std::string& translated);

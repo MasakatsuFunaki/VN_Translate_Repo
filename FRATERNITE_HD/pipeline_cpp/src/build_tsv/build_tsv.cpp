@@ -343,7 +343,8 @@ int run_build(const std::string& translated_file, const std::string& out_tsv) {
     }
     const fs::path parent = fs::u8path(out_tsv).parent_path();
     if (!parent.empty()) fs::create_directories(parent);
-    write_file(out_tsv, out);
+    const std::string out_str(reinterpret_cast<const char*>(out.data()), out.size());
+    write_file_atomic(out_tsv, out_str);
 
     log_info("Generated " + out_tsv);
     log_info("  Entries:               " + comma(static_cast<long long>(table.size())));
