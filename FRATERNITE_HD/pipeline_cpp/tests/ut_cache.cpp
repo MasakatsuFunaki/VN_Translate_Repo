@@ -148,30 +148,40 @@ TEST(Translate, ParseTranslations_StrictAcceptsAndRejects) {
               (M{{1, "line one\r\nline two"}}));
 }
 
-TEST(Translate, ParseTranslations_StripsSpeakerTagIncludingAmpersand) {
+TEST(Translate, ParseTranslations_StripsSpeakerTagIncludingDigitsHyphensAndAmpersand) {
     using M = std::map<int, std::string>;
     EXPECT_EQ(parse_translations("[NARRATION] 1. text", kCount1), (M{{1, "text"}}));
+    EXPECT_EQ(parse_translations("1. [NARRATION] text", kCount1), (M{{1, "text"}}));
     EXPECT_EQ(parse_translations("[Mother (Shizuko)] 1. text", kCount1),
               (M{{1, "text"}}));
-    // This game's tag class accepts '&'; the sibling games' does not.
+    EXPECT_EQ(parse_translations("1. [Middle-aged Man (Sonoda H)] text", kCount1),
+              (M{{1, "text"}}));
+    // This game's tag class accepts '&', digits, and '-'; both pre-number and
+    // post-number echoed speaker tags strip cleanly.
     EXPECT_EQ(parse_translations("[R&B] 1. text", kCount1), (M{{1, "text"}}));
     EXPECT_EQ(parse_translations("[Yuka's Mother] 1. text", kCount1),
               (M{{1, "text"}}));
-    // A tag containing a digit is not a tag at all -- the line keeps it and
-    // then fails the number match.
-    EXPECT_TRUE(parse_translations("[Man 1] 1. text", kCount1).empty());
+    EXPECT_EQ(parse_translations("[Man 1] 1. text", kCount1), (M{{1, "text"}}));
+    EXPECT_EQ(parse_translations("1. [Man 1] text", kCount1), (M{{1, "text"}}));
+    // Empty body after stripping speaker tag is rejected.
+    EXPECT_TRUE(parse_translations("1. [Man 1]", kCount1).empty());
 }
 
 TEST(Translate, Postprocess_NamePrefixSubstitutionIsLongestFirst) {
     // Longest-first + break: 園田Ｈ must not be seen as 園田 followed by Ｈ.
     EXPECT_EQ(postprocess("日本語", "園田Ｈ「x」"), "Sonoda (H)「x」");
     EXPECT_EQ(postprocess("日本語", "園田「x」"), "Sonoda「x」");
+    // Preserves 『...』 double corner brackets on JP speaker prefix romanization.
+    EXPECT_EQ(postprocess("美桜『x』", "美桜『Hello』"), "Mio『Hello』");
 }
 
 TEST(Translate, Postprocess_ReattachesBracketsWhenModelDroppedThem) {
     EXPECT_EQ(postprocess("大智「よし」", "Alright"), "Daichi「Alright」");
+    // Double corner brackets 『...』 in source are preserved, never overwritten with 「...」.
+    EXPECT_EQ(postprocess("美桜『こんにちは』", "Hello"), "Mio『Hello』");
     // Already bracketed -> left alone.
     EXPECT_EQ(postprocess("大智「よし」", "Daichi「Alright」"), "Daichi「Alright」");
+    EXPECT_EQ(postprocess("美桜『こんにちは』", "Mio『Hello』"), "Mio『Hello』");
     // Trailing CRLF on the original is restored on the translation.
     EXPECT_EQ(postprocess("大智「よし」\r\n", "Alright"), "Daichi「Alright」\r\n");
     // Unchanged / empty translations short-circuit before sanitising.
@@ -186,13 +196,34 @@ TEST(Translate, SanitizeAscii_FlattensSmartPunctuation) {
     EXPECT_NE(out.find("..."), std::string::npos);
 }
 
-TEST(Translate, EnHasJapaneseContent_ExcludesSoundMarks) {
-    EXPECT_FALSE(en_has_japanese_content("ah゛hh"));  // U+309B
-    EXPECT_FALSE(en_has_japanese_content("Ahh ー"));  // U+30FC
-    EXPECT_FALSE(en_has_japanese_content("plain english"));
-    EXPECT_TRUE(en_has_japanese_content("ああ"));
-    EXPECT_TRUE(en_has_japanese_content("ア"));
-    EXPECT_TRUE(en_has_japanese_content("漢"));
+TEST(Translate, EnHasJapaneseContent_CoversAllSixJapaneseBlocksAndUntaggedRomaji) {
+    struct GuardCase {
+        const char* label;
+        const char* en;
+        bool expected;
+    };
+    constexpr GuardCase kCases[] = {
+        {"plain_english", "plain english", false},
+        {"bokeh_english_word", "soft bokeh background", false},
+        {"valid_single_bracket_envelope", "Daichi「Alright」", false},
+        {"valid_double_bracket_envelope", "Mio『Hello』", false},
+        {"hiragana_leak", "ああ", true},
+        {"katakana_leak", "ア", true},
+        {"halfwidth_katakana_leak", "ｱ", true},
+        {"kanji_partial_leak", "Hello, 愛", true},
+        {"prolonged_sound_mark_30fc", "Ahh ー", true},
+        {"voiced_sound_mark_309b", "ah゛hh", true},
+        {"ideographic_iteration_3005", "人々", true},
+        {"punctuation_folded_echo", "...どうして?", true},
+        {"unclosed_corner_bracket", "Daichi「Alright", true},
+        {"unromanized_jp_speaker_prefix", "大智「Alright」", true},
+        {"romaji_boku", "I think boku should leave.", true},
+        {"romaji_watashi", "watashi cannot agree.", true},
+    };
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(en_has_japanese_content(tc.en), tc.expected);
+    }
 }
 
 TEST(Translate, SaveCache_Indent2_CRLF_InsertionOrder) {
@@ -248,18 +279,129 @@ TEST(Translate, AFlagThatDeletesAPaidCacheIsRefusedUntilItIsMeant) {
 // An echo -- the model handing back the line it was given -- is a failure only
 // when the line is Japanese.  An English string that survives translation
 // unchanged is a correct answer, so pure ASCII is never a failure.
-TEST(Translate, FailedEntryPredicateOnlyFiresOnJapaneseIdentity) {
+TEST(Translate, FailedEntryPredicateRejectsPartialLeaksEchoesAndRomajiWhileAllowingMineralOre) {
     EXPECT_TRUE(is_failed_entry("こんにちは", "こんにちは"));
     EXPECT_TRUE(is_failed_entry("……", "……"));  // non-ASCII, still an echo
-    // A resource name carrying one stray Japanese byte is an echo like any
-    // other: the run re-requests it and pays for it again.
     EXPECT_TRUE(is_failed_entry("Eスbg152n", "Eスbg152n"));
+    EXPECT_TRUE(is_failed_entry("こんにちは、愛。", "Hello, 愛"));
+    EXPECT_TRUE(is_failed_entry("……どうして？", "...どうして?"));
+    EXPECT_TRUE(is_failed_entry("テスト", "ｱ"));
+    EXPECT_TRUE(is_failed_entry("僕は知らない。", "boku does not know."));
+    EXPECT_TRUE(is_failed_entry("私は行かない。", "Watashi will not go."));
+    EXPECT_TRUE(is_failed_entry("俺はお金がない。", "ore has no money."));
 
+    EXPECT_FALSE(is_failed_entry("鉄鉱石を運ぶ。", "Carrying iron ore."));
+    EXPECT_FALSE(is_failed_entry("大智「よし」", "Daichi「Alright」"));
+    EXPECT_FALSE(is_failed_entry("美桜『こんにちは』", "Mio『Hello』"));
     EXPECT_FALSE(is_failed_entry("こんにちは", "Hello"));
     EXPECT_FALSE(is_failed_entry("朝が来た。", "Morning came."));
     EXPECT_FALSE(is_failed_entry("OK", "OK"));          // ASCII identity is right
     EXPECT_FALSE(is_failed_entry("bg152n", "bg152n"));  // ASCII identifier
     EXPECT_FALSE(is_failed_entry("", ""));
+}
+
+TEST(Translate, TranslateAllDoesNotSeedGlossaryHomographsIntoProseCacheAndPostprocessesOutput) {
+    frat_test::ScratchDir dir("homograph_guard");
+    boost::json::array strings;
+    for (const auto& [jp, en] : name_translations_ordered()) {
+        (void)en;
+        boost::json::object sp;
+        sp["type"] = "dialogue";
+        sp["text"] = jp + "「よし」";
+        strings.push_back(std::move(sp));
+    }
+    // Add a speaker nameplate {"愛", type="name"} AND a narrative prose line {"愛", type="narrative"}
+    // plus enough narrative lines to satisfy the 100-entry speaker gate.
+    {
+        boost::json::object plate;
+        plate["type"] = "name";
+        plate["text"] = "愛";
+        strings.push_back(std::move(plate));
+    }
+    {
+        boost::json::object prose_homograph;
+        prose_homograph["type"] = "narrative";
+        prose_homograph["text"] = "愛";
+        strings.push_back(std::move(prose_homograph));
+    }
+    while (strings.size() < 105u) {
+        boost::json::object narr;
+        narr["type"] = "narrative";
+        narr["text"] = "静かな夜だった。";
+        strings.push_back(std::move(narr));
+    }
+
+    Cache pre_cache;
+    for (const auto& [jp, en] : name_translations_ordered()) {
+        // Store un-postprocessed smart quotes + dropped brackets for Daichi to prove
+        // translate_all invokes postprocess(text, *en) when materializing output!
+        if (jp == "大智") {
+            pre_cache.set(jp + "「よし」", "“Alright”");
+        } else {
+            pre_cache.set(jp + "「よし」", en + "「Alright」");
+        }
+    }
+    pre_cache.set("静かな夜だった。", "It was a quiet night.");
+    // Note: "愛" is NOT in pre_cache! If glossary homographs were seeded into `cache`,
+    // the narrative line "愛" would silently become "Ai"; without seeding, offline
+    // translate_all must refuse to invent a prose translation for uncached "愛" until
+    // prose "愛" is genuinely translated ("Love").
+    const std::string input_path = dir / "extracted_text.json";
+    const std::string cache_path = dir / "cache.json";
+    const std::string output_path = dir / "translated_text.json";
+    const std::string tsv_path = dir / "translation_table.tsv";
+
+    boost::json::object root;
+    root["bn.ypf"] = boost::json::object{{"strings", std::move(strings)}};
+    write_file_text(input_path, json_pretty(boost::json::value(std::move(root))));
+    save_cache(pre_cache, cache_path);
+
+    TranslateOptions opt;
+    opt.input_file = input_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+
+    // Uncached narrative homograph "愛" is NOT masked by glossary speaker {"愛", "Ai"}!
+    EXPECT_THROW((void)translate_all(opt), std::runtime_error);
+
+    // Once prose "愛" has its genuine translation ("Love") in cache, `type == "name"`
+    // resolves to "Ai", `type == "narrative"` resolves to "Love", cache on disk is NOT
+    // polluted with the 78 speaker entries, and `postprocess` formats Daichi's line!
+    pre_cache.set("愛", "Love");
+    save_cache(pre_cache, cache_path);
+    const std::size_t cache_size_before = pre_cache.size();
+
+    ASSERT_EQ(translate_all(opt), 0);
+    const Cache reloaded = load_cache(cache_path);
+    EXPECT_EQ(reloaded.size(), cache_size_before);
+    EXPECT_EQ(*reloaded.get("愛"), "Love");
+    EXPECT_FALSE(reloaded.contains("父"));
+
+    const boost::json::object out_doc = json_parse_file(output_path).get_object();
+    const auto& out_arr = out_doc.at("bn.ypf").get_object().at("strings").get_array();
+    bool saw_name_ai = false;
+    bool saw_prose_love = false;
+    bool saw_postprocessed_daichi = false;
+    for (const auto& sv : out_arr) {
+        const auto& so = sv.get_object();
+        const std::string txt(so.at("text").get_string());
+        const std::string tp(so.at("type").get_string());
+        const std::string tr(so.at("translated").get_string());
+        if (txt == "愛" && tp == "name") {
+            EXPECT_EQ(tr, "Ai");
+            saw_name_ai = true;
+        } else if (txt == "愛" && tp == "narrative") {
+            EXPECT_EQ(tr, "Love");
+            saw_prose_love = true;
+        } else if (txt == "大智「よし」") {
+            EXPECT_EQ(tr, "Daichi「\"Alright\"」");
+            saw_postprocessed_daichi = true;
+        }
+    }
+    EXPECT_TRUE(saw_name_ai);
+    EXPECT_TRUE(saw_prose_love);
+    EXPECT_TRUE(saw_postprocessed_daichi);
 }
 
 // The purge takes out exactly the echoes and leaves everything else where it

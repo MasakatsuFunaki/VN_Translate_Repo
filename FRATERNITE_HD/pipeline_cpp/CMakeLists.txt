@@ -17,6 +17,12 @@ find_package(Boost REQUIRED COMPONENTS json program_options)
 find_package(OpenSSL REQUIRED)
 find_package(ZLIB REQUIRED)
 
+if(NOT TARGET vn::llm_client)
+    add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../../tools/llm_client
+                     ${CMAKE_CURRENT_BINARY_DIR}/vn_llm_client
+                     EXCLUDE_FROM_ALL)
+endif()
+
 # Tests need an absolute anchor for fixtures; apps must NOT get one
 # (a compiled-in path leaks this machine's layout into installed binaries).
 get_filename_component(FRAT_PROJECT_DIR_ABS "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
@@ -58,6 +64,9 @@ target_link_libraries(frat_core PUBLIC
     ZLIB::ZLIB
     ws2_32
     crypt32
+)
+target_link_libraries(frat_core PRIVATE
+    vn::llm_core
 )
 
 # Pipeline executables.  Program_options scoped to apps, not frat_core.
