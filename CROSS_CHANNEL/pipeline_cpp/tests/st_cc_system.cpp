@@ -553,8 +553,6 @@ TEST(LiveGeminiApi, BuiltTranslateExeEndToEndProducesVerifiedTsvWithActiveThinki
     ASSERT_TRUE(fs::exists(exe_path))
         << "Built 02_translate.exe not found at " << exe_path.u8string();
 
-    const std::size_t glossary_size = tr::name_translations_ordered().size();
-
     ScopedTempDir sandbox;
     const fs::path script_out = sandbox.path() / "script_output";
     fs::create_directories(script_out);
@@ -562,16 +560,15 @@ TEST(LiveGeminiApi, BuiltTranslateExeEndToEndProducesVerifiedTsvWithActiveThinki
     bj::array strings;
     std::int64_t offset = static_cast<std::int64_t>(ex::GAME_START_OFFSET);
     constexpr const char* kCoverageJp = "「今、何時だ？」";
-    for (const auto& [jp_speaker, en_speaker] : tr::name_translations_ordered()) {
-        (void)en_speaker;
-        strings.push_back(bj::object{
-            {"offset", offset},
-            {"type", "dialogue"},
-            {"speaker", jp_speaker},
-            {"text", kCoverageJp},
-        });
-        offset += kOffsetStride;
-    }
+    constexpr const char* kNonTranslatableDialogueJp = "「……」";
+    strings.push_back(bj::object{
+        {"offset", offset},
+        {"type", "dialogue"},
+        {"speaker", "桜庭"},
+        {"text", kCoverageJp},
+    });
+    offset += kOffsetStride;
+
     constexpr const char* kRankPercentNJp = "第一位『謎』22回%N第二位『衝撃』19回";
     constexpr const char* kPunJp = "ザラッとした感触。ひどいサメ肌。";
     constexpr const char* kFollowJp = "どういうお手入れしてるんだ？";
@@ -587,6 +584,21 @@ TEST(LiveGeminiApi, BuiltTranslateExeEndToEndProducesVerifiedTsvWithActiveThinki
     offset += kOffsetStride;
     strings.push_back(bj::object{
         {"offset", offset}, {"type", "narration"}, {"speaker", ""}, {"text", kSharkJp}});
+    offset += kOffsetStride;
+
+    for (const auto& [jp_speaker, en_speaker] : tr::name_translations_ordered()) {
+        (void)en_speaker;
+        if (jp_speaker == "桜庭") {
+            continue;
+        }
+        strings.push_back(bj::object{
+            {"offset", offset},
+            {"type", "dialogue"},
+            {"speaker", jp_speaker},
+            {"text", kNonTranslatableDialogueJp},
+        });
+        offset += kOffsetStride;
+    }
 
     bj::object root;
     root["sn.bin"] = bj::object{{"strings", std::move(strings)}};
@@ -621,7 +633,7 @@ TEST(LiveGeminiApi, BuiltTranslateExeEndToEndProducesVerifiedTsvWithActiveThinki
     const fs::path cache_path = script_out / "translation_cache_gemini.json";
     ASSERT_TRUE(fs::exists(cache_path));
     const tr::Cache cache = tr::load_cache(cache_path.u8string());
-    EXPECT_EQ(cache.size(), glossary_size + kExeCanarySliceUniqueLines);
+    EXPECT_EQ(cache.size(), kExeCanarySliceUniqueLines);
     const std::string* rank_en = cache.get(kRankPercentNJp);
     ASSERT_NE(rank_en, nullptr);
     EXPECT_NE(rank_en->find("%N"), std::string::npos)
@@ -683,8 +695,6 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
     ASSERT_TRUE(fs::exists(ref_extracted_path))
         << "Reference extracted_text.json missing at " << ref_extracted_path.u8string();
 
-    const std::size_t glossary_size = tr::name_translations_ordered().size();
-
     const bj::value ref_doc = json_parse_file(ref_extracted_path.u8string());
     const bj::array& ref_strings =
         ref_doc.as_object().at("sn.bin").as_object().at("strings").as_array();
@@ -692,25 +702,20 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
 
     bj::array sliced_strings;
     std::unordered_set<std::string> target_batch_jps;
-    std::vector<std::string> lookahead_only_jps;
-    std::unordered_set<std::string> lookahead_seen;
-    std::string shared_dialogue_jp;
     std::int64_t last_offset = static_cast<std::int64_t>(ex::GAME_START_OFFSET);
+    std::size_t target_stream_collected = 0;
     std::size_t lookahead_collected = 0;
 
     for (const bj::value& item : ref_strings) {
         const bj::object& row = item.as_object();
         const std::string jp(row.at("text").as_string());
-        const std::string type(row.at("type").as_string());
         last_offset = row.at("offset").as_int64();
 
-        if (target_batch_jps.size() < kFullBatchLineCount) {
+        if (target_stream_collected < kFullBatchLineCount) {
             sliced_strings.push_back(row);
             if (tr::needs_translation(jp)) {
+                ++target_stream_collected;
                 target_batch_jps.insert(jp);
-                if (shared_dialogue_jp.empty() && type == "dialogue") {
-                    shared_dialogue_jp = jp;
-                }
             }
             continue;
         }
@@ -719,23 +724,21 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
             sliced_strings.push_back(row);
             if (tr::needs_translation(jp)) {
                 ++lookahead_collected;
-                if (target_batch_jps.count(jp) == 0 &&
-                    lookahead_seen.insert(jp).second) {
-                    lookahead_only_jps.push_back(jp);
-                }
+                target_batch_jps.insert(jp);
             }
             continue;
         }
         break;
     }
 
-    ASSERT_EQ(target_batch_jps.size(), kFullBatchLineCount);
+    ASSERT_EQ(target_stream_collected, kFullBatchLineCount);
     ASSERT_EQ(lookahead_collected, kFullBatchLookaheadLines);
-    ASSERT_FALSE(shared_dialogue_jp.empty());
+    ASSERT_FALSE(target_batch_jps.empty());
 
-    // Append speaker-coverage rows sharing `shared_dialogue_jp` (already one
-    // of the 40 target JP keys) so the 5-check Speaker Gate passes with 0 extra
-    // unique JP lines and without polluting the `<context_after>` window.
+    // Append non-translatable ellipsis dialogue rows covering all speaker plates
+    // so the 5-check Speaker Gate passes with 0 synthetic cache pre-seeding and
+    // without altering the 40-line + 15-line trailing boundary corpus slice.
+    constexpr const char* kSilenceDialogueJp = "「……」";
     std::int64_t tail_offset = last_offset + kOffsetStride;
     for (const auto& [jp_speaker, en_speaker] : tr::name_translations_ordered()) {
         (void)en_speaker;
@@ -743,7 +746,7 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
             {"offset", tail_offset},
             {"type", "dialogue"},
             {"speaker", jp_speaker},
-            {"text", shared_dialogue_jp},
+            {"text", kSilenceDialogueJp},
         });
         tail_offset += kOffsetStride;
     }
@@ -758,26 +761,14 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
     write_file_text(extracted_path.u8string(),
                     json_pretty(bj::value(sandbox_root), kExtractedJsonIndent));
 
-    // Pre-seed glossary + lookahead-only lines so `<sandbox>` has exact 40
-    // uncached unique lines on Run 1 and 0 uncached lines on Run 2.
     const fs::path cache_path = script_out / "translation_cache_gemini.json";
-    tr::Cache initial_cache;
-    for (const auto& [jp_name, en_name] : tr::name_translations_ordered()) {
-        initial_cache.set_default(jp_name, en_name);
-    }
-    for (std::size_t i = 0; i < lookahead_only_jps.size(); ++i) {
-        initial_cache.set(lookahead_only_jps[i],
-                          "Lookahead context line " + std::to_string(i + 1u) + ".");
-    }
-    tr::save_cache(initial_cache, cache_path.u8string());
-
     const fs::path out_tsv =
         sandbox.path() / "build" / "install" / "game" / "translations.tsv";
     const std::wstring batch_arg = std::to_wstring(tr::kDefaultBatchSize);
     const std::wstring run1_args =
         L"--dir \"" + utf8_to_wide_test(sandbox.path().u8string()) +
         L"\" --batch " + batch_arg +
-        L" --max-batches 1 --build-partial-tsv --out \"" +
+        L" --max-batches 2 --build-partial-tsv --out \"" +
         utf8_to_wide_test(out_tsv.u8string()) + L"\"";
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -786,7 +777,7 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
     const double latency_s =
         std::chrono::duration<double>(t1 - t0).count();
     EXPECT_LT(latency_s, kMaxAllowedBatchLatencySeconds)
-        << "40-line Pass 1 exceeded read-timeout ceiling: " << latency_s << "s";
+        << "40+15-line Pass 1 exceeded read-timeout ceiling: " << latency_s << "s";
 
     const fs::path raw_log_path = script_out / "gemini_raw_answers.log";
     ASSERT_TRUE(fs::exists(raw_log_path));
@@ -795,7 +786,7 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
         reinterpret_cast<const char*>(raw_log_after_run1.data()),
         raw_log_after_run1.size());
     const tr::TokenUsage usage = parse_raw_log_total_usage(raw_log_str);
-    EXPECT_GE(usage.api_calls, 1);
+    EXPECT_GE(usage.api_calls, 2);
     EXPECT_GE(usage.thought_tokens, kMinCalibratedThoughtTokens)
         << "40-line batch ran below calibrated MEDIUM thought-token floor! Raw log:\n"
         << raw_log_str;
@@ -810,9 +801,9 @@ TEST(LiveGeminiApi, FullBatchSize40RealCorpusSliceAndResumeIdempotency) {
             ++cached_target_count;
         }
     }
-    EXPECT_EQ(cached_target_count, kFullBatchLineCount);
+    EXPECT_EQ(cached_target_count, target_batch_jps.size());
 
-    ASSERT_GE(cache_after_run1.size(), glossary_size + kFullBatchLineCount);
+    ASSERT_EQ(cache_after_run1.size(), target_batch_jps.size());
     for (const auto& [jp, en] : cache_after_run1.items()) {
         EXPECT_TRUE(utf8_to_cp932_strict(en).has_value())
             << "Non-CP932 cached English value for JP=" << jp << " EN=" << en;

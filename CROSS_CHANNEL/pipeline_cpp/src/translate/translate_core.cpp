@@ -10,7 +10,9 @@
 #include "build_tsv/build_tsv.h"
 #include "common/util.h"
 #include "translate/speaker_gate.h"
+#include "vn/llm/batch_text_codec.h"
 #include "vn/llm/llm_types.h"
+#include "vn/llm/text_guard.h"
 #include "vn/llm/zero_thought_guard.h"
 
 #include <boost/json.hpp>
@@ -21,6 +23,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -41,8 +44,6 @@ namespace bj = boost::json;
 namespace fs = std::filesystem;
 
 constexpr std::size_t kCrlfBytes = 2;
-constexpr int kDecimalBase = 10;
-constexpr std::size_t kMaxMarkdownStars = 2;
 constexpr unsigned char kAsciiLimit = 0x80U;
 
 constexpr char32_t kHiraganaFirst = 0x3040;
@@ -55,11 +56,6 @@ constexpr char32_t kCjkUnifiedFirst = 0x4E00;
 constexpr char32_t kCjkUnifiedLast = 0x9FFF;
 constexpr char32_t kHalfwidthKatakanaFirst = 0xFF66;
 constexpr char32_t kHalfwidthKatakanaLast = 0xFF9F;
-constexpr char32_t kFullwidthZero = 0xFF10;
-constexpr char32_t kFullwidthNine = 0xFF19;
-constexpr char32_t kFullwidthRightParen = 0xFF09;
-constexpr char32_t kFullwidthFullStop = 0xFF0E;
-constexpr char32_t kFullwidthColon = 0xFF1A;
 
 constexpr int kCacheJsonIndent = 1;
 constexpr int kTranslatedJsonIndent = 1;
@@ -76,8 +72,9 @@ constexpr std::size_t kMaxSpeakerCodepoints = 20;
 constexpr std::string_view kMaxTokensFinishReason = "MAX_TOKENS";
 constexpr std::string_view kNarrationTag = "NARRATION";
 constexpr std::string_view kEngineLineBreakToken = "%N";
-constexpr std::string_view kMarkdownCodeFence = "```";
 constexpr std::string_view kDefaultBlockReason = "CONTENT_BLOCKED";
+constexpr std::string_view kReadOnlyContextMarker = "   [READ-ONLY CONTEXT] ";
+constexpr std::string_view kNoNonThoughtTextFragment = "no non-thought text output";
 
 struct StreamEntry {
     std::int64_t offset = 0;
@@ -190,7 +187,7 @@ bool is_known_speaker_label(std::string_view label) {
 
 std::string strip_known_speaker_tags(const std::string& raw) {
     static const boost::regex kLeadingTagRe(
-        R"re(^\[([^|\r\n\]]{1,32})\]\s*(?=\S))re");
+        R"re(^\[([^|\r\n\]]{1,32})\]\s*)re");
 
     std::string cur = raw;
     for (;;) {
@@ -209,7 +206,7 @@ std::string strip_known_speaker_tags(const std::string& raw) {
 std::string strip_accidental_speaker_tags(const std::string& jp,
                                           const std::string& raw) {
     static const boost::regex kLeadingTagRe(
-        R"re(^\[([^|\r\n\]]{1,32})\]\s*(?=\S))re");
+        R"re(^\[([^|\r\n\]]{1,32})\]\s*)re");
     static const boost::regex kAsciiSpeakerCharsRe(
         R"re(^(?:NARRATION|[A-Za-z0-9\s()'"?&$.,!_/*+-]+)$)re");
 
@@ -253,6 +250,8 @@ std::string replace_extra_non_ascii_punctuation(std::string s) {
 
     static const boost::regex kRubyBracketRe(R"re(\[([^|\]]+)\|([^\]]+)\])re");
     s = boost::regex_replace(s, kRubyBracketRe, "$2");
+    static const boost::regex kAngleRubyRe(R"re(<"([^"|]+)\|([^"]+)">)re");
+    s = boost::regex_replace(s, kAngleRubyRe, "$1");
     return sanitize_ascii(s);
 }
 
@@ -290,159 +289,6 @@ std::string resolve_prompt_speaker(const std::string& speaker) {
     const auto& glossary = name_translations();
     const auto it = glossary.find(trimmed);
     return it != glossary.end() ? it->second : trimmed;
-}
-
-int digit_value(char32_t cp) noexcept {
-    if (cp >= U'0' && cp <= U'9') {
-        return static_cast<int>(cp - U'0');
-    }
-    if (cp >= kFullwidthZero && cp <= kFullwidthNine) {
-        return static_cast<int>(cp - kFullwidthZero);
-    }
-    return -1;
-}
-
-bool is_opener_delimiter(char32_t cp) noexcept {
-    return cp == U'.' || cp == U')' || cp == U':' ||
-           cp == kFullwidthFullStop || cp == kFullwidthRightParen ||
-           cp == kFullwidthColon;
-}
-
-std::size_t consume_markdown_stars(const std::string& s, std::size_t pos) noexcept {
-    std::size_t consumed = 0;
-    while (pos + consumed < s.size() &&
-           s[pos + consumed] == '*' &&
-           consumed < kMaxMarkdownStars) {
-        ++consumed;
-    }
-    return pos + consumed;
-}
-
-enum class LineParseKind {
-    ValidEntry,
-    IncompleteOpenerOnly,
-    MalformedOpener,
-    ContinuationOrOther,
-};
-
-struct ParsedLineOpener {
-    LineParseKind kind = LineParseKind::ContinuationOrOther;
-    int number = 0;
-    std::string body;
-};
-
-ParsedLineOpener parse_single_numbered_line(const std::string& trimmed_line) {
-    ParsedLineOpener out;
-    std::size_t idx = 0;
-    const std::size_t lead_stars_end = consume_markdown_stars(trimmed_line, idx);
-    const std::size_t lead_stars = lead_stars_end - idx;
-    idx = lead_stars_end;
-
-    bool negative_sign = false;
-    if (idx < trimmed_line.size() && trimmed_line[idx] == '-') {
-        negative_sign = true;
-        ++idx;
-    }
-
-    int parsed_num = 0;
-    bool has_digit = false;
-    bool overflowed = false;
-    while (idx < trimmed_line.size()) {
-        const std::size_t before_cp = idx;
-        const char32_t cp = utf8_next(trimmed_line, idx);
-        const int dv = digit_value(cp);
-        if (dv < 0) {
-            idx = before_cp;
-            break;
-        }
-        has_digit = true;
-        if (parsed_num > (std::numeric_limits<int>::max() - dv) / kDecimalBase) {
-            overflowed = true;
-        } else {
-            parsed_num = parsed_num * kDecimalBase + dv;
-        }
-    }
-
-    if (!has_digit) {
-        return out;
-    }
-
-    std::size_t stars_used = 0;
-    if (lead_stars > 0) {
-        const std::size_t after_pre_delim_stars =
-            consume_markdown_stars(trimmed_line, idx);
-        stars_used += (after_pre_delim_stars - idx);
-        idx = after_pre_delim_stars;
-    }
-
-    if (idx >= trimmed_line.size()) {
-        if (negative_sign || overflowed) {
-            out.kind = LineParseKind::MalformedOpener;
-            return out;
-        }
-        out.kind = LineParseKind::IncompleteOpenerOnly;
-        out.number = parsed_num;
-        return out;
-    }
-
-    const char32_t delim_cp = utf8_next(trimmed_line, idx);
-    if (!is_opener_delimiter(delim_cp)) {
-        return out;
-    }
-
-    if ((delim_cp == U'.' || delim_cp == U':') && idx < trimmed_line.size()) {
-        const char next_ch = trimmed_line[idx];
-        if (next_ch >= '0' && next_ch <= '9') {
-            return out;
-        }
-    }
-
-    if (negative_sign || overflowed) {
-        out.kind = LineParseKind::MalformedOpener;
-        return out;
-    }
-
-    if (lead_stars > stars_used) {
-        const std::size_t rem_limit = lead_stars - stars_used;
-        std::size_t extra = 0;
-        while (idx + extra < trimmed_line.size() &&
-               trimmed_line[idx + extra] == '*' &&
-               extra < rem_limit) {
-            ++extra;
-        }
-        idx += extra;
-    }
-
-    std::string rest = trim(trimmed_line.substr(idx));
-    if (rest.empty()) {
-        out.kind = LineParseKind::IncompleteOpenerOnly;
-        out.number = parsed_num;
-        return out;
-    }
-
-    out.kind = LineParseKind::ValidEntry;
-    out.number = parsed_num;
-    out.body = std::move(rest);
-    return out;
-}
-
-std::string unwrap_outer_markdown_fence(const std::string& text) {
-    const std::string trimmed_all = trim(text);
-    if (trimmed_all.size() < kMarkdownCodeFence.size() * 2U ||
-        trimmed_all.compare(0, kMarkdownCodeFence.size(), kMarkdownCodeFence) != 0 ||
-        trimmed_all.compare(trimmed_all.size() - kMarkdownCodeFence.size(),
-                            kMarkdownCodeFence.size(),
-                            kMarkdownCodeFence) != 0) {
-        return text;
-    }
-    const std::size_t first_nl = trimmed_all.find('\n');
-    if (first_nl == std::string::npos ||
-        first_nl >= trimmed_all.size() - kMarkdownCodeFence.size()) {
-        return text;
-    }
-    return trimmed_all.substr(
-        first_nl + 1U,
-        trimmed_all.size() - first_nl - 1U - kMarkdownCodeFence.size());
 }
 
 std::string normalize_parsed_body(std::string body) {
@@ -760,20 +606,21 @@ void write_translated_document_atomic(bj::value& all_data_v,
             auto& s = sv.get_object();
             const std::string text = json_str(s, "text");
             const std::string* en = cache.get(text);
-            s["translated"] =
-                (en != nullptr && *en != text) ? postprocess(text, *en) : text;
+            if (en != nullptr && *en != text) {
+                s["translated"] = postprocess(text, *en);
+            } else if (json_str(s, "type") == "name") {
+                const auto& names = name_translations();
+                const auto nit = names.find(text);
+                s["translated"] = (nit != names.end()) ? nit->second : text;
+            } else {
+                s["translated"] = text;
+            }
         }
     }
     ensure_parent_dir(output_file);
     write_file_atomic_text(
         output_file, json_pretty(all_data_v, kTranslatedJsonIndent));
     log_info("Saved " + output_file);
-}
-
-void seed_glossary_entries(Cache& cache) {
-    for (const auto& [jp, en] : name_translations_ordered()) {
-        cache.set_default(jp, en);
-    }
 }
 
 void log_final_translation_summary(const std::string& model,
@@ -825,7 +672,11 @@ std::vector<std::size_t> translatable_indices(const bj::object& fdata) {
         if (!arr[i].is_object()) {
             continue;
         }
-        const std::string text = json_str(arr[i].get_object(), "text");
+        const auto& obj = arr[i].get_object();
+        if (json_str(obj, "type") == "name") {
+            continue;
+        }
+        const std::string text = json_str(obj, "text");
         if (needs_translation(text)) {
             indices.push_back(i);
         }
@@ -857,186 +708,28 @@ std::string sanitize_ascii(const std::string& text) {
     while (idx < text.size()) {
         const std::size_t start = idx;
         const char32_t cp = utf8_next(text, idx);
+        if (cp < kAsciiLimit) {
+            out.push_back(static_cast<char>(cp));
+            continue;
+        }
+        if (vn::llm::append_folded_latin_diacritic(cp, out) ||
+            vn::llm::append_folded_common_typography(cp, out)) {
+            continue;
+        }
         switch (cp) {
-        case U'\u2018':
-        case U'\u2019':
-        case U'\u201A':
-        case U'\u201B':
-        case U'\u2032':
-        case U'\uFF07':
-            out.push_back('\'');
-            break;
-        case U'\u00AB':
-        case U'\u00BB':
-        case U'\u201C':
-        case U'\u201D':
-        case U'\u201E':
-        case U'\u201F':
-        case U'\u2033':
-        case U'\uFF02':
-            out.push_back('"');
-            break;
-        case U'\u2013':
-        case U'\u2014':
-        case U'\u2015':
-        case U'\u2500':
-            out += "--";
-            break;
-        case U'\u2010':
-        case U'\u2011':
-        case U'\u2012':
-        case U'\u2212':
-            out.push_back('-');
-            break;
         case U'\u2022':
         case U'\u2023':
         case U'\u2219':
             out.push_back('*');
             break;
-        case U'\u2026':
-        case U'\u22EF':
-            out += "...";
+        case U'\u2025':
+            out += "..";
             break;
-        case U'\u00A0':
-        case U'\u2000':
-        case U'\u2001':
-        case U'\u2002':
-        case U'\u2003':
-        case U'\u2004':
-        case U'\u2005':
-        case U'\u2006':
-        case U'\u2007':
-        case U'\u2008':
-        case U'\u2009':
-        case U'\u200A':
-        case U'\u202F':
-        case U'\u205F':
-        case U'\u3000':
-            out.push_back(' ');
+        case U'\u2103':
+            out += " C";
             break;
-        case U'\u301C':
-        case U'\uFF5E':
-            out.push_back('~');
-            break;
-        case U'\u00AD':
-        case U'\u200B':
-        case U'\u200C':
-        case U'\u200D':
-        case U'\u2060':
-        case U'\uFEFF':
-            break;
-        case U'À':
-        case U'Á':
-        case U'Â':
-        case U'Ã':
-        case U'Ä':
-        case U'Å':
-        case U'Ā':
-            out.push_back('A');
-            break;
-        case U'Æ':
-            out += "AE";
-            break;
-        case U'Ç':
-            out.push_back('C');
-            break;
-        case U'È':
-        case U'É':
-        case U'Ê':
-        case U'Ë':
-        case U'Ē':
-            out.push_back('E');
-            break;
-        case U'Ì':
-        case U'Í':
-        case U'Î':
-        case U'Ï':
-        case U'Ī':
-            out.push_back('I');
-            break;
-        case U'Ñ':
-            out.push_back('N');
-            break;
-        case U'Ò':
-        case U'Ó':
-        case U'Ô':
-        case U'Õ':
-        case U'Ö':
-        case U'Ø':
-        case U'Ō':
-            out.push_back('O');
-            break;
-        case U'Œ':
-            out += "OE";
-            break;
-        case U'Ù':
-        case U'Ú':
-        case U'Û':
-        case U'Ü':
-        case U'Ū':
-            out.push_back('U');
-            break;
-        case U'Ý':
-        case U'Ÿ':
-            out.push_back('Y');
-            break;
-        case U'ß':
-            out += "ss";
-            break;
-        case U'à':
-        case U'á':
-        case U'â':
-        case U'ã':
-        case U'ä':
-        case U'å':
-        case U'ā':
-            out.push_back('a');
-            break;
-        case U'æ':
-            out += "ae";
-            break;
-        case U'ç':
-            out.push_back('c');
-            break;
-        case U'è':
-        case U'é':
-        case U'ê':
-        case U'ë':
-        case U'ē':
-            out.push_back('e');
-            break;
-        case U'ì':
-        case U'í':
-        case U'î':
-        case U'ï':
-        case U'ī':
-            out.push_back('i');
-            break;
-        case U'ñ':
-            out.push_back('n');
-            break;
-        case U'ò':
-        case U'ó':
-        case U'ô':
-        case U'õ':
-        case U'ö':
-        case U'ø':
-        case U'ō':
-            out.push_back('o');
-            break;
-        case U'œ':
-            out += "oe";
-            break;
-        case U'ù':
-        case U'ú':
-        case U'û':
-        case U'ü':
-        case U'ū':
-            out.push_back('u');
-            break;
-        case U'ý':
-        case U'ÿ':
-            out.push_back('y');
+        case U'\u2109':
+            out += " F";
             break;
         default:
             out.append(text, start, idx - start);
@@ -1156,27 +849,142 @@ std::optional<std::string> refuse_cache_discard(std::size_t cache_entries,
            "); pass --discard-cache to confirm deleting paid translations";
 }
 
-bool is_failed_entry(const std::string& jp, const std::string& en) {
+namespace {
+
+struct CrossChannelGuardCatalog {
+    std::vector<vn::llm::GlossaryGuardRule> rules;
+    std::vector<std::string> owned_proper_nouns;
+    std::vector<std::string_view> known_proper_nouns;
+};
+
+const CrossChannelGuardCatalog& get_cc_guard_catalog() {
+    static const CrossChannelGuardCatalog kCatalog = [] {
+        CrossChannelGuardCatalog cat;
+        cat.rules = {
+            {"黒須", {"Kurosu", "Taichi", "Peke"}, {"Kurosawa", "Kurusu", "Kurose"}, {}, true},
+            {"太一", {"Taichi", "Kurosu", "Peke"}, {"Taiichi", "Taizo"}, {}, true},
+            {"桐原", {"Kirihara", "Touko"}, {"Kirishima", "Kiritani", "Kirigaya"}, {}, true},
+            {"冬子", {"Touko", "Kirihara"}, {"Fuyuko", "Toko"}, {}, true},
+            {"支倉", {"Hasekura", "Youko"}, {"Hasegawa", "Hasemi"}, {}, true},
+            {"曜子", {"Youko", "Hasekura"}, {"Yoko", "Yohko"}, {}, true},
+            {"宮澄", {"Miyasumi", "Misato", "Mimi", "Mimimi"}, {"Miyazumi", "Miyasaka"}, {}, true},
+            {"見里", {"Misato", "Miyasumi", "Mimi", "Mimimi"}, {"Mirato"}, {}, true},
+            {"山辺", {"Yamanobe", "Miki", "Mikirin", "Mikichin"}, {"Yamabe", "Yamanaka"}, {}, true},
+            {"美希", {"Miki", "Mikirin", "Mikichin", "Yamanobe"}, {"Mika", "Miyuki"}, {"みゆき"}, true},
+            {"佐倉", {"Sakura", "Kiri"}, {"Sakurai", "Sakuragi"}, {}, true},
+            {"島友貴", {"Tomoki", "Shima", "Tomokichi"}, {"Shimada", "Tomotaka"}, {}, true},
+            {"友貴", {"Tomoki", "Shima", "Tomokichi"}, {"Yuki", "Yuuki", "Tomotaka"}, {}, true},
+            {"桜庭", {"Sakuraba", "Hiroshi", "Raba"}, {"Sakuragi", "Sakurada"}, {}, true},
+            {"堂島", {"Doujima", "Yusa"}, {"Dojima", "Doushima"}, {}, true},
+            {"遊紗", {"Yusa", "Doujima"}, {"Yuusa", "Yuzuki"}, {}, true},
+            {"七香", {"Nanaka"}, {"Nanako"}, {}, true},
+            {"群青学院", {"Gunjou"}, {"Gunjo", "Gunjo-gakuin"}, {}, true},
+        };
+
+        for (const auto& [jp, en] : name_translations_ordered()) {
+            (void)jp;
+            cat.owned_proper_nouns.push_back(en);
+        }
+        const char* const kExtraNouns[] = {
+            "Kurosu",  "Kirihara", "Hasekura", "Miyasumi", "Yamanobe",
+            "Sakura",  "Shima",    "Sakuraba", "Doujima",  "Gunjou",
+            "Institute","Academy", "Peke",     "Mimi",     "Mimimi",
+            "Raba",    "Tomokichi","Tasuku",   "Hokora",   "Nanaka",
+            "Akira",   "Michiru",  "Juuzou",   "Poko",     "Misako",
+            "Buko",    "Hiroshi",  "Mikirin",  "Mikichin", "Harakiri",
+        };
+        for (const char* noun : kExtraNouns) {
+            cat.owned_proper_nouns.emplace_back(noun);
+        }
+        cat.known_proper_nouns.reserve(cat.owned_proper_nouns.size());
+        for (const std::string& s : cat.owned_proper_nouns) {
+            cat.known_proper_nouns.emplace_back(s);
+        }
+        return cat;
+    }();
+    return kCatalog;
+}
+
+vn::llm::PreCacheGuardOptions build_cc_guard_options() {
+    const CrossChannelGuardCatalog& cat = get_cc_guard_catalog();
+    vn::llm::PreCacheGuardOptions opts;
+    opts.glossary_rules = cat.rules;
+    opts.known_proper_nouns = cat.known_proper_nouns;
+    opts.allowed_romaji_tokens = {
+        "onii-chan", "onee-chan", "onii-san",  "onee-san",
+        "nii-chan",  "nee-chan",  "nii-san",   "nee-san",
+        "onii-sama", "onee-sama", "ojou-sama", "aniki",
+    };
+    opts.reject_fullwidth_ascii = true;
+    opts.allow_outer_corner_quotes = false;
+    opts.allow_leading_fullwidth_space = false;
+
+    opts.parity.check_percent_tokens = true;
+    opts.parity.check_dollar_tokens = true;
+    opts.parity.check_bracket_tags = true;
+    opts.parity.check_newline_parity = false;
+    opts.parity.check_backslash_at = false;
+    opts.parity.check_siglus_namae = false;
+    opts.parity.check_angle_n_token = true;
+    opts.parity.check_balanced_ascii_quotes = true;
+    opts.parity.require_outer_quotes_when_jp_bracketed = true;
+    opts.parity.allow_outer_corner_quotes = false;
+    return opts;
+}
+
+std::string strip_trailing_line_breaks(std::string s) {
+    while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) {
+        s.pop_back();
+    }
+    return s;
+}
+
+std::optional<std::string> explain_failed_entry(const std::string& jp,
+                                                const std::string& en) {
     const std::string trimmed_jp = trim(jp);
     const std::string trimmed_en = trim(en);
     if (!trimmed_jp.empty() && trimmed_en.empty()) {
-        return true;
+        return "empty translation";
     }
     if (has_non_ascii_bytes(jp) && (en == jp || trimmed_en == trimmed_jp)) {
-        return true;
+        return "untranslated echo";
     }
     if (!utf8_to_cp932_strict(en).has_value()) {
-        return true;
+        return "non-CP932 characters";
     }
-    return contains_leaked_kana_or_kanji(en);
+    if (contains_leaked_kana_or_kanji(en)) {
+        return "leaked kana/kanji";
+    }
+
+    const std::string jp_body =
+        strip_trailing_line_breaks(strip_speaker_plate_body(jp, jp));
+    const std::string en_body =
+        sanitize_ascii(strip_trailing_line_breaks(strip_speaker_plate_body(jp, en)));
+    const vn::llm::PreCacheGuardOptions guard_opts = build_cc_guard_options();
+    const vn::llm::PreCacheVerdict verdict =
+        vn::llm::check_pre_cache_line(jp_body, en_body, guard_opts);
+    if (!verdict.accepted) {
+        return verdict.detail;
+    }
+    return std::nullopt;
+}
+
+}  // namespace
+
+bool is_failed_entry(const std::string& jp, const std::string& en) {
+    return explain_failed_entry(jp, en).has_value();
 }
 
 std::size_t purge_failed_entries(Cache& cache) {
+    constexpr std::size_t kMaxLoggedPurgeSamples = 25U;
     Cache cleaned;
     std::size_t purged = 0;
     for (const auto& [jp, en] : cache.items()) {
-        if (is_failed_entry(jp, en)) {
+        if (const auto why = explain_failed_entry(jp, en)) {
             ++purged;
+            if (purged <= kMaxLoggedPurgeSamples) {
+                log_info("  [purge] " + *why + " | JP=" + jp + " | EN=" + en);
+            }
             continue;
         }
         cleaned.set(jp, en);
@@ -1193,14 +1001,15 @@ std::map<int, std::string> parse_numbered_response(
     if (response_text.empty()) {
         return entries;
     }
-    const std::string unwrapped = unwrap_outer_markdown_fence(response_text);
+    const std::string_view unwrapped =
+        vn::llm::unwrap_markdown_code_fence(response_text);
     int current_number = 0;
     std::size_t pos = 0;
     while (pos < unwrapped.size()) {
         const std::size_t nl = unwrapped.find('\n', pos);
-        const bool has_nl = (nl != std::string::npos);
-        const std::string raw_slice =
-            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos);
+        const bool has_nl = (nl != std::string_view::npos);
+        const std::string raw_slice(
+            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos));
         pos = has_nl ? (nl + 1U) : unwrapped.size();
 
         const std::string trimmed_line =
@@ -1208,13 +1017,15 @@ std::map<int, std::string> parse_numbered_response(
         if (trimmed_line.empty()) {
             continue;
         }
-        const ParsedLineOpener parsed = parse_single_numbered_line(trimmed_line);
-        if (parsed.kind == LineParseKind::ValidEntry && parsed.number >= 1) {
+        const vn::llm::ParsedNumberedOpener parsed =
+            vn::llm::parse_numbered_line_opener(trimmed_line);
+        if (parsed.kind == vn::llm::NumberedOpenerKind::ValidItem &&
+            parsed.number >= 1) {
             current_number = parsed.number;
             entries[current_number] = normalize_parsed_body(parsed.body);
             continue;
         }
-        if (parsed.kind == LineParseKind::ContinuationOrOther &&
+        if (parsed.kind == vn::llm::NumberedOpenerKind::Continuation &&
             current_number >= 1) {
             std::string& prev = entries[current_number];
             const std::string cont = normalize_parsed_body(trimmed_line);
@@ -1253,12 +1064,22 @@ std::string escape_prompt_line(const std::string& text) {
     return out;
 }
 
+std::string format_bilingual_context_body(const std::string& jp,
+                                          const std::string& en) {
+    const std::string jp_clean =
+        strip_trailing_line_breaks(strip_speaker_plate_body(jp, jp));
+    const std::string en_clean =
+        strip_trailing_line_breaks(strip_speaker_plate_body(jp, en));
+    return "JP: " + jp_clean + " | EN: " + en_clean;
+}
+
 std::string build_batch_user_prompt(
     const std::vector<PromptLine>& batch_lines,
     const std::vector<std::pair<std::string, std::string>>& previous_context,
     const std::vector<PromptLine>& context_after,
     int context_window,
-    int context_after_window) {
+    int context_after_window,
+    const std::vector<InlineContextLine>& inline_context) {
     std::string prompt;
 
     const bool has_prev_ctx = (context_window > 0 && !previous_context.empty());
@@ -1282,10 +1103,28 @@ std::string build_batch_user_prompt(
     }
 
     prompt += "<lines_to_translate>\n";
+    std::size_t inline_cursor = 0U;
     for (std::size_t i = 0; i < batch_lines.size(); ++i) {
+        while (inline_cursor < inline_context.size() &&
+               inline_context[inline_cursor].before_target_index <= i) {
+            const std::string isp =
+                resolve_prompt_speaker(inline_context[inline_cursor].speaker);
+            prompt += std::string(kReadOnlyContextMarker) + "[" + isp + "] " +
+                      escape_prompt_line(inline_context[inline_cursor].bilingual_body) +
+                      "\n";
+            ++inline_cursor;
+        }
         const std::string sp = resolve_prompt_speaker(batch_lines[i].speaker);
         prompt += std::to_string(i + 1U) + ". [" + sp + "] " +
                   escape_prompt_line(batch_lines[i].jp) + "\n";
+    }
+    while (inline_cursor < inline_context.size()) {
+        const std::string isp =
+            resolve_prompt_speaker(inline_context[inline_cursor].speaker);
+        prompt += std::string(kReadOnlyContextMarker) + "[" + isp + "] " +
+                  escape_prompt_line(inline_context[inline_cursor].bilingual_body) +
+                  "\n";
+        ++inline_cursor;
     }
     prompt += "</lines_to_translate>\n\n";
 
@@ -1304,7 +1143,12 @@ std::string build_batch_user_prompt(
 
     prompt +=
         "Translate the " + std::to_string(batch_lines.size()) +
-        " lines inside <lines_to_translate> to English. ";
+        " numbered lines inside <lines_to_translate> to English. ";
+    if (!inline_context.empty()) {
+        prompt +=
+            "Lines marked [READ-ONLY CONTEXT] are already translated for continuity -- "
+            "do NOT translate or renumber them. ";
+    }
     if (has_prev_ctx && has_after_ctx) {
         prompt +=
             "Use <previous_context> for scene continuity and "
@@ -1332,7 +1176,8 @@ ParsedNumberedAnswer parse_numbered_response_strict(
         return answer;
     }
 
-    const std::string unwrapped = unwrap_outer_markdown_fence(response_text);
+    const std::string_view unwrapped =
+        vn::llm::unwrap_markdown_code_fence(response_text);
 
     struct PhysicalLine {
         std::string trimmed;
@@ -1342,9 +1187,9 @@ ParsedNumberedAnswer parse_numbered_response_strict(
     std::size_t pos = 0;
     while (pos < unwrapped.size()) {
         const std::size_t nl = unwrapped.find('\n', pos);
-        const bool has_nl = (nl != std::string::npos);
-        const std::string raw_slice =
-            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos);
+        const bool has_nl = (nl != std::string_view::npos);
+        const std::string raw_slice(
+            has_nl ? unwrapped.substr(pos, nl - pos) : unwrapped.substr(pos));
         pos = has_nl ? (nl + 1U) : unwrapped.size();
 
         std::string t = trim(raw_slice);
@@ -1368,10 +1213,11 @@ ParsedNumberedAnswer parse_numbered_response_strict(
             (i + 1U == lines.size() && !lines[i].terminated_by_newline);
         const std::string candidate_line =
             trim(strip_known_speaker_tags(lines[i].trimmed));
-        const ParsedLineOpener parsed = parse_single_numbered_line(
-            candidate_line.empty() ? lines[i].trimmed : candidate_line);
+        const vn::llm::ParsedNumberedOpener parsed =
+            vn::llm::parse_numbered_line_opener(
+                candidate_line.empty() ? lines[i].trimmed : candidate_line);
 
-        if (parsed.kind == LineParseKind::IncompleteOpenerOnly) {
+        if (parsed.kind == vn::llm::NumberedOpenerKind::BareOpenerOnly) {
             if (is_last_unterminated &&
                 !answer.entries.empty() &&
                 parsed.number == expected_next &&
@@ -1383,12 +1229,12 @@ ParsedNumberedAnswer parse_numbered_response_strict(
             continue;
         }
 
-        if (parsed.kind == LineParseKind::MalformedOpener) {
+        if (parsed.kind == vn::llm::NumberedOpenerKind::MalformedOpener) {
             ++answer.rejected;
             continue;
         }
 
-        if (parsed.kind == LineParseKind::ContinuationOrOther) {
+        if (parsed.kind == vn::llm::NumberedOpenerKind::Continuation) {
             if (answer.entries.empty()) {
                 ++answer.rejected;
                 continue;
@@ -1545,6 +1391,18 @@ bool validate_line_translation(const std::string& jp,
         return false;
     }
 
+    const std::string guard_jp = strip_trailing_line_breaks(jp_body);
+    const std::string guard_en = strip_trailing_line_breaks(en_body);
+    const vn::llm::PreCacheGuardOptions guard_opts = build_cc_guard_options();
+    const vn::llm::PreCacheVerdict verdict =
+        vn::llm::check_pre_cache_line(guard_jp, guard_en, guard_opts);
+    if (!verdict.accepted) {
+        if (reason_out != nullptr) {
+            *reason_out = verdict.detail;
+        }
+        return false;
+    }
+
     return true;
 }
 
@@ -1587,7 +1445,6 @@ int translate_all(const TranslateOptions& opt) {
 
     Cache cache = opt.cache_file.empty() ? Cache{} : load_cache(opt.cache_file);
     purge_failed_entries(cache);
-    seed_glossary_entries(cache);
 
     const std::vector<std::string> file_order = build_ordered_file_list(all_data);
     const std::size_t max_uncached_limit =
@@ -1726,7 +1583,6 @@ struct BatchTranslator::Impl {
             }
             Cache cache = load_cache(opt.cache_file);
             const std::size_t purged = purge_failed_entries(cache);
-            seed_glossary_entries(cache);
             save_cache(cache, opt.cache_file);
             report.cached_total = cache.size();
             report.exit_code = kExitOk;
@@ -1800,7 +1656,6 @@ struct BatchTranslator::Impl {
                 preview_cache = load_cache(opt.cache_file);
                 purge_failed_entries(preview_cache);
             }
-            seed_glossary_entries(preview_cache);
             report.cached_total = preview_cache.size();
             report.remaining_uncached = count_remaining_uncached(preview_cache);
             const auto bsz = static_cast<std::size_t>(opt.batch_size);
@@ -1858,8 +1713,6 @@ struct BatchTranslator::Impl {
                              " failed echoes)")
                           : ""));
         }
-
-        seed_glossary_entries(cache);
 
         std::vector<BlockedLine> blocked_lines =
             opt.retranslate ? std::vector<BlockedLine>{}
@@ -1942,6 +1795,7 @@ struct BatchTranslator::Impl {
 
         auto invoke_single_call =
             [&](const std::vector<PromptLine>& slice,
+                const std::vector<InlineContextLine>& inline_ctx,
                 const std::vector<std::pair<std::string, std::string>>& prev_ctx,
                 const std::vector<PromptLine>& after_ctx,
                 bool use_neutral,
@@ -1957,14 +1811,19 @@ struct BatchTranslator::Impl {
                 return std::nullopt;
             }
 
+            const std::string normalized_level =
+                vn::llm::normalize_thinking_level(opt.thinking_level);
+
             GeminiRequest req;
             req.system_prompt =
                 use_neutral ? neutral_system_prompt() : system_prompt();
             req.user_prompt = build_batch_user_prompt(
                 slice, prev_ctx, after_ctx, opt.context_window,
-                opt.context_after_window);
+                opt.context_after_window, inline_ctx);
             req.max_output_tokens =
-                compute_max_output_tokens(static_cast<int>(slice.size()));
+                (normalized_level == "MEDIUM" || normalized_level == "HIGH")
+                    ? kGeminiMaxOutputTokens
+                    : compute_max_output_tokens(static_cast<int>(slice.size()));
             req.thinking_budget = opt.thinking_budget;
             req.thinking_level = opt.thinking_level;
             req.safety_block_none = true;
@@ -1972,7 +1831,21 @@ struct BatchTranslator::Impl {
                 is_top_level &&
                 slice.size() >= vn::llm::kMinInitialBatchSliceForThoughtCheck;
 
-            GeminiResponse resp = ensure_transport(active_model).generate(req);
+            GeminiResponse resp;
+            try {
+                resp = ensure_transport(active_model).generate(req);
+            } catch (const ApiError& err) {
+                if (std::string_view(err.what()).find(kNoNonThoughtTextFragment) !=
+                    std::string_view::npos) {
+                    ++calls_in_current_batch;
+                    ++report.usage.api_calls;
+                    log_info("    WARN: thought budget exhausted non-thought output -- splitting slice");
+                    resp.finish_reason = std::string(kMaxTokensFinishReason);
+                    resp.content_blocked = false;
+                    return resp;
+                }
+                throw;
+            }
             ++calls_in_current_batch;
             ++report.usage.api_calls;
             report.usage.prompt_tokens += resp.prompt_tokens;
@@ -1986,8 +1859,6 @@ struct BatchTranslator::Impl {
                                   use_neutral,
                                   resp);
 
-            const std::string normalized_level =
-                vn::llm::normalize_thinking_level(opt.thinking_level);
             try {
                 thought_guard.check_response(active_model,
                                              opt.thinking_level,
@@ -2009,8 +1880,28 @@ struct BatchTranslator::Impl {
             return resp;
         };
 
-        auto apply_usable_from_response =
-            [&](const std::vector<PromptLine>& slice,
+        const std::size_t max_retained_ctx = std::max(
+            kMinRetainedContextLines,
+            static_cast<std::size_t>(opt.context_window) *
+                kContextRetentionMultiplier);
+        const std::size_t max_inline_cached_gap =
+            static_cast<std::size_t>(std::max(1, opt.context_after_window));
+
+        struct WindowSlot {
+            std::string speaker;
+            std::string jp;
+            std::int64_t offset = 0;
+            bool is_target = true;
+            bool resolved = false;
+            bool blocked = false;
+            std::string resolved_en;
+        };
+
+        auto apply_usable_to_window =
+            [&](std::vector<WindowSlot>& window,
+                const std::vector<std::size_t>& target_slot_indices,
+                const std::vector<std::size_t>& active_targets,
+                const std::vector<PromptLine>& slice,
                 const GeminiResponse& resp) -> std::size_t {
             std::string warn;
             const std::map<int, std::string> usable =
@@ -2024,8 +1915,8 @@ struct BatchTranslator::Impl {
                     static_cast<std::size_t>(one_based_idx) > slice.size()) {
                     continue;
                 }
-                const PromptLine& item =
-                    slice[static_cast<std::size_t>(one_based_idx - 1)];
+                const std::size_t k = static_cast<std::size_t>(one_based_idx - 1);
+                const PromptLine& item = slice[k];
                 const std::string cleaned = clean_translated_line_impl(
                     item.jp, parsed_en, /*unescape_newlines=*/false);
                 std::string reject_reason;
@@ -2035,6 +1926,10 @@ struct BatchTranslator::Impl {
                              reject_reason + ") -- keeping uncached");
                     continue;
                 }
+                WindowSlot& slot =
+                    window[target_slot_indices[active_targets[k]]];
+                slot.resolved = true;
+                slot.resolved_en = cleaned;
                 if (!cache.contains(item.jp)) {
                     ++report.translated_new;
                 }
@@ -2044,110 +1939,6 @@ struct BatchTranslator::Impl {
             }
             return applied;
         };
-
-        auto collect_still_pending =
-            [&](const std::vector<PromptLine>& slice) -> std::vector<PromptLine> {
-            std::vector<PromptLine> pending;
-            for (const PromptLine& item : slice) {
-                if (!cache.contains(item.jp) &&
-                    blocked_this_run.count(item.jp) == 0) {
-                    pending.push_back(item);
-                }
-            }
-            return pending;
-        };
-
-        auto translate_neutral_bisect =
-            [&](auto& self_bisect,
-                const std::vector<PromptLine>& sub_slice,
-                auto& recover_fn) -> void {
-            if (sub_slice.empty() || aborted_zero_thoughts ||
-                report.stopped_by_budget || batch_call_cap_reached()) {
-                return;
-            }
-            const auto resp_opt =
-                invoke_single_call(sub_slice, {}, {}, /*use_neutral=*/true,
-                                   /*is_top_level=*/false);
-            if (!resp_opt.has_value()) {
-                return;
-            }
-            if (!resp_opt->content_blocked) {
-                recover_fn(recover_fn, sub_slice, *resp_opt,
-                           /*use_neutral=*/true, 0);
-                return;
-            }
-            if (sub_slice.size() == 1U) {
-                log_info("    Blocked single line at offset " +
-                         std::to_string(sub_slice[0].offset) + " (" +
-                         resp_opt->finish_reason + ") -- recording to blocked_lines");
-                record_blocked_leaf(sub_slice[0], resp_opt->finish_reason);
-                return;
-            }
-            const std::size_t mid = sub_slice.size() / kBinarySplitDivisor;
-            const std::vector<PromptLine> left(
-                sub_slice.begin(),
-                sub_slice.begin() + static_cast<std::ptrdiff_t>(mid));
-            const std::vector<PromptLine> right(
-                sub_slice.begin() + static_cast<std::ptrdiff_t>(mid),
-                sub_slice.end());
-            self_bisect(self_bisect, left, recover_fn);
-            self_bisect(self_bisect, right, recover_fn);
-        };
-
-        auto recover_incomplete_slice =
-            [&](auto& self_recover,
-                const std::vector<PromptLine>& slice,
-                const GeminiResponse& resp,
-                bool use_neutral,
-                int retry_depth) -> void {
-            const std::size_t applied = apply_usable_from_response(slice, resp);
-            const std::vector<PromptLine> pending = collect_still_pending(slice);
-            if (pending.empty() || aborted_zero_thoughts ||
-                report.stopped_by_budget || batch_call_cap_reached() ||
-                retry_depth >= kMaxIncompleteRetries) {
-                return;
-            }
-
-            auto retry_one_subslice = [&](const std::vector<PromptLine>& sub) {
-                if (sub.empty() || aborted_zero_thoughts ||
-                    report.stopped_by_budget || batch_call_cap_reached()) {
-                    return;
-                }
-                const auto sub_resp =
-                    invoke_single_call(sub, {}, {}, use_neutral,
-                                       /*is_top_level=*/false);
-                if (!sub_resp.has_value()) {
-                    return;
-                }
-                if (sub_resp->content_blocked) {
-                    translate_neutral_bisect(
-                        translate_neutral_bisect, sub, self_recover);
-                    return;
-                }
-                self_recover(self_recover, sub, *sub_resp, use_neutral,
-                             retry_depth + 1);
-            };
-
-            if (applied == 0U && pending.size() > 1U) {
-                const std::size_t mid = pending.size() / kBinarySplitDivisor;
-                const std::vector<PromptLine> left(
-                    pending.begin(),
-                    pending.begin() + static_cast<std::ptrdiff_t>(mid));
-                const std::vector<PromptLine> right(
-                    pending.begin() + static_cast<std::ptrdiff_t>(mid),
-                    pending.end());
-                retry_one_subslice(left);
-                retry_one_subslice(right);
-                return;
-            }
-
-            retry_one_subslice(pending);
-        };
-
-        const std::size_t max_retained_ctx = std::max(
-            kMinRetainedContextLines,
-            static_cast<std::size_t>(opt.context_window) *
-                kContextRetentionMultiplier);
 
         if (initial_uncached > 0) {
             for (const auto& [fname, stream] : file_streams) {
@@ -2161,7 +1952,7 @@ struct BatchTranslator::Impl {
                         if (const std::string* en = cache.get(cur.jp)) {
                             previous_context.emplace_back(
                                 cur.speaker,
-                                strip_speaker_plate_body(cur.jp, *en));
+                                format_bilingual_context_body(cur.jp, *en));
                             ++cursor;
                             continue;
                         }
@@ -2193,27 +1984,56 @@ struct BatchTranslator::Impl {
                         break;
                     }
 
-                    const std::size_t window_begin = cursor;
+                    // Slice a contiguous scene window [window_begin .. window_end):
+                    // every uncached turn in the window keeps its own numbered
+                    // position (even if an utterance repeats mid-window); short
+                    // mid-window cached runs (<= max_inline_cached_gap) stay
+                    // inline as [READ-ONLY CONTEXT] so dialogue continuity never
+                    // turns Swiss-cheese.
+                    std::size_t last_target_stream_idx = cursor;
+                    std::vector<WindowSlot> window;
+                    std::vector<std::size_t> target_slot_indices;
                     std::vector<PromptLine> batch_lines;
                     batch_lines.reserve(batch_sz);
-                    std::unordered_set<std::string> seen_in_batch;
+                    std::size_t cached_gap = 0U;
 
-                    while (cursor < stream.size() &&
-                           batch_lines.size() < batch_sz) {
-                        const StreamEntry& cur = stream[cursor];
-                        if (!cache.contains(cur.jp) &&
-                            blocked_this_run.count(cur.jp) == 0 &&
-                            seen_in_batch.insert(cur.jp).second) {
-                            batch_lines.push_back(
-                                PromptLine{cur.speaker, cur.jp, cur.offset});
+                    for (std::size_t scan = cursor;
+                         scan < stream.size() && batch_lines.size() < batch_sz;
+                         ++scan) {
+                        const StreamEntry& cur = stream[scan];
+                        if (blocked_this_run.count(cur.jp) != 0) {
+                            continue;
                         }
-                        ++cursor;
+                        if (const std::string* cached_en = cache.get(cur.jp)) {
+                            ++cached_gap;
+                            if (cached_gap > max_inline_cached_gap) {
+                                break;
+                            }
+                            window.push_back(WindowSlot{
+                                cur.speaker, cur.jp, cur.offset,
+                                /*is_target=*/false, /*resolved=*/true,
+                                /*blocked=*/false, *cached_en});
+                            continue;
+                        }
+                        cached_gap = 0U;
+                        last_target_stream_idx = scan;
+                        target_slot_indices.push_back(window.size());
+                        window.push_back(WindowSlot{
+                            cur.speaker, cur.jp, cur.offset,
+                            /*is_target=*/true, /*resolved=*/false,
+                            /*blocked=*/false, {}});
+                        batch_lines.push_back(
+                            PromptLine{cur.speaker, cur.jp, cur.offset});
                     }
 
-                    while (cursor < stream.size() &&
-                           seen_in_batch.count(stream[cursor].jp) != 0) {
-                        ++cursor;
+                    // Trim any trailing non-target cached slots after the final target
+                    // so they flow naturally into <context_after> and the next batch's
+                    // <previous_context>.
+                    if (!target_slot_indices.empty()) {
+                        window.resize(target_slot_indices.back() + 1U);
                     }
+
+                    cursor = last_target_stream_idx + 1U;
                     const std::size_t window_end = cursor;
 
                     if (batch_lines.empty()) {
@@ -2239,116 +2059,300 @@ struct BatchTranslator::Impl {
                     }
 
                     calls_in_current_batch = 0;
+                    bool skipped_zero_thought_batch = false;
 
-                    auto resp_opt = invoke_single_call(
-                        batch_lines, previous_context, context_after,
-                        /*use_neutral=*/false, /*is_top_level=*/true);
-                    if (!resp_opt.has_value()) {
-                        break;
-                    }
-
-                    bool used_neutral = false;
-                    if (resp_opt->content_blocked &&
-                        ((opt.context_window > 0 && !previous_context.empty()) ||
-                         !context_after.empty())) {
-                        log_info("    Blocked with context (" +
-                                 resp_opt->finish_reason +
-                                 ") -- retrying without context...");
-                        resp_opt = invoke_single_call(
-                            batch_lines, {}, {}, /*use_neutral=*/false,
-                            /*is_top_level=*/true);
-                        if (!resp_opt.has_value()) {
-                            break;
+                    auto build_sliding_prev = [&](std::size_t win_first) {
+                        std::vector<std::pair<std::string, std::string>> sub_prev =
+                            previous_context;
+                        for (std::size_t w = 0U; w < win_first; ++w) {
+                            const WindowSlot& slot = window[w];
+                            if (slot.blocked || blocked_this_run.count(slot.jp) != 0) {
+                                continue;
+                            }
+                            if (slot.resolved) {
+                                sub_prev.emplace_back(
+                                    slot.speaker,
+                                    format_bilingual_context_body(
+                                        slot.jp, slot.resolved_en));
+                            } else if (const std::string* en = cache.get(slot.jp)) {
+                                sub_prev.emplace_back(
+                                    slot.speaker,
+                                    format_bilingual_context_body(slot.jp, *en));
+                            } else {
+                                sub_prev.emplace_back(
+                                    slot.speaker,
+                                    strip_trailing_line_breaks(
+                                        strip_speaker_plate_body(slot.jp, slot.jp)));
+                            }
                         }
-                    }
+                        return sub_prev;
+                    };
 
-                    if (resp_opt->content_blocked) {
-                        log_info("    Blocked (" + resp_opt->finish_reason +
-                                 ") -- retrying with neutral system prompt...");
-                        used_neutral = true;
-                        resp_opt = invoke_single_call(
-                            batch_lines, {}, {}, /*use_neutral=*/true,
-                            /*is_top_level=*/true);
-                        if (!resp_opt.has_value()) {
-                            break;
+                    auto build_sliding_after = [&](std::size_t win_last) {
+                        std::vector<PromptLine> sub_after;
+                        const auto cap = static_cast<std::size_t>(
+                            std::max(0, opt.context_after_window));
+                        if (cap == 0U) {
+                            return sub_after;
                         }
-                    }
-
-                    const bool skip_zero_thought_cache_write =
-                        !resp_opt->content_blocked &&
-                        batch_lines.size() >=
-                            vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
-                        resp_opt->thought_tokens <= 0 &&
-                        vn::llm::is_guarded_thinking_mode(
-                            active_model, opt.thinking_level);
-
-                    if (resp_opt->content_blocked) {
-                        if (batch_lines.size() == 1U) {
-                            record_blocked_leaf(
-                                batch_lines[0], resp_opt->finish_reason);
-                        } else {
-                            log_info("    Batch still blocked (" +
-                                     resp_opt->finish_reason +
-                                     ") -- bisecting " +
-                                     std::to_string(batch_lines.size()) +
-                                     " lines...");
-                            const std::size_t mid =
-                                batch_lines.size() / kBinarySplitDivisor;
-                            const std::vector<PromptLine> left(
-                                batch_lines.begin(),
-                                batch_lines.begin() +
-                                    static_cast<std::ptrdiff_t>(mid));
-                            const std::vector<PromptLine> right(
-                                batch_lines.begin() +
-                                    static_cast<std::ptrdiff_t>(mid),
-                                batch_lines.end());
-                            translate_neutral_bisect(
-                                translate_neutral_bisect, left,
-                                recover_incomplete_slice);
-                            translate_neutral_bisect(
-                                translate_neutral_bisect, right,
-                                recover_incomplete_slice);
+                        sub_after.reserve(cap);
+                        for (std::size_t w = win_last + 1U;
+                             w < window.size() && sub_after.size() < cap;
+                             ++w) {
+                            const WindowSlot& slot = window[w];
+                            if (slot.blocked || blocked_this_run.count(slot.jp) != 0) {
+                                continue;
+                            }
+                            sub_after.push_back(
+                                PromptLine{slot.speaker, slot.jp, slot.offset});
                         }
-                    } else if (skip_zero_thought_cache_write) {
-                        const std::string normalized_level =
-                            vn::llm::normalize_thinking_level(opt.thinking_level);
-                        log_info(
-                            "    [WARN] Refusing to cache 0-thought top-level " +
-                            normalized_level + " batch (strike " +
-                            std::to_string(
-                                thought_guard
-                                    .consecutive_top_level_zero_thoughts()) +
-                            "/" +
-                            std::to_string(
-                                vn::llm::kConsecutiveZeroThoughtBatchLimit) +
-                            ") -- keeping lines uncached.");
-                    } else {
-                        recover_incomplete_slice(recover_incomplete_slice,
-                                                 batch_lines, *resp_opt,
-                                                 used_neutral, 0);
-                    }
+                        for (std::size_t i = 0U;
+                             i < context_after.size() && sub_after.size() < cap;
+                             ++i) {
+                            sub_after.push_back(context_after[i]);
+                        }
+                        return sub_after;
+                    };
 
-                    if (aborted_zero_thoughts) {
+                    // Single Two-Track recursive combinator:
+                    // - Track A (!content_blocked): preserves 100% sliding
+                    //   (sub_prev, sub_after) + system_prompt() across MAX_TOKENS
+                    //   salvage and count/parse/thought-spiral splits.
+                    // - Track B (content_blocked): bisects WITH sliding context +
+                    //   system_prompt() down to size == 1, stripping {} +
+                    //   neutral_system_prompt() ONLY on a size == 1 refused leaf.
+                    std::function<void(std::size_t, std::size_t, bool, int)>
+                        resolve_window_slice =
+                            [&](std::size_t target_lo,
+                                std::size_t target_hi,
+                                bool is_top_level,
+                                int retry_depth) {
+                                if (target_lo >= target_hi || aborted_zero_thoughts ||
+                                    report.stopped_by_budget ||
+                                    batch_call_cap_reached()) {
+                                    return;
+                                }
+
+                                std::vector<std::size_t> active_targets;
+                                active_targets.reserve(target_hi - target_lo);
+                                for (std::size_t t = target_lo; t < target_hi; ++t) {
+                                    const WindowSlot& slot =
+                                        window[target_slot_indices[t]];
+                                    if (!slot.resolved &&
+                                        !slot.blocked &&
+                                        blocked_this_run.count(slot.jp) == 0) {
+                                        active_targets.push_back(t);
+                                    }
+                                }
+                                if (active_targets.empty()) {
+                                    return;
+                                }
+
+                                const std::size_t slice_len = active_targets.size();
+                                const std::size_t win_first =
+                                    target_slot_indices[active_targets.front()];
+                                const std::size_t win_last =
+                                    target_slot_indices[active_targets.back()];
+
+                                std::vector<PromptLine> slice_lines;
+                                slice_lines.reserve(slice_len);
+                                std::vector<InlineContextLine> slice_inline_ctx;
+
+                                std::size_t local_target = 0U;
+                                std::size_t active_cursor = 0U;
+                                for (std::size_t w = win_first; w <= win_last; ++w) {
+                                    const WindowSlot& slot = window[w];
+                                    if (active_cursor < active_targets.size() &&
+                                        target_slot_indices[active_targets[active_cursor]] == w) {
+                                        slice_lines.push_back(PromptLine{
+                                            slot.speaker, slot.jp, slot.offset});
+                                        ++local_target;
+                                        ++active_cursor;
+                                        continue;
+                                    }
+                                    if (!slot.blocked &&
+                                        blocked_this_run.count(slot.jp) == 0) {
+                                        if (slot.resolved) {
+                                            slice_inline_ctx.push_back(InlineContextLine{
+                                                local_target,
+                                                slot.speaker,
+                                                format_bilingual_context_body(
+                                                    slot.jp, slot.resolved_en),
+                                            });
+                                        } else if (const std::string* en = cache.get(slot.jp)) {
+                                            slice_inline_ctx.push_back(InlineContextLine{
+                                                local_target,
+                                                slot.speaker,
+                                                format_bilingual_context_body(
+                                                    slot.jp, *en),
+                                            });
+                                        }
+                                    }
+                                }
+
+                                const auto resp_opt = invoke_single_call(
+                                    slice_lines,
+                                    slice_inline_ctx,
+                                    build_sliding_prev(win_first),
+                                    build_sliding_after(win_last),
+                                    /*use_neutral=*/false,
+                                    is_top_level);
+                                if (!resp_opt.has_value()) {
+                                    return;
+                                }
+
+                                if (is_top_level &&
+                                    !resp_opt->content_blocked &&
+                                    slice_len >=
+                                        vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
+                                    resp_opt->thought_tokens <= 0 &&
+                                    vn::llm::is_guarded_thinking_mode(
+                                        active_model, opt.thinking_level)) {
+                                    const std::string normalized_level =
+                                        vn::llm::normalize_thinking_level(
+                                            opt.thinking_level);
+                                    log_info(
+                                        "    [WARN] Refusing to cache 0-thought top-level " +
+                                        normalized_level + " batch (strike " +
+                                        std::to_string(
+                                            thought_guard
+                                                .consecutive_top_level_zero_thoughts()) +
+                                        "/" +
+                                        std::to_string(
+                                            vn::llm::kConsecutiveZeroThoughtBatchLimit) +
+                                        ") -- keeping lines uncached.");
+                                    skipped_zero_thought_batch = true;
+                                    return;
+                                }
+
+                                // Track B: Confirmed safety/policy refusal.
+                                if (resp_opt->content_blocked) {
+                                    if (slice_len > 1U) {
+                                        const std::size_t mid =
+                                            active_targets[slice_len / kBinarySplitDivisor];
+                                        log_info("    Blocked (" +
+                                                 resp_opt->finish_reason +
+                                                 ") -- bisecting " +
+                                                 std::to_string(slice_len) +
+                                                 " lines with sliding context...");
+                                        resolve_window_slice(
+                                            target_lo, mid, false, 0);
+                                        resolve_window_slice(
+                                            mid, target_hi, false, 0);
+                                        return;
+                                    }
+
+                                    // Confirmed size == 1 refused leaf: clip from
+                                    // sibling context and attempt last-resort {}
+                                    // neutral prompt (retaining SFW <name_reference>).
+                                    const std::size_t leaf_target_idx =
+                                        active_targets.front();
+                                    WindowSlot& leaf_slot = window[win_first];
+                                    leaf_slot.blocked = true;
+                                    const PromptLine leaf_item{
+                                        leaf_slot.speaker, leaf_slot.jp,
+                                        leaf_slot.offset};
+                                    log_info("    Isolated blocked leaf at offset " +
+                                             std::to_string(leaf_item.offset) +
+                                             " -- retrying size == 1 with neutral prompt...");
+                                    const auto leaf_resp = invoke_single_call(
+                                        {leaf_item},
+                                        {},
+                                        {},
+                                        {},
+                                        /*use_neutral=*/true,
+                                        /*is_top_level=*/false);
+                                    if (!leaf_resp.has_value()) {
+                                        return;
+                                    }
+                                    if (leaf_resp->content_blocked) {
+                                        log_info("    Blocked single line at offset " +
+                                                 std::to_string(leaf_item.offset) +
+                                                 " (" + leaf_resp->finish_reason +
+                                                 ") -- recording to blocked_lines");
+                                        record_blocked_leaf(
+                                            leaf_item, leaf_resp->finish_reason);
+                                        return;
+                                    }
+                                    (void)apply_usable_to_window(
+                                        window, target_slot_indices,
+                                        {leaf_target_idx}, {leaf_item},
+                                        *leaf_resp);
+                                    return;
+                                }
+
+                                // Track A: Non-refused response (normal STOP, MAX_TOKENS,
+                                // or count/numbering mismatch).
+                                const std::size_t applied =
+                                    apply_usable_to_window(
+                                        window, target_slot_indices,
+                                        active_targets, slice_lines, *resp_opt);
+
+                                bool any_pending = false;
+                                for (const std::size_t t : active_targets) {
+                                    const WindowSlot& slot =
+                                        window[target_slot_indices[t]];
+                                    if (!slot.resolved &&
+                                        !slot.blocked &&
+                                        blocked_this_run.count(slot.jp) == 0) {
+                                        any_pending = true;
+                                        break;
+                                    }
+                                }
+                                if (!any_pending ||
+                                    retry_depth >= kMaxIncompleteRetries) {
+                                    return;
+                                }
+
+                                if (applied == 0U && slice_len > 1U) {
+                                    const std::size_t mid =
+                                        active_targets[slice_len / kBinarySplitDivisor];
+                                    resolve_window_slice(
+                                        target_lo, mid, false, retry_depth + 1);
+                                    resolve_window_slice(
+                                        mid, target_hi, false, retry_depth + 1);
+                                    return;
+                                }
+
+                                resolve_window_slice(
+                                    target_lo, target_hi, false, retry_depth + 1);
+                            };
+
+                    resolve_window_slice(0U, target_slot_indices.size(), true, 0);
+
+                    if (aborted_zero_thoughts ||
+                        (calls_in_current_batch == 0 &&
+                         (report.stopped_by_budget || batch_call_cap_reached()))) {
                         break;
                     }
 
                     std::size_t resolved_in_batch = 0;
-                    for (const PromptLine& item : batch_lines) {
-                        if (cache.contains(item.jp)) {
+                    for (const std::size_t slot_idx : target_slot_indices) {
+                        if (window[slot_idx].resolved) {
                             ++resolved_in_batch;
                         }
                     }
 
-                    for (std::size_t k = window_begin; k < window_end; ++k) {
-                        const StreamEntry& w = stream[k];
-                        if (const std::string* en = cache.get(w.jp)) {
+                    for (const WindowSlot& slot : window) {
+                        if (slot.blocked || blocked_this_run.count(slot.jp) != 0) {
+                            continue;
+                        }
+                        if (slot.resolved) {
                             previous_context.emplace_back(
-                                w.speaker, strip_speaker_plate_body(w.jp, *en));
+                                slot.speaker,
+                                format_bilingual_context_body(
+                                    slot.jp, slot.resolved_en));
+                        } else if (const std::string* en = cache.get(slot.jp)) {
+                            previous_context.emplace_back(
+                                slot.speaker,
+                                format_bilingual_context_body(slot.jp, *en));
                         }
                     }
 
                     ++top_level_batches_done;
-                    thought_guard.record_top_level_batch_completed();
+                    if (!skipped_zero_thought_batch && resolved_in_batch > 0U) {
+                        thought_guard.record_top_level_batch_completed();
+                    }
                     if (!opt.cache_file.empty()) {
                         save_cache(cache, opt.cache_file);
                     }

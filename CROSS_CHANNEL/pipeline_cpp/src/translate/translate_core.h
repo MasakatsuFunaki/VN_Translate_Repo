@@ -122,6 +122,15 @@ struct PromptLine {
     std::int64_t offset = 0;
 };
 
+// Unnumbered already-cached scene turn rendered inline inside
+// `<lines_to_translate>` as `   [READ-ONLY CONTEXT] [Speaker] JP: ... | EN: ...`
+// immediately before 0-based `before_target_index`.
+struct InlineContextLine {
+    std::size_t before_target_index = 0;
+    std::string speaker;
+    std::string bilingual_body;
+};
+
 struct ParsedNumberedAnswer {
     std::map<int, std::string> entries;
     int rejected = 0;
@@ -134,15 +143,22 @@ std::int64_t compute_max_output_tokens(int batch_size);
 // Escapes `\r\n` -> `\\r\\n` and `\n` -> `\\n` for single-line prompt framing.
 std::string escape_prompt_line(const std::string& text);
 
+// Formats a bilingual context body `JP: <jp> | EN: <en>` (stripping any legacy
+// `Speaker\r\n` plate and trailing CRLF).
+std::string format_bilingual_context_body(const std::string& jp,
+                                          const std::string& en);
+
 // Builds user prompt with optional `<previous_context>` (last `context_window`
-// `[Speaker] text` pairs), numbered `<lines_to_translate>`, and optional
+// `[Speaker] text` pairs), numbered `<lines_to_translate>` (interleaved with
+// unnumbered `[READ-ONLY CONTEXT]` turns when present), and optional
 // `<context_after>` (first `context_after_window` upcoming lines).
 std::string build_batch_user_prompt(
     const std::vector<PromptLine>& batch_lines,
     const std::vector<std::pair<std::string, std::string>>& previous_context,
     const std::vector<PromptLine>& context_after = {},
     int context_window = kDefaultContextWindow,
-    int context_after_window = kDefaultContextAfterWindow);
+    int context_after_window = kDefaultContextAfterWindow,
+    const std::vector<InlineContextLine>& inline_context = {});
 
 // Strict numbered-response parser: accepts ASCII & fullwidth digits (`1.` / `１．`)
 // and markdown emphasis (`**1.**`), joins wrapped continuation lines with `' '`,

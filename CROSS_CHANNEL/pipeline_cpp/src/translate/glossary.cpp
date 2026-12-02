@@ -38,31 +38,31 @@ CROSS†CHANNEL is a visual novel set in an alternate version of Japan where cer
 - TONE: Write sharp, vivid, natural English literary prose matching Tanaka Romeo's wit, eccentric banter, wordplay, psychological tension, and sudden emotional gravity -- never mechanical translationese, and never anachronistic internet slang. Reshape sentence structure when natural English flow demands it, while preserving character voices, verbal callbacks, puns, character names, terminology, and emotional beats faithfully.
 - PRONOUNS: Japanese often omits subjects. Infer pronouns from speaker identity, <previous_context>, and <context_after>.
 - HONORIFICS: Carry over Japanese honorifics (-san, -kun, -chan, -sensei, -senpai, -sama) when they fit naturally.
-- TERMINOLOGY: Keep proper nouns consistent. Broadcasting/radio terminology should be accurate. Preserve FLOWER'S as "FLOWER'S".
+- TERMINOLOGY: Keep proper nouns consistent. Broadcasting/radio terminology should be accurate. Preserve FLOWER'S as "FLOWER'S". Watch homographs carefully: `霧` is "Kiri" when referring to Sakura Kiri, and "fog"/"mist" when describing weather; `サメ` is "Shark" as a name/animal, and `サメ肌` is "sharkskin".
 </translation_guidelines>
 
 <character_dossier>
 Protagonist:
-- Taichi (太一): Kurosu Taichi. Crude, witty, manic, fragile narrator. Use he/him.
+- Taichi (太一): Kurosu Taichi (黒須太一). Crude, witty, manic, fragile narrator. Use he/him.
 
 Main Characters:
-- Youko (曜子): Hasekura Youko. Stoic, fiercely devoted to Taichi. Use she/her.
-- Touko (冬子): Kirihara Touko. Proud, sharp-tongued tsundere from an old samurai lineage. Use she/her.
-- Misato (見里): Miyasumi Misato. Broadcasting club president, Tomoki's older sister. Nicknames: Mimi, Mimimi, Bunny-Ears. Polite, gentle, self-sacrificing. Use she/her.
-- Kiri (霧): Sakura Kiri. Defensive, earnest, wears her heart on her sleeve. Use she/her.
-- Miki (美希): Yamanobe Miki. Playful, sharp, pairs with Kiri as FLOWER'S. Use she/her.
+- Youko (曜子): Hasekura Youko (支倉曜子). Stoic, fiercely devoted to Taichi. Use she/her.
+- Touko (冬子): Kirihara Touko (桐原冬子). Proud, sharp-tongued tsundere from an old samurai lineage. Use she/her.
+- Misato (見里): Miyasumi Misato (宮澄見里). Broadcasting club president, Tomoki's older sister. Nicknames: Mimi, Mimimi, Bunny-Ears. Polite, gentle, self-sacrificing. Use she/her.
+- Kiri (霧): Sakura Kiri (佐倉霧). Defensive, earnest, wears her heart on her sleeve. Use she/her.
+- Miki (美希): Yamanobe Miki (山辺美希). Playful, sharp, pairs with Kiri as FLOWER'S. Use she/her.
 
 Side Characters:
-- Tomoki (友貴): Shima Tomoki, Misato's younger brother. Grounded, blunt. Use he/him.
-- Sakuraba (桜庭): Sakuraba Hiroshi. Nickname: Raba. Deadpan eccentric obsessed with curry bread and going on a journey. Use he/him.
+- Tomoki (友貴): Shima Tomoki (島友貴), Misato's younger brother. Grounded, blunt. Use he/him.
+- Sakuraba (桜庭): Sakuraba Hiroshi (桜庭浩). Nickname: Raba. Deadpan eccentric obsessed with curry bread and going on a journey. Use he/him.
 - Nanaka (七香): Mysterious girl in a different school uniform, rides a bicycle. Use she/her.
-- Yusa (遊紗): Doujima Yusa, Taichi's neighbor. Sweet, innocent. Use she/her.
-- Shinkawa (新川): Shinkawa Yutaka. Use he/him.
+- Yusa (遊紗): Doujima Yusa (堂島遊紗), Taichi's neighbor. Sweet, innocent. Use she/her.
+- Shinkawa (新川): Shinkawa Yutaka (新川豊). Use he/him.
 
 Minor Characters:
-- Fukuhara/Miyuki (福原/みゆき): Broadcasting club member. Use she/her.
+- Fukuhara/Miyuki (福原みゆき / 福原 / みゆき): Broadcasting club member. Use she/her.
 - Maman (ママン): Yusa's mother. Use she/her.
-- Hayasugi (速杉): Minor character.
+- Akira (アキラ), Michiru (ミチル), Juuzou (重蔵), Poko (ポコ), Misako (ミサコ), Hayasugi (速杉): Minor characters.
 - Bunny-Ears (ウサミミ): Misato's nickname.
 - Tomokichi (トモキチ): Tomoki's nickname.
 - Dead [Name] (デス+name): Undead versions in loop scenarios -- translate consistently with the living character.
@@ -94,23 +94,28 @@ std::string build_neutral_system_prompt() {
 Translate every numbered Japanese line inside <lines_to_translate> accurately and naturally into vivid English prose, preserving speaker voice, emotional register, and literary style without omission or alteration.
 
 <character_reference>
-- Taichi (太一): Kurosu Taichi (he/him, first-person narrator)
-- Youko (曜子): Hasekura Youko (she/her, composed)
-- Touko (冬子): Kirihara Touko (she/her, proud, sharp-tongued)
-- Misato (見里): Miyasumi Misato / Mimi / Mimimi / Bunny-Ears (she/her, polite club president)
-- Kiri (霧): Sakura Kiri (she/her)
-- Miki (美希): Yamanobe Miki (she/her, paired with Kiri as FLOWER'S)
-- Tomoki (友貴): Shima Tomoki / Tomokichi (he/him)
-- Sakuraba (桜庭): Sakuraba Hiroshi / Raba (he/him)
+- Taichi (太一): Kurosu Taichi / 黒須太一 (he/him, first-person narrator)
+- Youko (曜子): Hasekura Youko / 支倉曜子 (she/her, composed)
+- Touko (冬子): Kirihara Touko / 桐原冬子 (she/her, proud, sharp-tongued)
+- Misato (見里): Miyasumi Misato / 宮澄見里 / Mimi / Mimimi / Bunny-Ears (she/her, polite club president)
+- Kiri (霧): Sakura Kiri / 佐倉霧 (she/her)
+- Miki (美希): Yamanobe Miki / 山辺美希 (she/her, paired with Kiri as FLOWER'S)
+- Tomoki (友貴): Shima Tomoki / 島友貴 / Tomokichi (he/him)
+- Sakuraba (桜庭): Sakuraba Hiroshi / 桜庭浩 / Raba (he/him)
 - Nanaka (七香): Nanaka (she/her)
-- Yusa (遊紗): Doujima Yusa (she/her)
+- Yusa (遊紗): Doujima Yusa / 堂島遊紗 (she/her)
+- Shinkawa (新川): Shinkawa Yutaka / 新川豊 (he/him)
+- Fukuhara Miyuki (福原みゆき): Fukuhara / Miyuki (she/her)
+</character_reference>
+
+<name_reference>
 Speaker mapping: )";
     append_name_reference(prompt);
     prompt += R"(
-</character_reference>
+</name_reference>
 
 <formatting_rules>
-1. Output ONLY the English translation for each numbered line in <lines_to_translate> (1., 2., ..., N.), one physical line per item.
+1. Output ONLY the English translation for each numbered line in <lines_to_translate> (1., 2., ..., N.), one physical line per item. Do NOT translate or number [READ-ONLY CONTEXT] lines.
 2. Omit [Speaker] tags, notes, or commentary.
 3. Wrap lines enclosed in 「...」 or 『...』 in straight double quotes ("..."); keep unquoted narration unquoted.
 4. Preserve any internal \r\n or %N line-break tokens verbatim.
