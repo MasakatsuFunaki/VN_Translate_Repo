@@ -25,10 +25,10 @@ const std::vector<std::pair<std::string, std::string>>& name_translations_ordere
 // JP -> EN lookup map over `name_translations_ordered()`.
 const std::unordered_map<std::string, std::string>& name_translations();
 
-// Additional non-speaker default #NAMAE / prose name seeds (such as
-// "広介" -> "Kousuke" and unspaced heroines' given names) seeded into the
-// translation cache alongside `name_translations_ordered()` without polluting
-// speaker-only coverage checks.
+// Additional non-speaker default #NAMAE / prose proper-name seeds (such as
+// "広介" -> "Kousuke" and unspaced heroines' given/full names) seeded into the
+// translation cache alongside proper-name entries of `name_translations_ordered()`
+// without seeding common nouns ("天使", "引用", "少女達").
 const std::vector<std::pair<std::string, std::string>>& default_seed_translations();
 
 extern const char* const SYSTEM_PROMPT;

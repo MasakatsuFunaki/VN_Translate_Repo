@@ -8,6 +8,7 @@
 #include "build_tsv/build_tsv.h"
 
 #include "common/util.h"
+#include "translate/translate_core.h"
 
 #include <boost/json.hpp>
 
@@ -142,7 +143,8 @@ int run_build(const std::string& translated_file, const std::string& out_tsv) {
             }
             const std::string jp = obj_str(s, "text");
             const std::string en = obj_str(s, "translated");
-            if (jp.empty() || en.empty() || jp == en || is_namae_macro_key(jp)) {
+            if (jp.empty() || en.empty() || jp == en || is_namae_macro_key(jp) ||
+                translate::is_failed_entry(jp, en)) {
                 continue;
             }
             auto it = index.find(jp);
@@ -166,8 +168,8 @@ int run_build(const std::string& translated_file, const std::string& out_tsv) {
     if (!parent.empty()) {
         fs::create_directories(parent);
     }
-    // Binary write preserves LF-only line endings required by the runtime TSV parser.
-    write_file(out_tsv, out);
+    // Atomic binary write preserves LF-only line endings required by the runtime TSV parser.
+    write_file_atomic(out_tsv, out);
 
     log_info("Generated " + out_tsv);
     log_info("  Entries:    " + comma(static_cast<long long>(seen.size())));

@@ -36,6 +36,7 @@ constexpr std::size_t kFallbackSliceSize = 1u;
 constexpr std::string_view kGeminiModelPrefix = "gemini-";
 constexpr std::string_view kLinesOpenTag = "<lines_to_translate>\n";
 constexpr std::string_view kLinesCloseTag = "</lines_to_translate>";
+constexpr std::string_view kReadOnlyContextPrefix = "[READ-ONLY CONTEXT]";
 
 std::string resolve_gemini_model(const bj::object& in_obj) {
     if (const auto* m = in_obj.if_contains("model"); m && m->is_string()) {
@@ -228,10 +229,22 @@ std::size_t count_batch_slice_lines(std::string_view user_prompt) noexcept {
     const std::string_view block =
         user_prompt.substr(content_start, end - content_start);
     std::size_t count = 0u;
-    for (char ch : block) {
-        if (ch == '\n') {
+    std::size_t pos = 0u;
+    while (pos < block.size()) {
+        const std::size_t nl = block.find('\n', pos);
+        const std::size_t line_end = (nl == std::string_view::npos) ? block.size() : nl;
+        std::string_view line = block.substr(pos, line_end - pos);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) {
+            line.remove_prefix(1u);
+        }
+        if (!line.empty() &&
+            line.substr(0u, kReadOnlyContextPrefix.size()) != kReadOnlyContextPrefix) {
             ++count;
         }
+        if (nl == std::string_view::npos) {
+            break;
+        }
+        pos = nl + 1u;
     }
     return count > 0u ? count : kFallbackSliceSize;
 }
@@ -430,16 +443,35 @@ bj::value Client::messages(const bj::value& body, int timeout_sec) {
             impl_->configured_timeout_sec = effective_timeout;
         }
 
-        const std::size_t slice_size = count_batch_slice_lines(llm_req.user_prompt);
+        bool is_top_level = true;
+        std::size_t slice_size = 0u;
+        if (body.is_object()) {
+            const auto& in_obj = body.as_object();
+            if (const auto* tl = in_obj.if_contains("is_top_level"); tl && tl->is_bool()) {
+                is_top_level = tl->as_bool();
+            }
+            if (const auto* ss = in_obj.if_contains("slice_size")) {
+                if (ss->is_int64() && ss->as_int64() > 0) {
+                    slice_size = static_cast<std::size_t>(ss->as_int64());
+                } else if (ss->is_uint64() && ss->as_uint64() > 0u) {
+                    slice_size = static_cast<std::size_t>(ss->as_uint64());
+                }
+            }
+        }
+        if (slice_size == 0u) {
+            slice_size = count_batch_slice_lines(llm_req.user_prompt);
+        }
         const vn::llm::LlmResponse resp = impl_->llm_client->generate(llm_req);
 
         impl_->thought_guard.check_response(llm_req.model,
                                             llm_req.thinking_level,
-                                            /*is_top_level=*/true,
+                                            is_top_level,
                                             slice_size,
                                             resp.content_blocked,
                                             resp.usage.thought_tokens);
-        impl_->thought_guard.record_top_level_batch_completed();
+        if (is_top_level && !resp.content_blocked) {
+            impl_->thought_guard.record_top_level_batch_completed();
+        }
 
         return to_message_envelope(resp);
     } catch (const vn::llm::LlmZeroThoughtError& e) {

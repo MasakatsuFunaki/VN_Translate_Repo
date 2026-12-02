@@ -45,8 +45,6 @@ const std::vector<std::pair<std::string, std::string>>& default_seed_translation
         {"睦月", "Mutsuki"},
         {"望美", "Nozomi"},
         {"御幸", "Miyuki"},
-        {"天使", "Angel"},
-        {"引用", "Quote"},
         {"人見広介", "Hitomi Kousuke"},
         {"巣鴨睦月", "Sugamo Mutsuki"},
         {"田町まひる", "Tamachi Mahiru"},
