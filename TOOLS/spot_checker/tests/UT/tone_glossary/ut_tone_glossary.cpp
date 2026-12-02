@@ -241,5 +241,79 @@ TEST(ToneGlossary, EnforcesThirdPersonPronounDeltaAndStrictNonPersonPreservation
         nullptr));
 }
 
+TEST(ToneGlossary, RejectsAllJapaneseFirstAndSecondPersonPronounsAsPersonNames) {
+    struct PronounCase {
+        std::string_view jp;
+        std::string_view romaji_poison;
+        std::string_view clean_badge_en;
+    };
+    constexpr PronounCase kPronouns[] = {
+        {"ぼく", "boku", "Me"},
+        {"　　ぼく　　", "boku", "Me"},
+        {"僕", "boku", "Me"},
+        {"俺", "ore", "Me"},
+        {"おれ", "ore", "Me"},
+        {"オレ", "ore", "Me"},
+        {"私", "watashi", "Me"},
+        {"わたし", "watashi", "Me"},
+        {"あたし", "atashi", "Me"},
+        {"わたくし", "watakushi", "Myself"},
+        {"わし", "washi", "Myself"},
+        {"おいら", "oira", "Me"},
+        {"うち", "uchi", "Me"},
+        {"ウチ", "uchi", "Me"},
+        {"自分", "jibun", "Myself"},
+        {"お前", "omae", "You"},
+        {"おまえ", "omae", "You"},
+        {"貴様", "kisama", "You"},
+        {"てめぇ", "temee", "You"},
+        {"てめえ", "temee", "You"},
+        {"あんた", "anta", "You"},
+        {"君", "kimi", "You"},
+        {"きみ", "kimi", "You"},
+    };
+
+    for (const auto& tc : kPronouns) {
+        SCOPED_TRACE(tc.jp);
+        ToneGlossary g_romaji;
+        g_romaji.merge_speaker_pair(tc.jp, tc.romaji_poison);
+        EXPECT_TRUE(g_romaji.entries().empty());
+
+        ToneGlossary g_badge;
+        g_badge.merge_speaker_pair(tc.jp, tc.clean_badge_en);
+        EXPECT_TRUE(g_badge.entries().empty());
+
+        g_badge.add_term(tc.jp, tc.clean_badge_en, true);
+        g_badge.add_term(tc.jp, tc.romaji_poison, true);
+        EXPECT_TRUE(g_badge.entries().empty());
+
+        const std::string md =
+            "<name_reference>\n| " + std::string(tc.jp) + " | " +
+            std::string(tc.clean_badge_en) + " |\n| " + std::string(tc.jp) +
+            " | " + std::string(tc.romaji_poison) + " |\n</name_reference>\n";
+        const ToneGlossary parsed = ToneGlossary::parse_markdown(md);
+        EXPECT_TRUE(parsed.entries().empty());
+    }
+
+    // Valid speaker-badge resolution ("　　ぼく　　" -> "Me") works without
+    // polluting `entries()` or rejecting 1st-person prose repairs ("boku" -> "I")
+    // while bare romaji ("ぼく" -> "boku") never enters `speaker_map()`.
+    ToneGlossary mixed;
+    mixed.merge_speaker_pair("ぼく", "boku");
+    EXPECT_EQ(mixed.speaker_map().find("ぼく"), mixed.speaker_map().end());
+
+    mixed.merge_speaker_pair("　　ぼく　　", "Me");
+    EXPECT_EQ(mixed.resolve_speaker("　　ぼく　　"), "Me");
+    EXPECT_EQ(find_glossary_entry(mixed, "ぼく"), nullptr);
+    EXPECT_TRUE(mixed.check_glossary_preservation(
+        "ぼくは静かに頷いた。",
+        "Boku nodded quietly.",
+        "I nodded quietly."));
+    EXPECT_TRUE(mixed.check_glossary_preservation(
+        "ぼくのことを見ていた。",
+        "She looked at Me.",
+        "She looked at me."));
+}
+
 }  // namespace
 }  // namespace spot_checker

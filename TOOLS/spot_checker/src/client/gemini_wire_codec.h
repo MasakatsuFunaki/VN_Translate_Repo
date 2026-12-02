@@ -24,7 +24,7 @@ inline constexpr int kHttpStatusOk = 200;
 // `"MEDIUM"` with fallback to `thinkingBudget` only when `thinking_level` is empty).
 // Throws `vn::llm::LlmError` if a non-empty `request.thinking_level` is not one
 // of `"MINIMAL"`, `"LOW"`, `"MEDIUM"`, or `"HIGH"`.
-std::string build_argon_request_json(const LlmRequest& request);
+std::string build_gemini_request_json(const LlmRequest& request);
 
 // Thin `Result<LlmResponse>` (`StatusOr`) adapter around
 // `vn::llm::parse_gemini_response_json`:
@@ -34,8 +34,8 @@ std::string build_argon_request_json(const LlmRequest& request);
 //   to `ErrorCode::HttpError` (preserving `http_status`).
 // - Maps 2xx malformed/empty-output `vn::llm::LlmError` to `ErrorCode::CorruptJson`.
 // - Preserves `content_blocked == true` safety/policy refusals and token usage.
-Result<LlmResponse> parse_argon_response_json(std::string_view raw_json,
-                                              int http_status = kHttpStatusOk);
+Result<LlmResponse> parse_gemini_response_json(std::string_view raw_json,
+                                               int http_status = kHttpStatusOk);
 
 // Delegates directly to `vn::llm::parse_dotenv_value` without mutating process
 // environment variables.

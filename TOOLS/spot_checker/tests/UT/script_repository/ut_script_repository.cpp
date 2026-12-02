@@ -341,71 +341,343 @@ TEST(ScriptRepository, TracksSpeakerStateMachineAndHarvestsSupplementalGlossary)
     }
 }
 
-TEST(ScriptRepository, PropagatesDuplicateJpUpdatesSyncsDualKeysAndPreservesStyle) {
+TEST(ScriptRepository, PropagatesUnambiguousLongJpUpdatesOnlyAndIsolatesShortOrAmbiguousLines) {
+    // Exact 25-codepoint seam (`kMinUnambiguousDuplicateCodepoints == 25`):
+    // "「星見学園の古い図書室にある鍵は机の上にあります」" = 25 UTF-8 codepoints,
+    // with 1 distinct non-JP English translation ("\"Old library key.\"") plus
+    // 1 untranslated raw-JP row -> propagates across all 3 occurrences.
+    constexpr std::string_view kLong25Jp =
+        "「星見学園の古い図書室にある鍵は机の上にあります」";
+    ASSERT_EQ(utf8_codepoint_count(trim_unicode(kLong25Jp)),
+              kMinUnambiguousDuplicateCodepoints);
+
+    // Exact 24-codepoint seam (`kMinUnambiguousDuplicateCodepoints - 1`):
+    // "「星見学園の図書室にある鍵は机の上にありますよ」" = 24 UTF-8 codepoints ->
+    // short/context-dependent, MUST update ONLY the targeted `(script, index)`!
+    constexpr std::string_view kShort24Jp =
+        "「星見学園の図書室にある鍵は机の上にありますよ」";
+    ASSERT_EQ(utf8_codepoint_count(trim_unicode(kShort24Jp)),
+              kMinUnambiguousDuplicateCodepoints - 1U);
+
+    // Short 7-codepoint homograph ("どういうこと？"): improving entry_index 1
+    // MUST leave entry_index 0 ("\"What did he mean?\"") untouched!
+    constexpr std::string_view kHomographJp = "どういうこと？";
+
+    // 26-codepoint line that already has 2 distinct non-JP translations in
+    // `translated_text.json` -> ambiguous in corpus, MUST NOT propagate!
+    constexpr std::string_view kAmbiguousLongJp =
+        "「放課後の音楽室でピアノの練習を続けていたんだよな」";
+    ASSERT_GT(utf8_codepoint_count(trim_unicode(kAmbiguousLongJp)),
+              kMinUnambiguousDuplicateCodepoints);
+
     const std::string raw_crlf_4space =
         "{\r\n"
         "    \"scripts\": {\r\n"
         "        \"s1\": [\r\n"
         "            {\r\n"
-        "                \"jp\": \"「待って！」\",\r\n"
-        "                \"translated\": \"\\\"Wait up!\\\"\",\r\n"
-        "                \"translation\": \"\\\"Wait up!\\\"\"\r\n"
+        "                \"jp\": \"" + std::string(kLong25Jp) + "\",\r\n"
+        "                \"translated\": \"\\\"Old library key.\\\"\",\r\n"
+        "                \"translation\": \"\\\"Old library key.\\\"\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kShort24Jp) + "\",\r\n"
+        "                \"translated\": \"\\\"Old 24cp key.\\\"\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kAmbiguousLongJp) + "\",\r\n"
+        "                \"translated\": \"\\\"She kept practicing piano.\\\"\"\r\n"
         "            }\r\n"
         "        ],\r\n"
         "        \"s2\": [\r\n"
         "            {\r\n"
-        "                \"jp\": \"「待って！」\",\r\n"
-        "                \"translated\": \"\\\"Wait up!\\\"\",\r\n"
-        "                \"translation\": \"\\\"Wait up!\\\"\"\r\n"
+        "                \"jp\": \"" + std::string(kHomographJp) + "\",\r\n"
+        "                \"translated\": \"\\\"What did he mean?\\\"\"\r\n"
         "            },\r\n"
         "            {\r\n"
-        "                \"jp\": \"「待って！」\",\r\n"
-        "                \"translated\": \"「待って！」\"\r\n"
+        "                \"jp\": \"" + std::string(kHomographJp) + "\",\r\n"
+        "                \"translated\": \"\\\"What did he mean?\\\"\"\r\n"
         "            },\r\n"
         "            {\r\n"
-        "                \"jp\": \"「待って！」\",\r\n"
-        "                \"translated\": \"\\\"Stop right there!\\\"\"\r\n"
+        "                \"jp\": \"" + std::string(kLong25Jp) + "\",\r\n"
+        "                \"translated\": \"\\\"Old library key.\\\"\",\r\n"
+        "                \"translation\": \"\\\"Old library key.\\\"\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kLong25Jp) + "\",\r\n"
+        "                \"translated\": \"" + std::string(kLong25Jp) + "\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kShort24Jp) + "\",\r\n"
+        "                \"translated\": \"\\\"Old 24cp key.\\\"\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kAmbiguousLongJp) + "\",\r\n"
+        "                \"translated\": \"\\\"She kept practicing piano.\\\"\"\r\n"
+        "            },\r\n"
+        "            {\r\n"
+        "                \"jp\": \"" + std::string(kAmbiguousLongJp) + "\",\r\n"
+        "                \"translated\": \"\\\"He kept practicing piano.\\\"\"\r\n"
         "            }\r\n"
         "        ]\r\n"
         "    }\r\n"
         "}";
 
-    Improvement imp;
-    imp.script_name = "s1";
-    imp.entry_index = 0U;
-    imp.jp_text = "「待って！」";
-    imp.old_en = "\"Wait up!\"";
-    imp.improved_en = "\"Hold on!\"";
+    Improvement imp_long25;
+    imp_long25.script_name = "s1";
+    imp_long25.entry_index = 0U;
+    imp_long25.jp_text = std::string(kLong25Jp);
+    imp_long25.old_en = "\"Old library key.\"";
+    imp_long25.improved_en = "\"The old library key is on the desk.\"";
+
+    Improvement imp_short24;
+    imp_short24.script_name = "s1";
+    imp_short24.entry_index = 1U;
+    imp_short24.jp_text = std::string(kShort24Jp);
+    imp_short24.old_en = "\"Old 24cp key.\"";
+    imp_short24.improved_en = "\"The library key is on the desk.\"";
+
+    Improvement imp_homograph;
+    imp_homograph.script_name = "s2";
+    imp_homograph.entry_index = 1U;
+    imp_homograph.jp_text = std::string(kHomographJp);
+    imp_homograph.old_en = "\"What did he mean?\"";
+    imp_homograph.improved_en = "\"What is going on?\"";
+
+    Improvement imp_ambig_long;
+    imp_ambig_long.script_name = "s1";
+    imp_ambig_long.entry_index = 2U;
+    imp_ambig_long.jp_text = std::string(kAmbiguousLongJp);
+    imp_ambig_long.old_en = "\"She kept practicing piano.\"";
+    imp_ambig_long.improved_en =
+        "\"You kept practicing piano in the music room after school, right?\"";
 
     std::size_t updated_count = 0U;
     const Result<std::string> updated =
         ScriptRepository::apply_improvements_memory(
-            raw_crlf_4space, {imp}, &updated_count);
+            raw_crlf_4space,
+            {imp_long25, imp_short24, imp_homograph, imp_ambig_long},
+            &updated_count);
     ASSERT_TRUE(updated.is_ok()) << updated.error_message();
-    EXPECT_EQ(updated_count, 3U);
+    // 3 updates for kLong25Jp + 1 for kShort24Jp + 1 for kHomographJp + 1 for kAmbiguousLongJp = 6.
+    EXPECT_EQ(updated_count, 6U);
 
     const JsonFormatStyle out_style = detect_json_format_style(updated.value());
     EXPECT_EQ(out_style.indent_spaces, 4);
     EXPECT_TRUE(out_style.use_crlf);
     EXPECT_FALSE(out_style.trailing_newline);
-    EXPECT_NE(updated.value().find("\"translation\": \"\\\"Hold on!\\\"\""),
+    EXPECT_NE(updated.value().find(
+                  "\"translation\": \"\\\"The old library key is on the desk.\\\"\""),
               std::string::npos);
 
     const Result<LoadedCorpus> reparsed =
         ScriptRepository::parse_corpus_memory(updated.value());
     ASSERT_TRUE(reparsed.is_ok()) << reparsed.error_message();
-    ASSERT_EQ(reparsed.value().entries.size(), 4U);
-    EXPECT_EQ(reparsed.value().entries[0].current_en, "\"Hold on!\"");
-    EXPECT_EQ(reparsed.value().entries[1].current_en, "\"Hold on!\"");
-    EXPECT_EQ(reparsed.value().entries[2].current_en, "\"Hold on!\"");
-    EXPECT_EQ(reparsed.value().entries[3].current_en, "\"Stop right there!\"");
+    const auto& rows = reparsed.value().entries;
+    ASSERT_EQ(rows.size(), 10U);
+    // s1[0..2]
+    EXPECT_EQ(rows[0].current_en, "\"The old library key is on the desk.\"");
+    EXPECT_EQ(rows[1].current_en, "\"The library key is on the desk.\"");
+    EXPECT_EQ(rows[2].current_en, imp_ambig_long.improved_en);
+    // s2[0..1]: entry_index 0 ("What did he mean?") untouched; entry_index 1 updated!
+    EXPECT_EQ(rows[3].current_en, "\"What did he mean?\"");
+    EXPECT_EQ(rows[4].current_en, "\"What is going on?\"");
+    // s2[2..3]: unambiguous 25-codepoint duplicates (including raw-JP row) propagated!
+    EXPECT_EQ(rows[5].current_en, "\"The old library key is on the desk.\"");
+    EXPECT_EQ(rows[6].current_en, "\"The old library key is on the desk.\"");
+    // s2[4]: 24-codepoint duplicate NOT propagated!
+    EXPECT_EQ(rows[7].current_en, "\"Old 24cp key.\"");
+    // s2[5..6]: long line with >1 pre-existing distinct EN translations NOT propagated!
+    EXPECT_EQ(rows[8].current_en, "\"She kept practicing piano.\"");
+    EXPECT_EQ(rows[9].current_en, "\"He kept practicing piano.\"");
 
-    Improvement bad_index = imp;
+    // Conflicting improvements on the same >=25-codepoint JP must NOT overwrite a 3rd occurrence.
+    const std::string conflict_corpus =
+        "{\n  \"a\": [\n"
+        "    {\"jp\": \"" + std::string(kLong25Jp) + "\", \"en\": \"\\\"Old.\\\"\"},\n"
+        "    {\"jp\": \"" + std::string(kLong25Jp) + "\", \"en\": \"\\\"Old.\\\"\"},\n"
+        "    {\"jp\": \"" + std::string(kLong25Jp) + "\", \"en\": \"\\\"Old.\\\"\"}\n"
+        "  ]\n}\n";
+    Improvement c0 = imp_long25;
+    c0.script_name = "a";
+    c0.entry_index = 0U;
+    c0.old_en = "\"Old.\"";
+    c0.improved_en = "\"First contextual translation.\"";
+    Improvement c1 = c0;
+    c1.entry_index = 1U;
+    c1.improved_en = "\"Second contextual translation.\"";
+    std::size_t conflict_updated = 0U;
+    const Result<std::string> conflict_res =
+        ScriptRepository::apply_improvements_memory(
+            conflict_corpus, {c0, c1}, &conflict_updated);
+    ASSERT_TRUE(conflict_res.is_ok()) << conflict_res.error_message();
+    EXPECT_EQ(conflict_updated, 2U);
+    const Result<LoadedCorpus> conflict_parsed =
+        ScriptRepository::parse_corpus_memory(conflict_res.value());
+    ASSERT_TRUE(conflict_parsed.is_ok());
+    ASSERT_EQ(conflict_parsed.value().entries.size(), 3U);
+    EXPECT_EQ(conflict_parsed.value().entries[0].current_en, c0.improved_en);
+    EXPECT_EQ(conflict_parsed.value().entries[1].current_en, c1.improved_en);
+    EXPECT_EQ(conflict_parsed.value().entries[2].current_en, "\"Old.\"");
+
+    Improvement bad_index = imp_long25;
     bad_index.entry_index = 99U;
     const Result<std::string> out_of_range =
         ScriptRepository::apply_improvements_memory(raw_crlf_4space, {bad_index});
     EXPECT_FALSE(out_of_range.is_ok());
     EXPECT_EQ(out_of_range.error_code(), ErrorCode::InvalidArgument);
+}
+
+TEST(ScriptRepository,
+     SyncsU3000TrimmedCachePurgesToxicPronounsAndProtectsAmbiguousHomographs) {
+    InMemoryFileStore store;
+    ProgrammableCryptSync crypt;
+    const std::filesystem::path game_root("/virtual/HomographVN");
+    const std::filesystem::path script_out = game_root / "script_output";
+    const std::filesystem::path translated_path =
+        script_out / "translated_text.json";
+    const std::filesystem::path cache_gemini_path =
+        script_out / "translation_cache_gemini.json";
+
+    // Corpus exercises:
+    // 1. "　　ぼく　　" -> "Me" (must probe trimmed "ぼく" and purge toxic "ぼく": "boku").
+    // 2. "どういうこと？" at index 0 ("What did he mean?") vs index 1 (improved to
+    //    "What is going on?"): index 0 AND cache["どういうこと？"] must stay untouched!
+    // 3. "俺はお金がない" (unambiguous) with toxic romaji "Ore has no money." ->
+    //    overwritten in cache; whereas "金と石と鉄は俺のものだ" (colliding homograph, no 鉱)
+    //    with toxic "Ore took the gold, stone, and iron." -> purged!
+    // 4. "鉄鉱石を運んだ。" (colliding homograph WITH mineral kanji 鉱) and clean
+    //    cache "He hauled the iron ore." -> NOT toxic, survives untouched!
+    // 5. Partial JP leak ("Hello, 人見"), punctuation-folded JP echo ("...どうして?"),
+    //    and halfwidth katakana ("Sound ｱ!") on colliding homographs -> purged!
+    const std::string initial_translated =
+        "{\n"
+        "  \"scene_01\": {\n"
+        "    \"strings\": [\n"
+        "      {\"text\": \"どういうこと？\", \"translated\": \"\\\"What did he mean?\\\"\"},\n"
+        "      {\"text\": \"どういうこと？\", \"translated\": \"\\\"What did he mean?\\\"\"},\n"
+        "      {\"text\": \"　　ぼく　　\", \"translated\": \"boku\"},\n"
+        "      {\"text\": \"俺はお金がない\", \"translated\": \"Ore has no money.\"},\n"
+        "      {\"text\": \"金と石と鉄は俺のものだ\", \"translated\": \"The gold, stone, and iron are mine.\"},\n"
+        "      {\"text\": \"金と石と鉄は俺のものだ\", \"translated\": \"Ore took the gold, stone, and iron.\"},\n"
+        "      {\"text\": \"鉄鉱石を運んだ。\", \"translated\": \"He hauled the iron ore.\"},\n"
+        "      {\"text\": \"鉄鉱石を運んだ。\", \"translated\": \"They carried the iron ore.\"},\n"
+        "      {\"text\": \"こんにちは、人見\", \"translated\": \"Hello, Hitomi.\"},\n"
+        "      {\"text\": \"こんにちは、人見\", \"translated\": \"Hello, 人見\"},\n"
+        "      {\"text\": \"……どうして？\", \"translated\": \"...Why did she leave?\"},\n"
+        "      {\"text\": \"……どうして？\", \"translated\": \"...どうして?\"},\n"
+        "      {\"text\": \"物音がした\", \"translated\": \"A sound echoed.\"},\n"
+        "      {\"text\": \"物音がした\", \"translated\": \"Sound ｱ!\"}\n"
+        "    ]\n"
+        "  }\n"
+        "}\n";
+
+    const std::string initial_cache_gemini =
+        "{\n"
+        "  \"keep_head\": \"Head sentinel\",\n"
+        "  \"ぼく\": \"boku\",\n"
+        "  \"どういうこと？\": \"\\\"What did he mean?\\\"\",\n"
+        "  \"俺はお金がない\": \"Ore has no money.\",\n"
+        "  \"金と石と鉄は俺のものだ\": \"Ore took the gold, stone, and iron.\",\n"
+        "  \"鉄鉱石を運んだ。\": \"He hauled the iron ore.\",\n"
+        "  \"こんにちは、人見\": \"Hello, 人見\",\n"
+        "  \"……どうして？\": \"...どうして?\",\n"
+        "  \"物音がした\": \"Sound ｱ!\",\n"
+        "  \"keep_tail\": \"Tail sentinel\"\n"
+        "}\n";
+
+    store.put_file(translated_path, initial_translated);
+    store.put_file(cache_gemini_path, initial_cache_gemini);
+
+    auto make_imp = [](std::size_t entry_idx,
+                       std::string_view jp,
+                       std::string_view old_en,
+                       std::string_view new_en) {
+        Improvement imp;
+        imp.script_name = "scene_01";
+        imp.entry_index = entry_idx;
+        imp.jp_text = std::string(jp);
+        imp.old_en = std::string(old_en);
+        imp.improved_en = std::string(new_en);
+        return imp;
+    };
+
+    const std::vector<Improvement> imps{
+        make_imp(1U, "どういうこと？", "\"What did he mean?\"", "\"What is going on?\""),
+        make_imp(2U, "　　ぼく　　", "boku", "Me"),
+        make_imp(3U, "俺はお金がない", "Ore has no money.", "I am flat broke."),
+        make_imp(5U, "金と石と鉄は俺のものだ",
+                 "Ore took the gold, stone, and iron.",
+                 "All the gold, stone, and iron belong to me."),
+        make_imp(7U, "鉄鉱石を運んだ。",
+                 "They carried the iron ore.",
+                 "We transported the iron ore."),
+        make_imp(9U, "こんにちは、人見", "Hello, 人見", "Good afternoon, Hitomi."),
+        make_imp(11U, "……どうして？", "...どうして?", "...Why would you do that?"),
+        make_imp(13U, "物音がした", "Sound ｱ!", "Something rustled nearby."),
+    };
+
+    ScriptRepository repo(store, crypt);
+    const Result<SyncCounts> sync1 =
+        repo.apply_improvements_to_artifacts(game_root, imps);
+    ASSERT_TRUE(sync1.is_ok()) << sync1.error_message();
+    EXPECT_EQ(sync1.value().script_entries_updated, 8U);
+    // 6 toxic entries updated/purged ("ぼく", "俺はお金がない", "金と石と鉄...",
+    // "こんにちは、人見", "……どうして？", "物音がした"); 2 clean homographs
+    // ("どういうこと？", "鉄鉱石を運んだ。") protected untouched!
+    EXPECT_EQ(sync1.value().cache_entries_updated, 6U);
+
+    const Result<LoadedCorpus> updated_corpus =
+        ScriptRepository::parse_corpus_memory(store.raw_file(translated_path));
+    ASSERT_TRUE(updated_corpus.is_ok()) << updated_corpus.error_message();
+    const auto& entries = updated_corpus.value().entries;
+    ASSERT_EQ(entries.size(), 14U);
+    EXPECT_EQ(entries[0].current_en, "\"What did he mean?\"");
+    EXPECT_EQ(entries[1].current_en, "\"What is going on?\"");
+    EXPECT_EQ(entries[2].current_en, "Me");
+    EXPECT_EQ(entries[3].current_en, "I am flat broke.");
+
+    const Result<OrderedStringMap> cache1 = parse_ordered_json_string_map(
+        store.raw_file(cache_gemini_path), "translation_cache_gemini.json");
+    ASSERT_TRUE(cache1.is_ok()) << cache1.error_message();
+    const OrderedStringMap& cmap = cache1.value();
+
+    // (a) "ぼく": "boku" purged via U+3000-trimmed probe!
+    EXPECT_EQ(cmap.find("ぼく"), nullptr);
+    EXPECT_EQ(store.raw_file(cache_gemini_path).find("boku"), std::string::npos);
+
+    // (b) Clean homographs preserved untouched in insertion order!
+    ASSERT_NE(cmap.find("どういうこと？"), nullptr);
+    EXPECT_EQ(*cmap.find("どういうこと？"), "\"What did he mean?\"");
+    ASSERT_NE(cmap.find("鉄鉱石を運んだ。"), nullptr);
+    EXPECT_EQ(*cmap.find("鉄鉱石を運んだ。"), "He hauled the iron ore.");
+
+    // Unambiguous non-pronoun line updated; toxic colliding homographs purged!
+    ASSERT_NE(cmap.find("俺はお金がない"), nullptr);
+    EXPECT_EQ(*cmap.find("俺はお金がない"), "I am flat broke.");
+    EXPECT_EQ(cmap.find("金と石と鉄は俺のものだ"), nullptr);
+    EXPECT_EQ(cmap.find("こんにちは、人見"), nullptr);
+    EXPECT_EQ(cmap.find("……どうして？"), nullptr);
+    EXPECT_EQ(cmap.find("物音がした"), nullptr);
+
+    const std::vector<std::string> expected_surviving_keys{
+        "keep_head",
+        "どういうこと？",
+        "俺はお金がない",
+        "鉄鉱石を運んだ。",
+        "keep_tail",
+    };
+    EXPECT_EQ(cmap.keys(), expected_surviving_keys);
+
+    // Pass 2 replay idempotence: 0 script updates, 0 cache updates, identical bytes.
+    const std::string tt_after_pass1 = store.raw_file(translated_path);
+    const std::string cache_after_pass1 = store.raw_file(cache_gemini_path);
+    const Result<SyncCounts> sync2 =
+        repo.apply_improvements_to_artifacts(game_root, imps);
+    ASSERT_TRUE(sync2.is_ok()) << sync2.error_message();
+    EXPECT_EQ(sync2.value().script_entries_updated, 0U);
+    EXPECT_EQ(sync2.value().cache_entries_updated, 0U);
+    EXPECT_EQ(store.raw_file(translated_path), tt_after_pass1);
+    EXPECT_EQ(store.raw_file(cache_gemini_path), cache_after_pass1);
 }
 
 TEST(ScriptRepository, DiscoversMultipleCachesAndRollsBackPreImagesOnWriteOrCryptFailure) {

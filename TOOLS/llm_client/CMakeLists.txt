@@ -44,13 +44,18 @@ endfunction()
 # Level 1: Pure C++20 domain value types, protocol anchors, retry policy
 # templates, and zero-thought circuit breaker. Zero Boost/OpenSSL/Win32 deps.
 add_library(vn_llm_core STATIC
+    include/vn/llm/batch_text_codec.h
     include/vn/llm/llm_client.h
     include/vn/llm/llm_types.h
+    include/vn/llm/text_guard.h
     include/vn/llm/zero_thought_guard.h
     src/core/ascii_text.h
+    src/core/batch_text_codec.cpp
     src/core/llm_port.cpp
     src/core/llm_types.cpp
     src/core/retry_executor.h
+    src/core/text_guard.cpp
+    src/core/utf8_dfa.h
     src/core/zero_thought_guard.cpp
 )
 add_library(vn::llm_core ALIAS vn_llm_core)

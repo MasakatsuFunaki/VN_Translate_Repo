@@ -54,15 +54,36 @@ constexpr std::array<std::string_view, 10> kThirdPersonPronouns = {
     "theirs",
 };
 
-constexpr std::array<std::string_view, 23> kGenericCommonSpeakerNouns = {
-    "みんな", "全員",   "少女", "少年", "女",   "男",   "女子", "男子",
-    "声",     "？？？", "？",   "二人", "ふたり", "教師", "先生", "母",
-    "父",     "客",     "店員", "生徒", "部員", "男の子", "女の子",
+constexpr std::string_view kGenericCommonSpeakerNouns[] = {
+    "みんな", "全員",   "少女",   "少年",     "女",     "男",     "女子",
+    "男子",   "声",     "？？？", "？",       "二人",   "ふたり", "教師",
+    "先生",   "母",     "父",     "客",       "店員",   "生徒",   "部員",
+    "男の子", "女の子", "ぼく",   "僕",       "ボク",   "俺",     "おれ",
+    "オレ",   "私",     "わたし", "ワタシ",   "あたし", "アタシ", "わたくし",
+    "わし",   "おいら", "うち",   "ウチ",     "自分",   "拙者",   "吾輩",
+    "お前",   "おまえ", "貴様",   "てめぇ",   "てめえ", "あんた", "アンタ",
+    "君",     "きみ",   "キミ",   "あなた",   "貴方",
+};
+
+constexpr std::string_view kBareRomajiPronouns[] = {
+    "boku",    "ore",     "watashi", "watakushi", "atashi", "atai",
+    "washi",   "oira",    "uchi",    "jibun",     "sessha", "wagahai",
+    "omae",    "kisama",  "temee",   "anta",      "kimi",   "anata",
 };
 
 bool is_generic_common_noun(std::string_view jp) noexcept {
     for (const std::string_view common : kGenericCommonSpeakerNouns) {
         if (jp == common) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_bare_romaji_pronoun(std::string_view en) {
+    const std::string lower = to_lower_ascii(trim_ascii_view(en));
+    for (const std::string_view pron : kBareRomajiPronouns) {
+        if (lower == pron) {
             return true;
         }
     }
@@ -305,7 +326,8 @@ ToneGlossary ToneGlossary::parse_markdown(std::string_view raw_tone_md) {
         if (jp.empty() || !is_valid_en_glossary_value(en)) {
             return;
         }
-        if (add_to_speaker_map && is_valid_jp_speaker_key(jp)) {
+        if (add_to_speaker_map && is_valid_jp_speaker_key(jp) &&
+            !(is_generic_common_noun(jp) && is_bare_romaji_pronoun(en))) {
             glossary.speaker_map_[jp] = en;
         }
         if (!is_generic_common_noun(jp)) {
@@ -469,6 +491,9 @@ void ToneGlossary::merge_speaker_pair(std::string_view jp_speaker,
     if (!is_valid_jp_speaker_key(jp) || !is_valid_en_glossary_value(en)) {
         return;
     }
+    if (is_generic_common_noun(jp) && is_bare_romaji_pronoun(en)) {
+        return;
+    }
     speaker_map_.emplace(jp, en);
     if (!is_generic_common_noun(jp)) {
         add_term(jp, en, true);
@@ -480,6 +505,9 @@ void ToneGlossary::add_term(std::string_view jp_term,
                             bool is_person_name) {
     const std::string jp = trim_unicode(jp_term);
     const std::string en = trim_unicode(en_term);
+    if (is_person_name && is_generic_common_noun(jp)) {
+        return;
+    }
     if (count_japanese_codepoints(jp) < kMinGlossaryJpCodepoints ||
         en.size() < kMinGlossaryEnBytes || has_japanese(en)) {
         return;

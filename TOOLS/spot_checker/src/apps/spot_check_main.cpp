@@ -116,9 +116,9 @@ int main() {
         ("scan-only", po::bool_switch(&scan_only),
          "run offline statistical OLS + hotspot scan with 0 API calls and 0 writes inside <game_dir>")
         ("dry-run", po::bool_switch(&dry_run),
-         "write argon_spot_check.json only without modifying translated_text.json, caches, or .enc")
+         "write spot_check.json only without modifying translated_text.json, caches, or .enc")
         ("apply", po::bool_switch(&apply_only),
-         "apply saved argon_spot_check.json to translated_text.json, caches, and .enc (0 API calls)")
+         "apply saved spot_check.json to translated_text.json, caches, and .enc (0 API calls)")
         ("dump-h-scenes", po::bool_switch(&dump_h_scenes),
          "detect sustained H-scene intervals offline (0 API calls) and dump per-interval JSONs to <game_dir>/script_output/h_scenes/ (override with --out)")
         ("local-llm", po::value(&local_llm_arg),
@@ -128,7 +128,7 @@ int main() {
         ("local-model", po::value(&local_model_arg),
          "optional local Ollama model identifier override (only needed when multiple models are installed)")
         ("out", po::value(&out_path),
-         "override output path for argon_spot_check.json, --scan-only report, or --dump-h-scenes directory")
+         "override output path for spot_check.json, --scan-only report, or --dump-h-scenes directory")
         ("model",
          po::value(&model_arg)->default_value(
              std::string(spot_checker::kDefaultModel)),

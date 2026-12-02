@@ -100,11 +100,11 @@ private:
 
 TEST(SpotCheckCheckpointTest, RoundTripsFullStateAndPinsShippedWireKeys) {
     FakeMemoryFileStore store;
-    const std::filesystem::path path = "virtual_game/argon_spot_check.json";
+    const std::filesystem::path path = "virtual_game/spot_check.json";
 
     CheckpointState state;
     state.game_dir = "<game_dir>";
-    state.model = "gemini-4-argon";
+    state.model = "gemini-4-carbon";
     state.mode = "hotspot";
     state.total_entries = 1200U;
     state.ols_slope = 1.95;
@@ -190,7 +190,7 @@ TEST(SpotCheckCheckpointTest, RoundTripsFullStateAndPinsShippedWireKeys) {
     const CheckpointState& loaded = *loaded_opt.value();
 
     EXPECT_EQ(loaded.game_dir, "<game_dir>");
-    EXPECT_EQ(loaded.model, "gemini-4-argon");
+    EXPECT_EQ(loaded.model, "gemini-4-carbon");
     EXPECT_EQ(loaded.mode, "hotspot");
     EXPECT_EQ(loaded.total_entries, 1200U);
     EXPECT_NEAR(loaded.ols_slope, 1.95, kFloatTol);

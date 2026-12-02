@@ -26,6 +26,9 @@ constexpr std::string_view kLiteralCrlfEscape = "\\r\\n";
 constexpr std::string_view kLiteralWaitEscape = "\\@";
 constexpr std::string_view kCrlfLiteral = "\r\n";
 constexpr std::string_view kPauseAmpersandToken = "$&";
+constexpr std::string_view kWillPlusLineBreakToken = "%N";
+constexpr std::string_view kSiglusNamaeMacroA = "＊Ａ";
+constexpr std::string_view kSiglusNamaeMacroB = "＊Ｂ";
 constexpr std::string_view kStringVarPrefix = "$str";
 constexpr std::string_view kTagLineBreak = "[r]";
 constexpr std::string_view kTagPageWait = "[p]";
@@ -976,6 +979,10 @@ QuoteEnvelope analyze_quote_envelope(std::string_view body) {
     const bool starts_quote = core.front() == '"';
     const bool ends_quote = core.back() == '"';
     if (starts_quote && ends_quote && core.size() >= kSymmetricAsciiPairBytes &&
+        env.balanced_ascii_quotes()) {
+        env.enclosed_in_ascii_double_quotes = true;
+    }
+    if (starts_quote && ends_quote && core.size() >= kSymmetricAsciiPairBytes &&
         env.ascii_double_quote_count == kSymmetricAsciiPairBytes) {
         env.outer_kind = OuterWrapKind::AsciiDoubleQuote;
         return env;
@@ -1041,6 +1048,14 @@ bool quote_envelopes_compatible(const QuoteEnvelope& jp_env,
         return true;
     }
 
+    if ((jp_env.outer_kind == OuterWrapKind::CornerQuoteSingle ||
+         jp_env.outer_kind == OuterWrapKind::CornerQuoteDouble) &&
+        candidate_en_env.enclosed_in_ascii_double_quotes &&
+        (old_en_env.enclosed_in_ascii_double_quotes ||
+         old_en_env.outer_kind == OuterWrapKind::None)) {
+        return true;
+    }
+
     if (old_en_env.outer_kind == OuterWrapKind::None &&
         candidate_en_env.outer_kind == OuterWrapKind::AsciiParen &&
         jp_env.outer_kind == OuterWrapKind::AsciiParen) {
@@ -1057,12 +1072,28 @@ std::vector<std::string> extract_engine_control_tokens(std::string_view text) {
         const char ch = text[i];
 
         if (ch == '%') {
+            if (starts_with_sv(text.substr(i), kWillPlusLineBreakToken)) {
+                tokens.emplace_back(kWillPlusLineBreakToken);
+                i += kWillPlusLineBreakToken.size();
+                continue;
+            }
             const std::size_t len = try_match_printf_specifier(text, i);
             if (len > 0U) {
                 tokens.emplace_back(text.substr(i, len));
                 i += len;
                 continue;
             }
+        }
+
+        if (starts_with_sv(text.substr(i), kSiglusNamaeMacroA)) {
+            tokens.emplace_back(kSiglusNamaeMacroA);
+            i += kSiglusNamaeMacroA.size();
+            continue;
+        }
+        if (starts_with_sv(text.substr(i), kSiglusNamaeMacroB)) {
+            tokens.emplace_back(kSiglusNamaeMacroB);
+            i += kSiglusNamaeMacroB.size();
+            continue;
         }
 
         if (ch == '$') {

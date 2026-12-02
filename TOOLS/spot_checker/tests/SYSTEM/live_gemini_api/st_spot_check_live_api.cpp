@@ -6,13 +6,13 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 // Tier-2 `spot_checker`-specific live `gemini-4-carbon` pre-flight gate.
-// Verifies `ArgonClient` (`vn::llm_client` delegation) with `json_mode = true`,
+// Verifies `GeminiClient` (`vn::llm_client` delegation) with `json_mode = true`,
 // structured Stage 1 Packed GEMBA-MQM Radar JSON triage, Stage 2 Surgical
 // Window Repair at the production 40-line window size, VN engine control token
 // preservation (`%N`, `$&`), `thought_tokens > 0`, latency within the 600s read
 // timeout, and 0-call checkpoint resume idempotency.
 
-#include "client/argon_client.h"
+#include "client/gemini_client.h"
 #include "common/utf8_text.h"
 #include "common/win32_cli_env.h"
 #include "domain/spot_check_types.h"
@@ -151,7 +151,7 @@ std::string make_live_runaway_scream() {
 }
 
 std::string require_live_api_key_or_skip_ci() {
-    const std::string api_key = ArgonClient::resolve_gemini_api_key();
+    const std::string api_key = GeminiClient::resolve_gemini_api_key();
     if (!api_key.empty()) {
         return api_key;
     }
@@ -166,7 +166,7 @@ std::string require_live_api_key_or_skip_ci() {
 }
 
 TEST(SpotCheckLiveApiSystemTest,
-     ArgonClientJsonModeAdapterPreservesEngineTokensWithActiveThinking) {
+     GeminiClientJsonModeAdapterPreservesEngineTokensWithActiveThinking) {
     const std::string api_key = require_live_api_key_or_skip_ci();
     if (api_key.empty()) {
         if (::testing::Test::HasFailure()) {
@@ -175,7 +175,7 @@ TEST(SpotCheckLiveApiSystemTest,
         GTEST_SKIP() << "GEMINI_API_KEY absent on GitHub Actions runner";
     }
 
-    ArgonClient client(api_key, std::string(kDefaultModel));
+    GeminiClient client(api_key, std::string(kDefaultModel));
 
     LlmRequest req;
     req.system_prompt =
@@ -197,13 +197,13 @@ TEST(SpotCheckLiveApiSystemTest,
     req.json_mode = true;
 
     const auto res = client.generate(req);
-    ASSERT_TRUE(res.is_ok()) << "ArgonClient TLS call failed: "
+    ASSERT_TRUE(res.is_ok()) << "GeminiClient TLS call failed: "
                              << res.error_message()
                              << " (http_status=" << res.status().http_status
                              << ")";
 
     const auto& llm = res.value();
-    std::cout << "[LIVE_API] ArgonClient JSON adapter: prompt_tokens="
+    std::cout << "[LIVE_API] GeminiClient JSON adapter: prompt_tokens="
               << llm.prompt_tokens << " output_tokens=" << llm.output_tokens
               << " thought_tokens=" << llm.thought_tokens << "\n";
     EXPECT_FALSE(llm.content_blocked);
@@ -359,7 +359,7 @@ TEST(SpotCheckLiveApiSystemTest,
         cache_json.str());
 
     const auto out_ckpt_path =
-        game_dir / "script_output" / "argon_spot_check.json";
+        game_dir / "script_output" / "spot_check.json";
     const std::vector<std::string> cli_args{
         "--game-dir", wide_to_utf8(game_dir.wstring()),
         "--radar-calls", std::to_string(kExpectedRadarCalls),
@@ -398,7 +398,10 @@ TEST(SpotCheckLiveApiSystemTest,
     EXPECT_EQ(ckpt1.at("lines_checked").to_number<std::size_t>(),
               kDefaultWindowSize);
     EXPECT_GE(ckpt1.at("improvements_count").to_number<std::size_t>(),
-              kMinExpectedImprovements);
+              kMinExpectedImprovements)
+        << "stdout:\n"
+        << run1.stdout_text << "\nckpt1:\n"
+        << TempSandbox::read_bytes(out_ckpt_path);
 
     const auto& usage1 = ckpt1.at("token_usage").as_object();
     const auto e2e_prompt_tokens =

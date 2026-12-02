@@ -7,6 +7,7 @@
 
 #include "checker/interval_translator.h"
 
+#include "client/ollama_wire_codec.h"
 #include "common/status.h"
 #include "common/utf8_text.h"
 #include "detector/h_scene_dumper.h"
@@ -645,7 +646,39 @@ TEST(IntervalTranslatorComponent,
     store.put_file(intervals_dir / "index.json", src_idx_raw);
 
     transport.set_default_handler(
-        [&](const LlmRequest& req, std::size_t) -> Result<LlmResponse> {
+        [&](const LlmRequest& req, std::size_t /*call_idx*/) -> Result<LlmResponse> {
+            // Inspect outbound `LlmRequest` + `/api/chat` wire JSON on EVERY call (`verifier-2` Gate 4).
+            if (req.json_mode || !req.thinking_level.empty() ||
+                req.thinking_budget != 0) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "IntervalTranslator must disable json_mode and Gemini thinking fields");
+            }
+            const bj::object wire_obj =
+                bj::parse(build_ollama_chat_request("shisa-v2:12b", req))
+                    .as_object();
+            if (wire_obj.at("model").as_string() != "shisa-v2:12b" ||
+                wire_obj.at("stream").as_bool()) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "outbound Ollama wire request had wrong model or stream flag");
+            }
+            const bj::array& wire_msgs = wire_obj.at("messages").as_array();
+            if (wire_msgs.size() != 1U ||
+                wire_msgs[0].as_object().at("role").as_string() != "user") {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "expected folded single user message on Ollama wire request");
+            }
+            const std::string wire_prompt(
+                wire_msgs[0].as_object().at("content").as_string());
+            if (wire_prompt.find(req.user_prompt) == std::string::npos ||
+                wire_prompt.find(req.system_prompt) == std::string::npos) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "outbound Ollama wire content dropped system_prompt or user_prompt");
+            }
+
             const std::vector<std::string> requested =
                 extract_requested_lines(req.user_prompt);
             std::string body;
@@ -718,23 +751,43 @@ TEST(IntervalTranslatorComponent,
               std::string::npos);
     EXPECT_NE(transport.requests()[0].user_prompt.find("<context_before>"),
               std::string::npos);
-    // Chunk 2 carries rolling EN from Chunk 1, while NO request ever injects
-    // <context_after> or upcoming untranslated lookahead JP lines into the prompt.
+    // Chunk 1 (`[0..12)`) includes `<context_after>` populated from upcoming
+    // interval lines (`12..14`) plus `iv1.context_after`; Chunk 2 / final chunk
+    // (`[12..15)`) carries rolling EN from Chunk 1 in `<context_before>` AND
+    // non-empty `<context_after>` populated from `iv1.context_after`!
+    EXPECT_NE(transport.requests()[0].system_prompt.find("<context_after>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("<context_after>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("</context_after>"),
+              std::string::npos);
+    EXPECT_NE(
+        transport.requests()[0].user_prompt.find("吐息が重なり合い、指先が震えた（14）"),
+        std::string::npos);
+    EXPECT_NE(
+        transport.requests()[0].user_prompt.find("窓の向こうで夜風が木々を揺らした"),
+        std::string::npos);
+
     EXPECT_NE(transport.requests()[1].user_prompt.find("it feels hot there (11)"),
               std::string::npos);
-    for (std::size_t call_idx = 0U; call_idx < transport.requests().size();
-         ++call_idx) {
-        SCOPED_TRACE(call_idx);
-        EXPECT_EQ(
-            transport.requests()[call_idx].user_prompt.find("<context_after>"),
-            std::string::npos);
-        EXPECT_EQ(transport.requests()[call_idx].user_prompt.find(
-                      "窓の向こうで夜風が木々を揺らした"),
-                  std::string::npos);
-    }
-    EXPECT_EQ(transport.requests()[0].user_prompt.find("吐息が重なり合い、指先が震えた（14）"),
+    EXPECT_NE(transport.requests()[1].user_prompt.find("<context_after>"),
               std::string::npos);
-    // Interval 2 filters to Ren Takase and excludes Haruka Aoi / Hoshimi Academy.
+    EXPECT_NE(transport.requests()[1].user_prompt.find("</context_after>"),
+              std::string::npos);
+    EXPECT_NE(
+        transport.requests()[1].user_prompt.find("窓の向こうで夜風が木々を揺らした"),
+        std::string::npos);
+    EXPECT_NE(
+        transport.requests()[1].user_prompt.find("もう少しだけ、このままで"),
+        std::string::npos);
+
+    // Interval 2 (`iv2.context_after` is empty and single 4-line chunk covers all
+    // target lines) omits empty `<context_after>` cleanly, filters glossary to
+    // Ren Takase, and excludes Haruka Aoi / Hoshimi Academy.
+    EXPECT_EQ(transport.requests()[2].user_prompt.find("<context_after>"),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[2].user_prompt.find("</context_after>"),
+              std::string::npos);
     EXPECT_NE(transport.requests()[2].system_prompt.find("Ren Takase"),
               std::string::npos);
     EXPECT_EQ(transport.requests()[2].system_prompt.find("Hoshimi Academy"),
@@ -893,7 +946,39 @@ TEST(IntervalTranslatorComponent,
     bool observed_size1_bisect = false;
 
     transport.set_default_handler(
-        [&](const LlmRequest& req, std::size_t) -> Result<LlmResponse> {
+        [&](const LlmRequest& req, std::size_t /*call_idx*/) -> Result<LlmResponse> {
+            // Inspect outbound `LlmRequest` + `/api/chat` wire JSON on EVERY call (`verifier-2` Gate 4).
+            if (req.json_mode || !req.thinking_level.empty() ||
+                req.thinking_budget != 0) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "IntervalTranslator must disable json_mode and Gemini thinking fields");
+            }
+            const bj::object wire_obj =
+                bj::parse(build_ollama_chat_request("shisa-v2:12b", req))
+                    .as_object();
+            if (wire_obj.at("model").as_string() != "shisa-v2:12b" ||
+                wire_obj.at("stream").as_bool()) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "outbound Ollama wire request had wrong model or stream flag");
+            }
+            const bj::array& wire_msgs = wire_obj.at("messages").as_array();
+            if (wire_msgs.size() != 1U ||
+                wire_msgs[0].as_object().at("role").as_string() != "user") {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "expected folded single user message on Ollama wire request");
+            }
+            const std::string wire_prompt(
+                wire_msgs[0].as_object().at("content").as_string());
+            if (wire_prompt.find(req.user_prompt) == std::string::npos ||
+                wire_prompt.find(req.system_prompt) == std::string::npos) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "outbound Ollama wire content dropped system_prompt or user_prompt");
+            }
+
             const std::vector<std::string> requested =
                 extract_requested_lines(req.user_prompt);
             LlmResponse resp;
@@ -1021,8 +1106,16 @@ TEST(IntervalTranslatorComponent,
                   nullptr);
     }
 
-    // Stale pre-existing `en` on failed line #2 must NEVER leak into later chunk rolling context.
+    // Stale pre-existing `en` on failed line #2 must NEVER leak into `<context_before>`
+    // OR `<context_after>`, whileChunk 1 and bisected sub-chunks receive upcoming
+    // JP lines inside `<context_after>`.
+    ASSERT_FALSE(transport.requests().empty());
+    EXPECT_NE(transport.requests()[0].user_prompt.find("<context_after>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("名前を呼んで"),
+              std::string::npos);
     for (const auto& sent_req : transport.requests()) {
+        EXPECT_FALSE(sent_req.system_prompt.empty());
         EXPECT_EQ(sent_req.user_prompt.find("STALE_PRE_EXISTING_EN_SENTINEL"),
                   std::string::npos)
             << sent_req.user_prompt;
@@ -1264,8 +1357,17 @@ TEST(IntervalTranslatorComponent,
     store.put_file(intervals_dir / iv2.filename, src_iv2_raw);
     store.put_file(intervals_dir / "index.json", src_idx_raw);
 
-    auto make_ok_response = [](std::string text) {
-        return [body = std::move(text)](const LlmRequest&, std::size_t) {
+    auto make_ok_response = [](std::string text,
+                               std::string_view expected_jp_snippet) {
+        return [body = std::move(text),
+                snippet = std::string(expected_jp_snippet)](
+                   const LlmRequest& req, std::size_t) {
+            if (req.system_prompt.empty() ||
+                req.user_prompt.find(snippet) == std::string::npos) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "outbound interval request missing system_prompt or expected JP");
+            }
             LlmResponse resp;
             resp.text = body;
             resp.finish_reason = "stop";
@@ -1286,7 +1388,8 @@ TEST(IntervalTranslatorComponent,
                             "truncated ollama response json");
     transport.enqueue_handler(make_ok_response(
         "1. \"Nngh... not right there...\"\n"
-        "2. Warm breath brushed across her neck.\n"));
+        "2. Warm breath brushed across her neck.\n",
+        "そこはだめだよ"));
 
     // Interval 2: fails once with RateLimited (HTTP 429) and recovers on attempt 2.
     transport.enqueue_error(ErrorCode::RateLimited,
@@ -1294,7 +1397,8 @@ TEST(IntervalTranslatorComponent,
                             kHttpStatusTooManyRequests);
     transport.enqueue_handler(make_ok_response(
         "1. \"Stay beside me just a little longer...\"\n"
-        "2. Her fingertips gripped the sheets tightly.\n"));
+        "2. Her fingertips gripped the sheets tightly.\n",
+        "もう少しだけ、そばにいて"));
 
     IntervalTranslateOptions opts;
     opts.local_model = "shisa-v2:12b";
@@ -1401,10 +1505,12 @@ TEST(IntervalTranslatorComponent,
                                        kHttpStatusRequestTimeout);
     zero_delay_transport.enqueue_handler(make_ok_response(
         "1. \"Nngh... not right there...\"\n"
-        "2. Warm breath brushed across her neck.\n"));
+        "2. Warm breath brushed across her neck.\n",
+        "そこはだめだよ"));
     zero_delay_transport.enqueue_handler(make_ok_response(
         "1. \"Stay beside me just a little longer...\"\n"
-        "2. Her fingertips gripped the sheets tightly.\n"));
+        "2. Her fingertips gripped the sheets tightly.\n",
+        "もう少しだけ、そばにいて"));
 
     IntervalTranslateOptions zero_delay_opts = opts;
     zero_delay_opts.max_transport_retries = kExhaustMaxTransportRetries;
@@ -1468,7 +1574,14 @@ TEST(IntervalTranslatorComponent,
         FakeClock clock;
 
         transport.enqueue_handler(
-            [](const LlmRequest&, std::size_t) -> Result<LlmResponse> {
+            [](const LlmRequest& req, std::size_t) -> Result<LlmResponse> {
+                if (req.system_prompt.empty() ||
+                    req.user_prompt.find("そのまま動かないで") ==
+                        std::string::npos) {
+                    return Result<LlmResponse>::failure(
+                        ErrorCode::InvalidArgument,
+                        "interval #1 request missing expected prompt content");
+                }
                 LlmResponse resp;
                 resp.text =
                     "1. \"Ah... stay still just like that...\"\n"

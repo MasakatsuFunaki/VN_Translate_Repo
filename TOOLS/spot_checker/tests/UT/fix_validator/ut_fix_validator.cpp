@@ -327,6 +327,21 @@ TEST(FixValidatorTest, EnforcesQuoteEnvelopesAndExactEnginePlaceholderSequence) 
          "\"%s found $str10 on Floor %02d.\\nNice job!\\@ Let's move.\"",
          "\"%s discovered $str10 on Floor %02d.\\nSplendid work!\\@ Let us proceed.\"",
          ValidationRejection::None},
+        {"missing_willplus_percent_n_rejected",
+         "「第一位『謎』、%N第二位『衝撃』だ。」",
+         "\"First place was 'Mystery',%Nand second place was 'Shock'.\"",
+         "\"First place was 'Mystery', and second place was 'Shock'.\"",
+         ValidationRejection::ControlTokenMismatch},
+        {"preserved_siglus_namae_macros_accepted",
+         "「おはよう、＊Ａ先生。」",
+         "\"Morning, ＊Ａ-sensei.\"",
+         "\"Good morning, ＊Ａ-sensei.\"",
+         ValidationRejection::None},
+        {"missing_siglus_namae_macro_rejected",
+         "「おはよう、＊Ａ先生。」",
+         "\"Morning, ＊Ａ-sensei.\"",
+         "\"Good morning, Sensei.\"",
+         ValidationRejection::ControlTokenMismatch},
     };
 
     for (const auto& tc : kCases) {

@@ -50,6 +50,7 @@ struct QuoteEnvelope {
     std::string trailing_escape;
     OuterWrapKind outer_kind = OuterWrapKind::None;
     std::size_t ascii_double_quote_count = 0;
+    bool enclosed_in_ascii_double_quotes = false;
 
     bool balanced_ascii_quotes() const noexcept {
         return (ascii_double_quote_count % 2U) == 0U;
@@ -86,7 +87,10 @@ QuoteEnvelope analyze_quote_envelope(std::string_view body);
 // - Preserves `OuterWrapKind` (including `AsciiParen` thoughts and split-box
 //   `UnclosedLeadingAsciiQuote` / `UnclosedTrailingAsciiQuote` halves; if `old_en_env`
 //   incorrectly dropped outer quotes present in `jp_env` (`CornerQuoteSingle` /
-//   `CornerQuoteDouble`), allows restoring matching `AsciiDoubleQuote`).
+//   `CornerQuoteDouble`), allows restoring matching `AsciiDoubleQuote`; when
+//   `jp_env` is an unbroken `CornerQuoteSingle` / `CornerQuoteDouble` span,
+//   also accepts balanced outer `"..."` envelopes containing nested `"..."`
+//   inner quotes).
 // - Rejects unbalanced odd ASCII quote counts whenever `old_en_env` has balanced
 //   quotes (or rejects changing parity on split-box single-quote halves).
 bool quote_envelopes_compatible(const QuoteEnvelope& jp_env,
@@ -95,8 +99,9 @@ bool quote_envelopes_compatible(const QuoteEnvelope& jp_env,
 
 // Dynamically extracts inline engine placeholders and control sequences from
 // `text` in exact order of appearance (zero game-specific hardcoding):
-// 1. `printf` format specifiers (`%[+-0 #]*[0-9]*(?:\.[0-9]+)?[sdifuxX%]`)
-// 2. Engine string variables (`$str[0-9]+`)
+// 1. `printf` format specifiers (`%[+-0 #]*[0-9]*(?:\.[0-9]+)?[sdifuxX%]`) and
+//    WillPlus `%N` inline line-break tokens
+// 2. Engine string variables (`$str[0-9]+`) and Siglus `#NAMAE` macros (`＊Ａ`, `＊Ｂ`)
 // 3. Inline pause / control markers (`$&`, `<[-+]?[0-9]+>`)
 // 4. Inline markup tags (`</?[A-Za-z!][^>\r\n]*>`, `[r]`, `[p]`, `[l]`, `[np]`)
 // 5. Literal 2-char backslash engine escapes (`\n`, `\@`, `\p`, `\w`, `\c`, `\f`)

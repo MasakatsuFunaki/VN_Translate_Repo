@@ -28,6 +28,8 @@ constexpr std::string_view kCornerSingleOpen = "「";
 constexpr std::string_view kCornerSingleClose = "」";
 constexpr std::string_view kCornerDoubleOpen = "『";
 constexpr std::string_view kCornerDoubleClose = "』";
+constexpr std::string_view kSiglusNamaeMacroA = "＊Ａ";
+constexpr std::string_view kSiglusNamaeMacroB = "＊Ｂ";
 constexpr std::size_t kCornerBracketPairBytes =
     kCornerSingleOpen.size() + kCornerSingleClose.size();
 constexpr double kMaxValidConfidence = 1.0;
@@ -138,6 +140,31 @@ std::string strip_outer_corner_brackets_once(std::string_view body) {
     return core;
 }
 
+std::string strip_preserved_namae_macros(std::string_view old_body,
+                                         std::string_view text) {
+    const bool keep_a = old_body.find(kSiglusNamaeMacroA) != std::string_view::npos;
+    const bool keep_b = old_body.find(kSiglusNamaeMacroB) != std::string_view::npos;
+    if (!keep_a && !keep_b) {
+        return std::string(text);
+    }
+    std::string out;
+    out.reserve(text.size());
+    std::size_t i = 0;
+    while (i < text.size()) {
+        if (keep_a && starts_with_sv(text.substr(i), kSiglusNamaeMacroA)) {
+            i += kSiglusNamaeMacroA.size();
+            continue;
+        }
+        if (keep_b && starts_with_sv(text.substr(i), kSiglusNamaeMacroB)) {
+            i += kSiglusNamaeMacroB.size();
+            continue;
+        }
+        out.push_back(text[i]);
+        ++i;
+    }
+    return out;
+}
+
 }  // namespace
 
 ValidationResult validate_proposed_fix(const ScriptEntry& original,
@@ -231,13 +258,15 @@ ValidationResult validate_proposed_fix(const ScriptEntry& original,
         (old_env.outer_kind == OuterWrapKind::CornerQuoteDouble &&
          new_env.outer_kind == OuterWrapKind::CornerQuoteDouble);
     if (shared_corner_envelope) {
-        const std::string inner_new = strip_outer_corner_brackets_once(new_body);
+        const std::string inner_new = strip_preserved_namae_macros(
+            old_body, strip_outer_corner_brackets_once(new_body));
         if (has_cjk_or_fullwidth_punctuation(inner_new)) {
             return make_rejection(
                 ValidationRejection::LeakedFullwidthOrCjkPunctuation,
                 "Candidate contains leaked CJK or fullwidth punctuation.");
         }
-    } else if (has_cjk_or_fullwidth_punctuation(new_body)) {
+    } else if (has_cjk_or_fullwidth_punctuation(
+                   strip_preserved_namae_macros(old_body, new_body))) {
         return make_rejection(
             ValidationRejection::LeakedFullwidthOrCjkPunctuation,
             "Candidate contains leaked CJK or fullwidth punctuation.");

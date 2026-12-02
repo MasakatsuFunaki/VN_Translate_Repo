@@ -64,19 +64,19 @@ target_link_libraries(spot_checker_foundation PRIVATE
 )
 
 # --------------------------------------------------------------------
-# L3..L4: Gemini 4 Argon wire codec and HTTPS/TLS transport client
+# L3..L4: Gemini wire codec and HTTPS/TLS transport client
 # (thin StatusOr adapters delegating to shared `vn::llm_client`).
 # --------------------------------------------------------------------
-add_library(spot_checker_argon_client STATIC
-    src/client/argon_wire_codec.cpp
-    src/client/argon_wire_codec.h
-    src/client/argon_client.cpp
-    src/client/argon_client.h
+add_library(spot_checker_gemini_client STATIC
+    src/client/gemini_wire_codec.cpp
+    src/client/gemini_wire_codec.h
+    src/client/gemini_client.cpp
+    src/client/gemini_client.h
 )
-target_link_libraries(spot_checker_argon_client PUBLIC
+target_link_libraries(spot_checker_gemini_client PUBLIC
     spot_checker_foundation
 )
-target_link_libraries(spot_checker_argon_client PRIVATE
+target_link_libraries(spot_checker_gemini_client PRIVATE
     vn::llm_client
 )
 
@@ -130,7 +130,7 @@ target_link_libraries(spot_checker_engine PUBLIC
     spot_checker_foundation
 )
 target_link_libraries(spot_checker_engine PRIVATE
-    spot_checker_argon_client
+    spot_checker_gemini_client
     Boost::json
 )
 
@@ -161,7 +161,7 @@ if(ENABLE_TESTS)
     add_subdirectory(tests/UT/tone_glossary)
     add_subdirectory(tests/UT/json_format_style)
     add_subdirectory(tests/UT/script_repository)
-    add_subdirectory(tests/UT/argon_wire_codec)
+    add_subdirectory(tests/UT/gemini_wire_codec)
     add_subdirectory(tests/UT/ollama_path_resolver)
     add_subdirectory(tests/UT/ollama_wire_codec)
     add_subdirectory(tests/UT/weakness_signals)
@@ -183,5 +183,5 @@ if(ENABLE_TESTS)
     add_subdirectory(tests/SYSTEM/h_scene_detection)
     add_subdirectory(tests/SYSTEM/local_interval_translate)
     add_subdirectory(tests/SYSTEM/all_games_scan)
-    add_subdirectory(tests/SYSTEM/live_argon_api)
+    add_subdirectory(tests/SYSTEM/live_gemini_api)
 endif()

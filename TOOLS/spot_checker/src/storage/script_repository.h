@@ -44,6 +44,8 @@ struct CorpusLoadOptions {
     bool prefer_extracted_json = false;
 };
 
+inline constexpr std::size_t kMinUnambiguousDuplicateCodepoints = 25;
+
 struct SyncCounts {
     std::size_t script_entries_updated = 0;
     std::size_t cache_entries_updated = 0;
@@ -83,9 +85,15 @@ public:
         bool allow_untranslated = false);
 
     // Pure in-memory updater applying `improvements` to `translated_json_utf8`:
-    // - Updates `(script_name, entry_index)` target rows AND cross-script
-    //   duplicate `jp_text` rows whose current translation equals `old_en` or
-    //   untranslated `jp_text`.
+    // - Always updates each exact `(script_name, entry_index)` target row.
+    // - Propagates across other matching `jp_text` rows (whose current
+    //   translation equals `old_en` or untranslated `jp_text`) ONLY when `jp`
+    //   is an unambiguous long line: `utf8_codepoint_count(trim_unicode(jp)) >=
+    //   kMinUnambiguousDuplicateCodepoints` (25), all `improvements` touching
+    //   `jp` agree on a single `improved_en`, and `translated_text.json` had at
+    //   most 1 distinct non-JP English translation for `jp`. Short or
+    //   context-dependent lines (`< 25` codepoints, homographs, or conflicting
+    //   repairs) update ONLY `imp.script_name[imp.entry_index]`.
     // - Writes `"translated"` and mirrors into `"translation"` / `"en"` whenever
     //   those keys already exist on the entry object.
     // - Preserves `detect_json_format_style(translated_json_utf8)` (indent,
@@ -114,10 +122,21 @@ public:
         const CorpusLoadOptions& options = {}) const;
 
     // Applies `improvements` atomically to `translated_text.json` and every
-    // `translation_cache_*.json` discovered in `<game_root>/script_output/`
-    // (updating existing `jp_text` keys and stripped-inline-control keys whose
-    // prior value matched `old_en`, preserving insertion order and formatting
-    // style), then invokes `crypt_.encrypt_if_tracked(game_root)`.
+    // `translation_cache_*.json` discovered in `<game_root>/script_output/`:
+    // - Probes exact `imp.jp_text`, `strip_inline_control_wrappers(imp.jp_text)`,
+    //   and `trim_unicode(...)` forms (so `U+3000`-padded `"　　ぼく　　"` matches
+    //   trimmed `"ぼく"` in flat cache files).
+    // - Purges (erases) toxic cache entries (raw echo `cur == key`, leaked
+    //   Japanese/CJK punctuation, or untagged romaji pronouns/notes such as
+    //   `"ぼく": "boku"`, `"鉱"`-exempt `\bore\b`) when `jp` is a standalone
+    //   pronoun or colliding homograph (`> 1` distinct non-JP translations in
+    //   updated `translated_text.json`), or overwrites with `imp.improved_en`
+    //   when unambiguous.
+    // - For non-toxic cache entries, updates `cache_map` ONLY when `jp`
+    //   (normalized via `trim_unicode`) is unambiguous across the updated
+    //   `translated_text.json` and not a standalone pronoun, preserving
+    //   insertion order and formatting style.
+    // Then invokes `crypt_.encrypt_if_tracked(game_root)`.
     Result<SyncCounts> apply_improvements_to_artifacts(
         const std::filesystem::path& game_root,
         const std::vector<Improvement>& improvements) const;

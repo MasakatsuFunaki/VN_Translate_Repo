@@ -5,9 +5,9 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-#include "client/argon_wire_codec.h"
+#include "client/gemini_wire_codec.h"
 
-#include "client/argon_client.h"
+#include "client/gemini_client.h"
 
 #include <gtest/gtest.h>
 
@@ -289,7 +289,7 @@ void verify_block_none_safety_settings(const JsonVal& doc) {
     }
 }
 
-TEST(ArgonWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSystemInstruction) {
+TEST(GeminiWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSystemInstruction) {
     LlmRequest full_req;
     full_req.system_prompt = "You are a literary JP-EN VN editor.";
     full_req.user_prompt = "Check line:\n「おはよう」 -> \"Morning.\"";
@@ -297,7 +297,7 @@ TEST(ArgonWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSy
     full_req.max_output_tokens = kCustomMaxOutputTokens;
     full_req.json_mode = true;
 
-    const std::string full_raw = build_argon_request_json(full_req);
+    const std::string full_raw = build_gemini_request_json(full_req);
     const JsonVal full_doc = MiniJsonParser(full_raw).parse_document();
     ASSERT_EQ(full_doc.kind, JsonVal::Kind::Obj);
     verify_block_none_safety_settings(full_doc);
@@ -327,7 +327,7 @@ TEST(ArgonWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSy
     LlmRequest custom_level_req = full_req;
     custom_level_req.thinking_level = "  LOW\t";
     const JsonVal custom_level_doc =
-        MiniJsonParser(build_argon_request_json(custom_level_req))
+        MiniJsonParser(build_gemini_request_json(custom_level_req))
             .parse_document();
     const JsonVal& custom_thinking_cfg =
         custom_level_doc.at("generationConfig").at("thinkingConfig");
@@ -343,7 +343,7 @@ TEST(ArgonWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSy
     minimal_req.json_mode = false;
 
     const JsonVal min_doc =
-        MiniJsonParser(build_argon_request_json(minimal_req)).parse_document();
+        MiniJsonParser(build_gemini_request_json(minimal_req)).parse_document();
     verify_block_none_safety_settings(min_doc);
     EXPECT_FALSE(min_doc.contains("systemInstruction"));
     const JsonVal& min_cfg = min_doc.at("generationConfig");
@@ -354,7 +354,7 @@ TEST(ArgonWireCodec, BuildsGenerateContentRequestWithSafetySettingsAndOptionalSy
     EXPECT_FALSE(min_cfg.contains("responseMimeType"));
 }
 
-TEST(ArgonWireCodec, ParsesMultiPartResponsesSafetyRefusalsAndErrorBoundaries) {
+TEST(GeminiWireCodec, ParsesMultiPartResponsesSafetyRefusalsAndErrorBoundaries) {
     constexpr std::string_view kSuccessPayload = R"({
       "candidates": [
         {
@@ -377,7 +377,7 @@ TEST(ArgonWireCodec, ParsesMultiPartResponsesSafetyRefusalsAndErrorBoundaries) {
     })";
 
     const Result<LlmResponse> ok_res =
-        parse_argon_response_json(kSuccessPayload, kHttpOkUpper);
+        parse_gemini_response_json(kSuccessPayload, kHttpOkUpper);
     ASSERT_TRUE(ok_res.is_ok()) << ok_res.error_message();
     EXPECT_FALSE(ok_res.value().content_blocked);
     EXPECT_EQ(ok_res.value().text, "{\"improvements\": [{\"id\": 1}]}");
@@ -467,7 +467,7 @@ TEST(ArgonWireCodec, ParsesMultiPartResponsesSafetyRefusalsAndErrorBoundaries) {
     for (const auto& tc : kBlockedCases) {
         SCOPED_TRACE(tc.label);
         const Result<LlmResponse> blocked =
-            parse_argon_response_json(tc.body, kHttpOkLower);
+            parse_gemini_response_json(tc.body, kHttpOkLower);
         ASSERT_TRUE(blocked.is_ok()) << blocked.error_message();
         EXPECT_TRUE(blocked.value().content_blocked);
         EXPECT_EQ(blocked.value().text, "");
@@ -533,7 +533,7 @@ TEST(ArgonWireCodec, ParsesMultiPartResponsesSafetyRefusalsAndErrorBoundaries) {
     for (const auto& tc : kErrors) {
         SCOPED_TRACE(tc.label);
         const Result<LlmResponse> err =
-            parse_argon_response_json(tc.body, tc.http_status);
+            parse_gemini_response_json(tc.body, tc.http_status);
         EXPECT_FALSE(err.is_ok());
         EXPECT_EQ(err.error_code(), tc.expected_code);
         if (tc.expected_code == ErrorCode::HttpError ||
@@ -554,7 +554,7 @@ bool is_env_var_present(const wchar_t* name) {
     return true;
 }
 
-TEST(ArgonWireCodec, ParsesDotenvValuesHermeticallyWithoutMutatingEnvironment) {
+TEST(GeminiWireCodec, ParsesDotenvValuesHermeticallyWithoutMutatingEnvironment) {
     constexpr std::string_view kDotenv =
         "# Leading full-line comment\r\n"
         "# PLAIN_KEY=commented_out\r\n"
@@ -582,7 +582,7 @@ TEST(ArgonWireCodec, ParsesDotenvValuesHermeticallyWithoutMutatingEnvironment) {
     EXPECT_FALSE(is_env_var_present(L"SPOT_CHECKER_UT_HERMETIC_SENTINEL"));
 }
 
-TEST(ArgonWireCodec,
+TEST(GeminiWireCodec,
      RejectsDisallowedArgonModelsAndInvalidThinkingLevelsWithoutNetworkIo) {
     LlmRequest valid_req;
     valid_req.system_prompt = "Editor";
@@ -614,7 +614,7 @@ TEST(ArgonWireCodec,
 
     for (const auto& tc : kCases) {
         SCOPED_TRACE(tc.label);
-        ArgonClient client(std::string(tc.api_key), tc.model);
+        GeminiClient client(std::string(tc.api_key), tc.model);
         const Result<LlmResponse> res = client.generate(valid_req);
         ASSERT_FALSE(res.is_ok());
         EXPECT_EQ(res.error_code(), ErrorCode::InvalidArgument)
@@ -628,11 +628,11 @@ TEST(ArgonWireCodec,
 
     LlmRequest invalid_level_req = valid_req;
     invalid_level_req.thinking_level = "ULTRA";
-    EXPECT_THROW((void)build_argon_request_json(invalid_level_req),
+    EXPECT_THROW((void)build_gemini_request_json(invalid_level_req),
                  vn::llm::LlmError);
 
-    ArgonClient carbon_client("unused_sentinel_api_key",
-                              std::string(kDefaultModel));
+    GeminiClient carbon_client("unused_sentinel_api_key",
+                               std::string(kDefaultModel));
     const Result<LlmResponse> bad_level_res =
         carbon_client.generate(invalid_level_req);
     ASSERT_FALSE(bad_level_res.is_ok());

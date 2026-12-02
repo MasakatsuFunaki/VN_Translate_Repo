@@ -10,6 +10,7 @@ target_include_directories(ct_interval_translator PRIVATE
 
 target_link_libraries(ct_interval_translator PRIVATE
     spot_checker_engine
+    spot_checker_ollama_client
     Boost::json
     GTest::gtest
     GTest::gtest_main

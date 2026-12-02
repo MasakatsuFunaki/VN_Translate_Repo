@@ -48,13 +48,16 @@ public:
     // Registers a supplemental `(jp_speaker -> en_speaker)` pair (e.g. from
     // `"speaker"` + `"speaker_en"` or `type == "NAME"` script entries) without
     // overwriting an existing canonical mapping from `TONE_OF_NOVEL.md`.
-    // Also adds a `GlossaryEntry{..., is_person_name = true}` if length
-    // thresholds (`kMinGlossaryJpCodepoints`, `kMinGlossaryEnBytes`) are met.
+    // Generic speaker nouns and Japanese 1st/2nd-person pronouns (`ぼく`, `俺`,
+    // `私`, `わたし`, `あたし`, `お前`, `君`, etc.) are NEVER registered in
+    // `entries()` as `is_person_name = true` (and bare romaji pronoun echoes
+    // such as `"ぼく" -> "boku"` are rejected from `speaker_map()` as well).
     void merge_speaker_pair(std::string_view jp_speaker,
                             std::string_view en_speaker);
 
-    // Adds a glossary entry directly (no-op if `jp_term` < 2 JP codepoints or
-    // `en_term` < 3 bytes or duplicate `jp_term`).
+    // Adds a glossary entry directly (no-op if `jp_term` < 2 JP codepoints,
+    // `en_term` < 3 bytes, duplicate `jp_term`, or `is_person_name == true` on
+    // a generic speaker noun / Japanese 1st/2nd-person pronoun).
     void add_term(std::string_view jp_term,
                   std::string_view en_term,
                   bool is_person_name);

@@ -9,7 +9,7 @@ target_include_directories(st_spot_check_live_api PRIVATE
 )
 
 target_link_libraries(st_spot_check_live_api PRIVATE
-    spot_checker_argon_client
+    spot_checker_gemini_client
     Boost::json
     GTest::gtest
     GTest::gtest_main
@@ -23,5 +23,5 @@ add_custom_command(TARGET st_spot_check_live_api POST_BUILD
 
 gtest_discover_tests(st_spot_check_live_api
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    PROPERTIES LABELS "LIVE_API"
+    PROPERTIES LABELS "SYSTEM;LIVE_API"
 )
