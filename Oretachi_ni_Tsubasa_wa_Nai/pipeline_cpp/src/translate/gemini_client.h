@@ -66,6 +66,54 @@ struct GeminiClientOptions {
     std::function<void(std::chrono::milliseconds)> sleep_fn;
 };
 
+// Exhaustive sum tag for a single batch/sub-slice call outcome.
+enum class BatchStopKind {
+    Completed,           // Contiguous 1..N translations parsed on normal STOP
+    MaxTokensPartial,    // MAX_TOKENS truncated; contiguous prefix 1..K salvaged
+    UnusableUnblocked,   // Non-refused count/numbering mismatch or thought spiral
+    ContentBlocked,      // Confirmed safety/policy refusal (PROHIBITED_CONTENT/SAFETY)
+    ZeroThoughtRefused,  // Top-level Strike-1 0-thought batch (never retry or cache)
+};
+
+// Unnumbered mid-window cached turn rendered inline as [READ-ONLY CONTEXT]
+// immediately before 0-based `before_target_index` inside <lines_to_translate>.
+struct InlineContextLine {
+    std::size_t before_target_index = 0;
+    std::string formatted_line;
+};
+
+struct BatchSliceRequest {
+    std::vector<std::string> prompt_lines;
+    std::vector<InlineContextLine> inline_context;
+    std::vector<std::string> previous_context;
+    std::vector<std::string> context_after;
+    bool use_neutral_prompt = false;
+    bool is_top_level = true;
+};
+
+struct BatchSliceOutcome {
+    BatchStopKind kind = BatchStopKind::Completed;
+    std::map<int, std::string> translations;
+    std::string finish_reason;
+};
+
+// Contiguous scene turn inside one .sob script window: either an uncached
+// target (`is_target = true`) or an already-cached inline turn (`is_target = false`).
+struct WindowTurn {
+    std::string prompt_line;
+    std::string speaker_tag;
+    std::string clean_jp;
+    std::string resolved_en;
+    bool is_target = true;
+    bool blocked = false;
+};
+
+struct StrictParsedBatch {
+    std::map<int, std::string> entries;
+    int rejected = 0;
+    std::string final_tail;
+};
+
 // Strategy interface for batch translation backends.
 class ITranslationBackend {
 public:
@@ -78,6 +126,9 @@ public:
         bool use_neutral_prompt = false) = 0;
 
     virtual bool WasLastBatchZeroThoughtRefused() const noexcept { return false; }
+    virtual bool WasLastBatchContentBlocked() const noexcept { return false; }
+
+    virtual BatchSliceOutcome ExecuteSlice(const BatchSliceRequest& request);
 };
 
 // Thread-compatible HTTPS client for gemini-4-carbon over Boost.Beast + OpenSSL.
@@ -103,7 +154,10 @@ public:
         const std::vector<std::string>& context_after,
         bool use_neutral_prompt = false) override;
 
+    BatchSliceOutcome ExecuteSlice(const BatchSliceRequest& request) override;
+
     bool WasLastBatchZeroThoughtRefused() const noexcept override;
+    bool WasLastBatchContentBlocked() const noexcept override;
 
     boost::json::value Messages(const boost::json::value& body,
                                 int timeout_sec = kDefaultTimeoutSec);
@@ -125,13 +179,34 @@ boost::json::object ParseGenerateContentResponse(
 std::string LoadGeminiApiKey(const std::string& project_dir = {});
 
 std::string SanitizeAscii(std::string_view text);
-std::string StripSpeakerTags(std::string_view text);
+std::string StripSpeakerTags(std::string_view text, std::string_view source_jp = {});
+std::string EscapePromptNewlines(std::string_view text);
+std::string FormatBilingualContextLine(std::string_view speaker_tag,
+                                       std::string_view clean_jp,
+                                       std::string_view clean_en);
 
 std::string BuildUserPrompt(const std::vector<std::string>& batch_lines,
                             const std::vector<std::string>& previous_context,
                             const std::vector<std::string>& context_after = {});
 
+std::string BuildUserPromptWithInlineContext(
+    const std::vector<std::string>& batch_lines,
+    const std::vector<InlineContextLine>& inline_context,
+    const std::vector<std::string>& previous_context,
+    const std::vector<std::string>& context_after = {});
+
 std::map<int, std::string> ParseNumberedResponse(std::string_view response_text);
+StrictParsedBatch ParseNumberedResponseStrict(std::string_view response_text,
+                                              int expected);
+BatchSliceOutcome ExtractUsableBatchTranslations(std::string_view response_text,
+                                                 std::string_view finish_reason,
+                                                 std::size_t requested);
+
+std::map<int, std::string> TranslateWindowTwoTrack(
+    ITranslationBackend& backend,
+    std::vector<WindowTurn>& window,
+    const std::vector<std::string>& previous_context,
+    const std::vector<std::string>& context_after = {});
 
 std::map<int, std::string> TranslateBatchWithFallback(
     ITranslationBackend& backend,

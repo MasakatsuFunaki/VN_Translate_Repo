@@ -7,6 +7,7 @@
 #include "common/util.h"
 #include "translate/glossary.h"
 #include "translate/speaker_gate.h"
+#include "vn/llm/text_guard.h"
 
 #include <boost/json.hpp>
 
@@ -15,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <system_error>
@@ -116,6 +118,117 @@ bool IsNumericOrWhitespace(std::uint32_t cp) {
         return true;
     }
     return false;
+}
+
+std::string ReplaceSoftDenchiWrapBackslash(std::string_view text) {
+    std::string out(text);
+    std::replace(out.begin(), out.end(), '\\', ' ');
+    return out;
+}
+
+struct OretsubaGuardCatalog {
+    std::vector<vn::llm::GlossaryGuardRule> rules;
+    std::vector<std::string> owned_proper_nouns;
+    std::vector<std::string_view> known_proper_nouns;
+};
+
+const OretsubaGuardCatalog& GetOretsubaGuardCatalog() {
+    static const OretsubaGuardCatalog kCatalog = [] {
+        OretsubaGuardCatalog cat;
+        cat.rules = {
+            {"グレタガルド", {"Gretagik"}, {"Gretagard", "Gretagald"}, {}, false},
+            {"針生", {"Hariu", "Kurando"}, {"Karuo", "Haruo", "Hariya"}, {"狩男"}, true},
+            {"蔵人", {"Kurando", "Hariu"}, {"Karuo", "Kuroto", "Kurato"}, {"狩男"}, true},
+            {"羽田", {"Haneda", "Takashi", "Kobato", "Yoji"}, {"Hata", "Hadano"}, {}, true},
+            {"鷹志", {"Takashi", "Haneda"}, {"Takeshi", "Takagi"}, {}, true},
+            {"小鳩", {"Kobato", "Haneda"}, {"Kohato"}, {}, true},
+            {"千歳", {"Chitose", "Shuusuke"}, {"Chitosegawa"}, {}, true},
+            {"鷲介", {"Shuusuke", "Chitose", "Karube"}, {"Shunsuke", "Syusuke"}, {}, true},
+            {"成田", {"Narita", "Hayato"}, {"Noda"}, {}, true},
+            {"隼人", {"Hayato", "Narita", "Dora"}, {"Hayate"}, {}, true},
+            {"渡来", {"Watarai", "Asuka"}, {"Watanabe", "Watari", "Watarabe"}, {}, true},
+            {"明日香", {"Asuka", "Watarai"}, {"Ashuka"}, {}, true},
+            {"玉泉", {"Tamaizumi", "Hiyoko"}, {"Tamami", "Gyokusen"}, {}, true},
+            {"日和子", {"Hiyoko", "Tamaizumi"}, {"Hinako", "Biyoko"}, {}, true},
+            {"鳳鳴", {"Naru", "Ootori", "Otori"}, {"Houmei"}, {}, true},
+            {"鳳翔", {"Kakeru", "Ootori", "Otori"}, {"Houshou"}, {}, true},
+            {"山科", {"Yamashina", "Kyo"}, {"Yamashita", "Yamashiro", "Miyako"}, {}, true},
+            {"香田", {"Kohda", "Koda", "Ai"}, {"Kouda", "Kanda"}, {}, true},
+            {"亜衣", {"Ai", "Kohda", "Koda"}, {"Aoi"}, {}, true},
+            {"日野", {"Hino", "Eriko"}, {"Hina"}, {}, true},
+            {"英里子", {"Eriko", "Hino"}, {"Erika"}, {}, true},
+            {"望月", {"Mochizuki", "Kinako"}, {"Mochida"}, {}, true},
+            {"紀奈子", {"Kinako", "Mochizuki"}, {"Kanako"}, {}, true},
+            {"森里", {"Morisato", "Kazuma"}, {"Morishita", "Morioka"}, {}, true},
+            {"和馬", {"Kazuma", "Morisato"}, {"Kazuya"}, {}, true},
+            {"軽部", {"Karube", "Karuo", "Master", "Shuusuke"}, {"Karibe"}, {}, true},
+            {"狩男", {"Karuo", "Karube", "Master"}, {"Kario"}, {}, true},
+            {"春日", {"Kasuga", "Harue"}, {"Haruhi"}, {}, true},
+            {"春恵", {"Harue", "Kasuga", "Haru"}, {"Haruka"}, {}, true},
+            {"米田", {"Yoneda", "Yu"}, {"Komeda", "Yonezawa"}, {}, true},
+            {"香坂", {"Kousaka", "Kosaka", "Karura"}, {"Kouzaka"}, {}, true},
+            {"伽楼羅", {"Karura", "Kousaka", "Kosaka"}, {"Garuda"}, {"ガルーダ"}, true},
+            {"柳原", {"Yanagihara"}, {"Yanagiwara", "Yanagibara"}, {}, true},
+            {"美空学園", {"Misora"}, {"Miku"}, {}, true},
+            {"アレキサンドリア", {"Alexandria"}, {"Alexandrea"}, {}, true},
+            {"ベルツモンド", {"Belzmond"}, {"Belmond", "Beltsmond"}, {}, true},
+            {"ウィングロード", {"Wing"}, {"Wingload"}, {}, true},
+        };
+
+        Glossary defaults;
+        for (const auto& [jp, en] : defaults.OrderedSpeakerTranslations()) {
+            (void)jp;
+            cat.owned_proper_nouns.push_back(en);
+        }
+        const char* const kExtraSettingNouns[] = {
+            "Yanagihara", "Gretagik", "Misora", "Academy", "Alexandria",
+            "Belzmond",   "Abbey",    "Pareto", "Principle", "Morning",
+            "Star",       "Wing",     "Road",   "Hawk",    "Pegasus",
+            "Garuda",     "Dora",     "Chari",  "Master",  "Ootori",
+            "Otori",      "Haneda",   "Chitose","Narita",  "Watarai",
+            "Tamaizumi",  "Yamashina","Kohda",  "Hino",    "Mochizuki",
+            "Morisato",   "Hariu",    "Karube", "Kasuga",  "Yoneda",
+            "Kousaka",
+        };
+        for (const char* noun : kExtraSettingNouns) {
+            cat.owned_proper_nouns.emplace_back(noun);
+        }
+        cat.known_proper_nouns.reserve(cat.owned_proper_nouns.size());
+        for (const std::string& s : cat.owned_proper_nouns) {
+            cat.known_proper_nouns.emplace_back(s);
+        }
+        return cat;
+    }();
+    return kCatalog;
+}
+
+vn::llm::PreCacheGuardOptions BuildOretsubaGuardOptions(std::string_view clean_jp) {
+    const OretsubaGuardCatalog& cat = GetOretsubaGuardCatalog();
+    vn::llm::PreCacheGuardOptions opts;
+    if (clean_jp.find("お兄ちゃん") != std::string_view::npos) {
+        opts.allowed_romaji_tokens.push_back("onii-chan");
+    }
+    if (clean_jp.find("お嬢") != std::string_view::npos) {
+        opts.allowed_romaji_tokens.push_back("ojou-sama");
+    }
+    opts.glossary_rules = cat.rules;
+    opts.known_proper_nouns = cat.known_proper_nouns;
+    opts.reject_fullwidth_ascii = true;
+    opts.allow_outer_corner_quotes = false;
+    opts.allow_leading_fullwidth_space = false;
+
+    opts.parity.check_percent_tokens = true;
+    opts.parity.check_dollar_tokens = true;
+    opts.parity.check_bracket_tags = true;
+    // SoftDenchi flattens CR/LF and uses literal '\' for 56-column line wrapping.
+    opts.parity.check_newline_parity = false;
+    opts.parity.check_backslash_at = false;
+    opts.parity.check_siglus_namae = false;
+    opts.parity.check_angle_n_token = true;
+    opts.parity.check_balanced_ascii_quotes = true;
+    opts.parity.require_outer_quotes_when_jp_bracketed = true;
+    opts.parity.allow_outer_corner_quotes = false;
+    return opts;
 }
 
 std::string ReadWholeFile(const std::filesystem::path& path) {
@@ -225,13 +338,22 @@ void PrettyWriteJson(std::ostream& out, const boost::json::value& val, int inden
     out << boost::json::serialize(val);
 }
 
-struct FlatLineRef {
-    std::string script_name;
-    std::size_t index_in_script = 0;
+struct ScriptLine {
     std::string jp_text;
     std::string clean_jp_text;
     std::string speaker;
     bool needs_translation = false;
+};
+
+struct ScriptBlock {
+    std::string script_name;
+    std::vector<ScriptLine> lines;
+};
+
+struct ScriptWindowBounds {
+    std::size_t win_start = 0U;
+    std::size_t win_end = 0U;
+    std::size_t target_count = 0U;
 };
 
 std::string ResolveSpeakerDisplay(std::string_view speaker,
@@ -249,15 +371,89 @@ std::string ResolveSpeakerDisplay(std::string_view speaker,
     return std::string(speaker);
 }
 
+std::string FormatSpeakerBracketTag(std::string_view speaker,
+                                    const Glossary& glossary,
+                                    const TranslationCache& cache) {
+    const std::string speaker_display = ResolveSpeakerDisplay(speaker, glossary, cache);
+    if (!speaker_display.empty()) {
+        return "[" + speaker_display + "]";
+    }
+    return "[NARRATION]";
+}
+
 std::string FormatPromptLine(std::string_view speaker,
                              std::string_view text,
                              const Glossary& glossary,
                              const TranslationCache& cache) {
-    const std::string speaker_display = ResolveSpeakerDisplay(speaker, glossary, cache);
-    if (!speaker_display.empty()) {
-        return "[" + speaker_display + "] " + std::string(text);
+    return FormatSpeakerBracketTag(speaker, glossary, cache) + " " +
+           EscapePromptNewlines(text);
+}
+
+std::optional<ScriptWindowBounds> SliceNextWindowInScript(
+    const ScriptBlock& script,
+    std::size_t start_cursor,
+    std::size_t batch_sz,
+    const TranslationCache& cache) {
+    std::size_t cursor = start_cursor;
+    while (cursor < script.lines.size() &&
+           (!script.lines[cursor].needs_translation ||
+            cache.Contains(script.lines[cursor].jp_text))) {
+        ++cursor;
     }
-    return "[NARRATION] " + std::string(text);
+    if (cursor >= script.lines.size()) {
+        return std::nullopt;
+    }
+
+    ScriptWindowBounds bounds;
+    bounds.win_start = cursor;
+    bounds.win_end = cursor;
+    bounds.target_count = 1U;
+
+    std::size_t cached_gap = 0U;
+    for (std::size_t scan = cursor + 1U;
+         scan < script.lines.size() && bounds.target_count < batch_sz;
+         ++scan) {
+        const ScriptLine& ln = script.lines[scan];
+        if (!ln.needs_translation) {
+            continue;
+        }
+        if (cache.Contains(ln.jp_text)) {
+            ++cached_gap;
+            if (cached_gap > kContextAfterLines) {
+                break;
+            }
+            continue;
+        }
+        bounds.win_end = scan;
+        ++bounds.target_count;
+        cached_gap = 0U;
+    }
+    return bounds;
+}
+
+std::size_t EstimatePlannedBatches(const std::vector<ScriptBlock>& scripts,
+                                   std::size_t batch_sz,
+                                   const TranslationCache& initial_cache) {
+    TranslationCache simulated = initial_cache;
+    std::size_t batches = 0U;
+    for (const ScriptBlock& script : scripts) {
+        std::size_t cursor = 0U;
+        for (;;) {
+            const auto bounds = SliceNextWindowInScript(script, cursor, batch_sz, simulated);
+            if (!bounds.has_value()) {
+                break;
+            }
+            ++batches;
+            for (std::size_t i = bounds->win_start; i <= bounds->win_end; ++i) {
+                if (script.lines[i].needs_translation &&
+                    !simulated.Contains(script.lines[i].jp_text)) {
+                    simulated.Set(script.lines[i].jp_text, "\"simulated\"");
+                }
+            }
+            cursor = bounds->win_end + 1U;
+        }
+    }
+    return batches;
 }
 
 void WriteTranslatedTextFile(const std::string& translated_file,
@@ -480,7 +676,19 @@ bool IsFailedEntry(std::string_view key, std::string_view val) {
     if (!Utf8ToCp932Strict(val).has_value()) {
         return true;
     }
-    return false;
+
+    SpeakerGate gate;
+    std::string clean_jp = gate.DecomposeInlineControls(key).clean_text;
+    if (clean_jp.empty()) {
+        clean_jp = std::string(key);
+    }
+
+    const std::string norm_jp = ReplaceSoftDenchiWrapBackslash(clean_jp);
+    const std::string norm_en = ReplaceSoftDenchiWrapBackslash(val);
+    const vn::llm::PreCacheGuardOptions guard_opts = BuildOretsubaGuardOptions(norm_jp);
+    const vn::llm::PreCacheVerdict verdict =
+        vn::llm::check_pre_cache_line(norm_jp, norm_en, guard_opts);
+    return !verdict.accepted;
 }
 
 std::size_t PurgeFailedEntries(TranslationCache& cache) {
@@ -505,7 +713,14 @@ bool ApplyLineResult(std::string_view jp_text,
     if (it == batch_results.end()) {
         return false;
     }
-    const std::string cleaned = TrimUnicode(SanitizeAscii(StripSpeakerTags(it->second)));
+    SpeakerGate gate;
+    std::string clean_jp = gate.DecomposeInlineControls(jp_text).clean_text;
+    if (clean_jp.empty()) {
+        clean_jp = std::string(jp_text);
+    }
+
+    const std::string cleaned =
+        TrimUnicode(SanitizeAscii(StripSpeakerTags(it->second, clean_jp)));
     if (cleaned.empty() || cleaned == jp_text) {
         return false;
     }
@@ -588,13 +803,12 @@ struct TranslateCore::Impl {
             }
         }
 
-        for (const auto& [jp_name, en_name] : glossary.OrderedSpeakerTranslations()) {
-            if (!cache.Contains(jp_name)) {
-                cache.Set(jp_name, en_name);
-            }
-        }
+        // Partition extracted corpus strictly by .sob script boundary so batches,
+        // <previous_context>, and <context_after> never bleed across unrelated routes/files.
+        std::vector<ScriptBlock> scripts;
+        std::size_t total_corpus_lines = 0U;
+        std::unordered_set<std::string> unique_uncached_jp;
 
-        std::vector<FlatLineRef> flat_lines;
         const auto* scripts_container = &extracted_val.as_object();
         if (const auto* scripts_sub = scripts_container->if_contains("scripts");
             scripts_sub != nullptr && scripts_sub->is_object()) {
@@ -617,42 +831,35 @@ struct TranslateCore::Impl {
             if (entries_arr == nullptr) {
                 continue;
             }
+            ScriptBlock block;
+            block.script_name = std::string(kv.key());
             const auto& arr = *entries_arr;
+            block.lines.reserve(arr.size());
             for (std::size_t i = 0; i < arr.size(); ++i) {
                 if (!arr[i].is_object()) {
                     continue;
                 }
                 const auto& obj = arr[i].as_object();
-                FlatLineRef ref;
-                ref.script_name = std::string(kv.key());
-                ref.index_in_script = i;
+                ScriptLine line;
                 if (const auto* t = obj.if_contains("text"); t != nullptr && t->is_string()) {
-                    ref.jp_text = std::string(t->as_string());
+                    line.jp_text = std::string(t->as_string());
                 }
                 if (const auto* s = obj.if_contains("speaker"); s != nullptr && s->is_string()) {
-                    ref.speaker = std::string(s->as_string());
+                    line.speaker = std::string(s->as_string());
                 }
-                ref.clean_jp_text = gate.DecomposeInlineControls(ref.jp_text).clean_text;
-                if (ref.clean_jp_text.empty()) {
-                    ref.clean_jp_text = ref.jp_text;
+                line.clean_jp_text = gate.DecomposeInlineControls(line.jp_text).clean_text;
+                if (line.clean_jp_text.empty()) {
+                    line.clean_jp_text = line.jp_text;
                 }
-                ref.needs_translation = NeedsTranslation(ref.jp_text);
-                flat_lines.push_back(std::move(ref));
+                line.needs_translation = NeedsTranslation(line.jp_text);
+                if (line.needs_translation && !cache.Contains(line.jp_text)) {
+                    unique_uncached_jp.insert(line.jp_text);
+                }
+                block.lines.push_back(std::move(line));
+                ++total_corpus_lines;
             }
-        }
-
-        // Scan forward across all scripts for unique uncached translatable lines.
-        std::vector<std::size_t> to_translate_indices;
-        std::unordered_set<std::string> queued_unique_jp;
-        for (std::size_t i = 0; i < flat_lines.size(); ++i) {
-            if (!flat_lines[i].needs_translation) {
-                continue;
-            }
-            if (cache.Contains(flat_lines[i].jp_text)) {
-                continue;
-            }
-            if (queued_unique_jp.insert(flat_lines[i].jp_text).second) {
-                to_translate_indices.push_back(i);
+            if (!block.lines.empty()) {
+                scripts.push_back(std::move(block));
             }
         }
 
@@ -662,21 +869,21 @@ struct TranslateCore::Impl {
         }
 
         const auto batch_sz = static_cast<std::size_t>(options.batch_size);
-        std::size_t total_batches =
-            (to_translate_indices.size() + batch_sz - 1U) / batch_sz;
+        std::size_t total_batches = EstimatePlannedBatches(scripts, batch_sz, cache);
         if (effective_max_batches > 0 &&
             total_batches > static_cast<std::size_t>(effective_max_batches)) {
             total_batches = static_cast<std::size_t>(effective_max_batches);
         }
 
-        std::cout << "Total flat lines: " << flat_lines.size()
+        std::cout << "Total corpus lines: " << total_corpus_lines
+                  << " | Scripts: " << scripts.size()
                   << " | Cached entries: " << cache.Size()
-                  << " | Unique uncached lines: " << to_translate_indices.size()
+                  << " | Unique uncached lines: " << unique_uncached_jp.size()
                   << " | Batches to run: " << total_batches << "\n";
 
         std::unique_ptr<GeminiClient> owned_client;
         ITranslationBackend* backend = backend_override;
-        if (backend == nullptr && total_batches > 0) {
+        if (backend == nullptr && total_batches > 0U) {
             const std::string api_key = LoadGeminiApiKey(options.project_dir);
             if (api_key.empty()) {
                 std::cerr << "Error: GEMINI_API_KEY not found in environment or ~/.gemini/.env\n";
@@ -687,105 +894,133 @@ struct TranslateCore::Impl {
             backend = owned_client.get();
         }
 
-        std::size_t batches_executed = 0;
-        for (std::size_t start = 0;
-             start < to_translate_indices.size() && batches_executed < total_batches;
-             start += batch_sz) {
-            const std::size_t end =
-                std::min(start + batch_sz, to_translate_indices.size());
+        std::size_t batches_executed = 0U;
+        const bool has_batch_cap = (effective_max_batches > 0);
+        const auto batch_cap = static_cast<std::size_t>(std::max(0, effective_max_batches));
 
-            std::vector<std::size_t> batch_flat_indices;
-            batch_flat_indices.reserve(end - start);
-            std::vector<std::string> prompt_lines;
-            prompt_lines.reserve(end - start);
-            std::vector<std::string> batch_jp_keys;
-            batch_jp_keys.reserve(end - start);
-
-            for (std::size_t k = start; k < end; ++k) {
-                const std::size_t flat_idx = to_translate_indices[k];
-                const auto& ref = flat_lines[flat_idx];
-                batch_flat_indices.push_back(flat_idx);
-                batch_jp_keys.push_back(ref.jp_text);
-                prompt_lines.push_back(
-                    FormatPromptLine(ref.speaker, ref.clean_jp_text, glossary, cache));
+        for (const ScriptBlock& script : scripts) {
+            if (has_batch_cap && batches_executed >= batch_cap) {
+                break;
             }
+            std::size_t cursor = 0U;
+            while (!has_batch_cap || batches_executed < batch_cap) {
+                const auto bounds = SliceNextWindowInScript(script, cursor, batch_sz, cache);
+                if (!bounds.has_value()) {
+                    break;
+                }
 
-            std::vector<std::string> prev_context;
-            const std::size_t first_flat_idx = batch_flat_indices.front();
-            const std::size_t ctx_start =
-                (first_flat_idx > kContextWindowLines)
-                    ? (first_flat_idx - kContextWindowLines)
-                    : 0U;
-            for (std::size_t c = ctx_start; c < first_flat_idx; ++c) {
-                const auto& cref = flat_lines[c];
-                const auto* cached_en = cache.Find(cref.jp_text);
-                const std::string_view ctx_body =
-                    (cached_en != nullptr)
-                        ? std::string_view(*cached_en)
-                        : std::string_view(cref.clean_jp_text);
-                prev_context.push_back(
-                    FormatPromptLine(cref.speaker, ctx_body, glossary, cache));
-            }
+                // <previous_context> strictly within this .sob script.
+                std::vector<std::string> prev_context;
+                for (std::size_t p = bounds->win_start; p > 0U && prev_context.size() < kContextWindowLines; --p) {
+                    const ScriptLine& cref = script.lines[p - 1U];
+                    if (!cref.needs_translation) {
+                        continue;
+                    }
+                    const std::string spk_tag = FormatSpeakerBracketTag(cref.speaker, glossary, cache);
+                    if (const auto* cached_en = cache.Find(cref.jp_text); cached_en != nullptr) {
+                        prev_context.push_back(FormatBilingualContextLine(
+                            spk_tag, cref.clean_jp_text, *cached_en));
+                    } else {
+                        prev_context.push_back(spk_tag + " " + EscapePromptNewlines(cref.clean_jp_text));
+                    }
+                }
+                std::reverse(prev_context.begin(), prev_context.end());
 
-            std::vector<std::string> ctx_after;
-            const std::size_t last_flat_idx = batch_flat_indices.back();
-            const std::size_t after_end =
-                std::min(flat_lines.size(), last_flat_idx + 1U + kContextAfterLines);
-            for (std::size_t c = last_flat_idx + 1U; c < after_end; ++c) {
-                const auto& cref = flat_lines[c];
-                ctx_after.push_back(
-                    FormatPromptLine(cref.speaker, cref.clean_jp_text, glossary, cache));
-            }
+                // Contiguous window [win_start..win_end]: uncached target turns + inline
+                // [READ-ONLY CONTEXT] turns for mid-window cached dialogue.
+                std::vector<WindowTurn> window;
+                std::vector<std::size_t> target_line_indices;
+                std::vector<std::string> batch_jp_keys;
+                window.reserve(bounds->win_end - bounds->win_start + 1U);
+                target_line_indices.reserve(bounds->target_count);
+                batch_jp_keys.reserve(bounds->target_count);
 
-            std::map<int, std::string> results;
-            try {
-                results = TranslateBatchWithFallback(
-                    *backend, prompt_lines, prev_context, ctx_after);
-            } catch (const ZeroThoughtError& err) {
+                for (std::size_t w = bounds->win_start; w <= bounds->win_end; ++w) {
+                    const ScriptLine& lref = script.lines[w];
+                    if (!lref.needs_translation) {
+                        continue;
+                    }
+                    WindowTurn turn;
+                    turn.speaker_tag = FormatSpeakerBracketTag(lref.speaker, glossary, cache);
+                    turn.clean_jp = EscapePromptNewlines(lref.clean_jp_text);
+                    turn.prompt_line = turn.speaker_tag + " " + turn.clean_jp;
+                    if (const auto* cached_en = cache.Find(lref.jp_text); cached_en != nullptr) {
+                        turn.is_target = false;
+                        turn.resolved_en = *cached_en;
+                    } else {
+                        turn.is_target = true;
+                        target_line_indices.push_back(w);
+                        batch_jp_keys.push_back(lref.jp_text);
+                    }
+                    window.push_back(std::move(turn));
+                }
+
+                // <context_after> strictly within this .sob script.
+                std::vector<std::string> ctx_after;
+                for (std::size_t a = bounds->win_end + 1U;
+                     a < script.lines.size() && ctx_after.size() < kContextAfterLines;
+                     ++a) {
+                    const ScriptLine& aref = script.lines[a];
+                    if (!aref.needs_translation) {
+                        continue;
+                    }
+                    ctx_after.push_back(
+                        FormatPromptLine(aref.speaker, aref.clean_jp_text, glossary, cache));
+                }
+
+                std::map<int, std::string> results;
+                try {
+                    results = TranslateWindowTwoTrack(*backend, window, prev_context, ctx_after);
+                } catch (const ZeroThoughtError& err) {
+                    SaveCache(options.cache_file, cache);
+                    std::cerr << "Error: Zero-thought circuit breaker tripped: " << err.what() << "\n";
+                    return kExitError;
+                } catch (const RateLimitError& err) {
+                    if (batches_executed > 0U) {
+                        SaveCache(options.cache_file, cache);
+                    }
+                    std::cerr << "Error: Rate limit retries exhausted: " << err.what() << "\n";
+                    return kExitError;
+                } catch (const ApiError& err) {
+                    if (batches_executed > 0U) {
+                        SaveCache(options.cache_file, cache);
+                    }
+                    std::cerr << "Error: API request failed: " << err.what() << "\n";
+                    return kExitError;
+                }
+
+                std::size_t applied_in_batch = 0U;
+                for (std::size_t idx = 0U; idx < target_line_indices.size(); ++idx) {
+                    const ScriptLine& ref = script.lines[target_line_indices[idx]];
+                    if (ApplyLineResult(
+                            ref.jp_text, results, static_cast<int>(idx + 1U), cache)) {
+                        ++applied_in_batch;
+                    }
+                }
+
+                ++batches_executed;
+                const std::size_t display_total = std::max(total_batches, batches_executed);
                 SaveCache(options.cache_file, cache);
-                std::cerr << "Error: Zero-thought circuit breaker tripped: " << err.what() << "\n";
-                return kExitError;
-            } catch (const RateLimitError& err) {
-                if (batches_executed > 0U) {
-                    SaveCache(options.cache_file, cache);
-                }
-                std::cerr << "Error: Rate limit retries exhausted: " << err.what() << "\n";
-                return kExitError;
-            } catch (const ApiError& err) {
-                if (batches_executed > 0U) {
-                    SaveCache(options.cache_file, cache);
-                }
-                std::cerr << "Error: API request failed: " << err.what() << "\n";
-                return kExitError;
+                WriteLastBatchLog(options.last_batch_log_file,
+                                  static_cast<int>(batches_executed),
+                                  static_cast<int>(display_total),
+                                  batch_jp_keys,
+                                  cache);
+
+                std::cout << "[" << script.script_name << " | Batch " << batches_executed
+                          << "/" << display_total << "] Applied " << applied_in_batch
+                          << "/" << target_line_indices.size()
+                          << " lines | Cache total: " << cache.Size() << "\n";
+
+                cursor = bounds->win_end + 1U;
             }
-
-            std::size_t applied_in_batch = 0;
-            for (std::size_t idx = 0; idx < batch_flat_indices.size(); ++idx) {
-                const auto& ref = flat_lines[batch_flat_indices[idx]];
-                if (ApplyLineResult(
-                        ref.jp_text, results, static_cast<int>(idx + 1U), cache)) {
-                    ++applied_in_batch;
-                }
-            }
-
-            ++batches_executed;
-            SaveCache(options.cache_file, cache);
-            WriteLastBatchLog(options.last_batch_log_file,
-                              static_cast<int>(batches_executed),
-                              static_cast<int>(total_batches),
-                              batch_jp_keys,
-                              cache);
-            WriteTranslatedTextFile(options.translated_file, extracted_val, cache, glossary);
-
-            std::cout << "[Batch " << batches_executed << "/" << total_batches
-                      << "] Applied " << applied_in_batch << "/" << batch_flat_indices.size()
-                      << " lines | Cache total: " << cache.Size() << "\n";
         }
 
-        if (batches_executed == 0) {
+        if (batches_executed == 0U) {
             SaveCache(options.cache_file, cache);
-            WriteTranslatedTextFile(options.translated_file, extracted_val, cache, glossary);
         }
+        // Write translated_text.json once after batch loop completion to avoid O(B*N) I/O amplification.
+        WriteTranslatedTextFile(options.translated_file, extracted_val, cache, glossary);
 
         if (!options.tsv_file.empty()) {
             const int tsv_rc = build_tsv::RunBuild(

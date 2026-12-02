@@ -4,6 +4,7 @@
 #include "translate/gemini_client.h"
 
 #include "common/util.h"
+#include "vn/llm/batch_text_codec.h"
 #include "vn/llm/gemini_wire_codec.h"
 #include "vn/llm/llm_client.h"
 #include "vn/llm/llm_types.h"
@@ -18,6 +19,7 @@
 #include <cwchar>
 #include <exception>
 #include <filesystem>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -31,114 +33,12 @@ namespace bj = boost::json;
 namespace fs = std::filesystem;
 
 constexpr std::size_t kBinarySplitDivisor = 2U;
-constexpr std::size_t kMaxSubBatchDepth = 2U;
 constexpr int kNoActiveLineNumber = -1;
-constexpr int kLineNumberCaptureGroup = 1;
-constexpr int kLineBodyCaptureGroup = 2;
-
 constexpr std::uint8_t kUtf8AsciiLimit = 0x80U;
-constexpr std::uint8_t kUtf8TwoByteMask = 0xE0U;
-constexpr std::uint8_t kUtf8TwoByteLead = 0xC0U;
-constexpr std::uint8_t kUtf8ThreeByteMask = 0xF0U;
-constexpr std::uint8_t kUtf8ThreeByteLead = 0xE0U;
-constexpr std::uint8_t kUtf8FourByteMask = 0xF8U;
-constexpr std::uint8_t kUtf8FourByteLead = 0xF0U;
-constexpr std::uint8_t kUtf8ContMask = 0xC0U;
-constexpr std::uint8_t kUtf8ContValue = 0x80U;
-constexpr std::uint8_t kUtf8TwoBytePayloadMask = 0x1FU;
-constexpr std::uint8_t kUtf8ThreeBytePayloadMask = 0x0FU;
-constexpr std::uint8_t kUtf8FourBytePayloadMask = 0x07U;
-constexpr std::uint8_t kUtf8ContPayloadMask = 0x3FU;
-constexpr unsigned int kUtf8ContShift = 6U;
-constexpr unsigned int kUtf8DoubleContShift = 12U;
-constexpr unsigned int kUtf8TripleContShift = 18U;
-constexpr char32_t kMinTwoByteCp = 0x80U;
-constexpr char32_t kMinThreeByteCp = 0x800U;
-constexpr char32_t kMinFourByteCp = 0x10000U;
-constexpr char32_t kMaxUnicodeCp = 0x10FFFFU;
-constexpr char32_t kSurrogateMin = 0xD800U;
-constexpr char32_t kSurrogateMax = 0xDFFFU;
-constexpr std::size_t kTwoByteSeqLen = 2U;
-constexpr std::size_t kThreeByteSeqLen = 3U;
-constexpr std::size_t kFourByteSeqLen = 4U;
 
-bool IsUtf8ContinuationByte(std::uint8_t byte_val) noexcept {
-    return (byte_val & kUtf8ContMask) == kUtf8ContValue;
-}
-
-bool TryDecodeStrictUtf8Codepoint(std::string_view text,
-                                  std::size_t& idx,
-                                  char32_t& cp_out) noexcept {
-    const auto b0 = static_cast<std::uint8_t>(text[idx]);
-    if (b0 < kUtf8AsciiLimit) {
-        cp_out = b0;
-        ++idx;
-        return true;
-    }
-    if ((b0 & kUtf8TwoByteMask) == kUtf8TwoByteLead) {
-        if (idx + kTwoByteSeqLen > text.size()) {
-            return false;
-        }
-        const auto b1 = static_cast<std::uint8_t>(text[idx + 1U]);
-        if (!IsUtf8ContinuationByte(b1)) {
-            return false;
-        }
-        const char32_t cp =
-            (static_cast<char32_t>(b0 & kUtf8TwoBytePayloadMask) << kUtf8ContShift) |
-            static_cast<char32_t>(b1 & kUtf8ContPayloadMask);
-        if (cp < kMinTwoByteCp) {
-            return false;
-        }
-        cp_out = cp;
-        idx += kTwoByteSeqLen;
-        return true;
-    }
-    if ((b0 & kUtf8ThreeByteMask) == kUtf8ThreeByteLead) {
-        if (idx + kThreeByteSeqLen > text.size()) {
-            return false;
-        }
-        const auto b1 = static_cast<std::uint8_t>(text[idx + 1U]);
-        const auto b2 = static_cast<std::uint8_t>(text[idx + 2U]);
-        if (!IsUtf8ContinuationByte(b1) || !IsUtf8ContinuationByte(b2)) {
-            return false;
-        }
-        const char32_t cp =
-            (static_cast<char32_t>(b0 & kUtf8ThreeBytePayloadMask) << kUtf8DoubleContShift) |
-            (static_cast<char32_t>(b1 & kUtf8ContPayloadMask) << kUtf8ContShift) |
-            static_cast<char32_t>(b2 & kUtf8ContPayloadMask);
-        if (cp < kMinThreeByteCp || (cp >= kSurrogateMin && cp <= kSurrogateMax)) {
-            return false;
-        }
-        cp_out = cp;
-        idx += kThreeByteSeqLen;
-        return true;
-    }
-    if ((b0 & kUtf8FourByteMask) == kUtf8FourByteLead) {
-        if (idx + kFourByteSeqLen > text.size()) {
-            return false;
-        }
-        const auto b1 = static_cast<std::uint8_t>(text[idx + 1U]);
-        const auto b2 = static_cast<std::uint8_t>(text[idx + 2U]);
-        const auto b3 = static_cast<std::uint8_t>(text[idx + 3U]);
-        if (!IsUtf8ContinuationByte(b1) ||
-            !IsUtf8ContinuationByte(b2) ||
-            !IsUtf8ContinuationByte(b3)) {
-            return false;
-        }
-        const char32_t cp =
-            (static_cast<char32_t>(b0 & kUtf8FourBytePayloadMask) << kUtf8TripleContShift) |
-            (static_cast<char32_t>(b1 & kUtf8ContPayloadMask) << kUtf8DoubleContShift) |
-            (static_cast<char32_t>(b2 & kUtf8ContPayloadMask) << kUtf8ContShift) |
-            static_cast<char32_t>(b3 & kUtf8ContPayloadMask);
-        if (cp < kMinFourByteCp || cp > kMaxUnicodeCp) {
-            return false;
-        }
-        cp_out = cp;
-        idx += kFourByteSeqLen;
-        return true;
-    }
-    return false;
-}
+constexpr std::string_view kFullwidthLeftBracketUtf8 = "\xEF\xBC\xBB";
+constexpr std::string_view kReadOnlyContextMarker = "   [READ-ONLY CONTEXT] ";
+constexpr std::string_view kNoNonThoughtTextFragment = "no non-thought text output";
 
 std::string ReadKeyFromSettingsJson(const fs::path& settings_path) {
     std::error_code ec;
@@ -175,37 +75,20 @@ std::string ReadKeyFromSettingsJson(const fs::path& settings_path) {
     return {};
 }
 
-std::map<int, std::string> SubBatchTranslateRecursive(
-    ITranslationBackend& backend,
-    const std::vector<std::string>& prompt_lines,
-    std::size_t depth) {
-    std::map<int, std::string> combined;
-    if (prompt_lines.empty()) {
-        return combined;
+bool IsKnownEnglishSpeakerLabel(std::string_view label) {
+    if (label == "NARRATION") {
+        return true;
     }
-
-    const std::size_t chunk_size =
-        (prompt_lines.size() > kFallbackSubBatchSize)
-            ? kFallbackSubBatchSize
-            : std::max<std::size_t>(1U, prompt_lines.size() / kBinarySplitDivisor);
-
-    for (std::size_t start = 0; start < prompt_lines.size(); start += chunk_size) {
-        const std::size_t end = std::min(prompt_lines.size(), start + chunk_size);
-        const std::vector<std::string> sub_lines(
-            prompt_lines.begin() + static_cast<std::ptrdiff_t>(start),
-            prompt_lines.begin() + static_cast<std::ptrdiff_t>(end));
-
-        auto sub_res = backend.TranslateBatch(sub_lines, {}, {}, true);
-        if (sub_res.empty() && sub_lines.size() > 1U && depth < kMaxSubBatchDepth) {
-            sub_res = SubBatchTranslateRecursive(backend, sub_lines, depth + 1U);
+    static const std::set<std::string> kKnownLabels = [] {
+        Glossary defaults;
+        std::set<std::string> out;
+        for (const auto& [jp, en] : defaults.OrderedSpeakerTranslations()) {
+            (void)jp;
+            out.insert(en);
         }
-        for (const auto& [sub_idx, text] : sub_res) {
-            if (sub_idx >= 1 && static_cast<std::size_t>(sub_idx) <= sub_lines.size()) {
-                combined[static_cast<int>(start) + sub_idx] = text;
-            }
-        }
-    }
-    return combined;
+        return out;
+    }();
+    return kKnownLabels.find(std::string(label)) != kKnownLabels.end();
 }
 
 std::string ExtractSystemInstructionText(const bj::object& in_obj) {
@@ -383,6 +266,15 @@ void AccumulateUsage(GeminiUsage& total, const GeminiUsage& delta) noexcept {
     total.total_tokens += delta.total_tokens;
 }
 
+std::int64_t SelectBatchMaxOutputTokens(std::string_view thinking_level,
+                                        std::size_t line_count) noexcept {
+    if (thinking_level == "MEDIUM" || thinking_level == "HIGH" ||
+        thinking_level == "medium" || thinking_level == "high") {
+        return vn::llm::kMaxOutputTokensCeiling;
+    }
+    return vn::llm::compute_batch_max_output_tokens(line_count);
+}
+
 class CallbackRawHttpTransport final : public vn::llm::IRawHttpTransport {
 public:
     explicit CallbackRawHttpTransport(HttpTransportFn fn)
@@ -403,9 +295,61 @@ private:
     HttpTransportFn fn_;
 };
 
+struct ParsedPromptSpeakerLine {
+    std::string speaker_tag;
+    std::string clean_jp;
+};
+
+ParsedPromptSpeakerLine SplitPromptSpeakerLine(std::string_view prompt_line) {
+    if (!prompt_line.empty() && prompt_line.front() == '[') {
+        const std::size_t close = prompt_line.find(']');
+        if (close != std::string_view::npos) {
+            std::size_t text_start = close + 1U;
+            while (text_start < prompt_line.size() && prompt_line[text_start] == ' ') {
+                ++text_start;
+            }
+            return ParsedPromptSpeakerLine{
+                std::string(prompt_line.substr(0U, close + 1U)),
+                std::string(prompt_line.substr(text_start)),
+            };
+        }
+    }
+    return ParsedPromptSpeakerLine{"[NARRATION]", std::string(prompt_line)};
+}
+
 }  // namespace
 
 ITranslationBackend::~ITranslationBackend() = default;
+
+BatchSliceOutcome ITranslationBackend::ExecuteSlice(const BatchSliceRequest& request) {
+    auto res = TranslateBatch(
+        request.prompt_lines,
+        request.previous_context,
+        request.context_after,
+        request.use_neutral_prompt);
+
+    if (WasLastBatchZeroThoughtRefused()) {
+        return BatchSliceOutcome{BatchStopKind::ZeroThoughtRefused, {}, "STOP"};
+    }
+    if (WasLastBatchContentBlocked()) {
+        return BatchSliceOutcome{BatchStopKind::ContentBlocked, {}, "PROHIBITED_CONTENT"};
+    }
+
+    if (res.size() == request.prompt_lines.size()) {
+        bool all_contiguous = true;
+        for (std::size_t i = 0U; i < request.prompt_lines.size(); ++i) {
+            const auto it = res.find(static_cast<int>(i + 1U));
+            if (it == res.end() || TrimUnicode(it->second).empty()) {
+                all_contiguous = false;
+                break;
+            }
+        }
+        if (all_contiguous) {
+            return BatchSliceOutcome{BatchStopKind::Completed, std::move(res), "STOP"};
+        }
+    }
+    return BatchSliceOutcome{BatchStopKind::UnusableUnblocked, {}, "STOP"};
+}
 
 std::string LoadGeminiApiKey(const std::string& project_dir) {
     if (std::string resolved = vn::llm::resolve_gemini_api_key(); !resolved.empty()) {
@@ -442,197 +386,43 @@ std::string SanitizeAscii(std::string_view text) {
     while (idx < text.size()) {
         const std::size_t start = idx;
         char32_t cp = 0;
-        if (!TryDecodeStrictUtf8Codepoint(text, idx, cp)) {
+        if (!vn::llm::try_decode_utf8_codepoint(text, idx, cp)) {
             s.push_back(text[idx]);
             ++idx;
             continue;
         }
+        if (cp < kUtf8AsciiLimit) {
+            s.push_back(static_cast<char>(cp));
+            continue;
+        }
+        if (vn::llm::append_folded_latin_diacritic(cp, s) ||
+            vn::llm::append_folded_common_typography(cp, s)) {
+            continue;
+        }
         switch (cp) {
-        case U'\u2018':
-        case U'\u2019':
-        case U'\u201A':
-        case U'\u201B':
-        case U'\u2032':
         case U'\u300E':
         case U'\u300F':
-        case U'\uFF07':
             s.push_back('\'');
             break;
-        case U'\u00AB':
-        case U'\u00BB':
-        case U'\u201C':
-        case U'\u201D':
-        case U'\u201E':
-        case U'\u201F':
-        case U'\u2033':
         case U'\u226A':
         case U'\u226B':
         case U'\u300C':
         case U'\u300D':
-        case U'\uFF02':
             s.push_back('"');
-            break;
-        case U'\u2013':
-        case U'\u2014':
-        case U'\u2015':
-        case U'\u2500':
-            s += "--";
-            break;
-        case U'\u2010':
-        case U'\u2011':
-        case U'\u2012':
-        case U'\u2212':
-            s.push_back('-');
             break;
         case U'\u2022':
         case U'\u2023':
         case U'\u2219':
             s.push_back('*');
             break;
-        case U'\u2026':
-        case U'\u22EF':
-            s += "...";
+        case U'\u2025':
+            s += "..";
             break;
-        case U'\u00A0':
-        case U'\u2000':
-        case U'\u2001':
-        case U'\u2002':
-        case U'\u2003':
-        case U'\u2004':
-        case U'\u2005':
-        case U'\u2006':
-        case U'\u2007':
-        case U'\u2008':
-        case U'\u2009':
-        case U'\u200A':
-        case U'\u202F':
-        case U'\u205F':
-        case U'\u3000':
-            s.push_back(' ');
+        case U'\u2103':
+            s += " C";
             break;
-        case U'\u301C':
-        case U'\uFF5E':
-            s.push_back('~');
-            break;
-        case U'\u00AD':
-        case U'\u200B':
-        case U'\u200C':
-        case U'\u200D':
-        case U'\u2060':
-        case U'\uFEFF':
-            break;
-        case U'\u00C0':
-        case U'\u00C1':
-        case U'\u00C2':
-        case U'\u00C3':
-        case U'\u00C4':
-        case U'\u00C5':
-        case U'\u0100':
-            s.push_back('A');
-            break;
-        case U'\u00C6':
-            s += "AE";
-            break;
-        case U'\u00C7':
-            s.push_back('C');
-            break;
-        case U'\u00C8':
-        case U'\u00C9':
-        case U'\u00CA':
-        case U'\u00CB':
-        case U'\u0112':
-            s.push_back('E');
-            break;
-        case U'\u00CC':
-        case U'\u00CD':
-        case U'\u00CE':
-        case U'\u00CF':
-        case U'\u012A':
-            s.push_back('I');
-            break;
-        case U'\u00D1':
-            s.push_back('N');
-            break;
-        case U'\u00D2':
-        case U'\u00D3':
-        case U'\u00D4':
-        case U'\u00D5':
-        case U'\u00D6':
-        case U'\u00D8':
-        case U'\u014C':
-            s.push_back('O');
-            break;
-        case U'\u0152':
-            s += "OE";
-            break;
-        case U'\u00D9':
-        case U'\u00DA':
-        case U'\u00DB':
-        case U'\u00DC':
-        case U'\u016A':
-            s.push_back('U');
-            break;
-        case U'\u00DD':
-        case U'\u0178':
-            s.push_back('Y');
-            break;
-        case U'\u00DF':
-            s += "ss";
-            break;
-        case U'\u00E0':
-        case U'\u00E1':
-        case U'\u00E2':
-        case U'\u00E3':
-        case U'\u00E4':
-        case U'\u00E5':
-        case U'\u0101':
-            s.push_back('a');
-            break;
-        case U'\u00E6':
-            s += "ae";
-            break;
-        case U'\u00E7':
-            s.push_back('c');
-            break;
-        case U'\u00E8':
-        case U'\u00E9':
-        case U'\u00EA':
-        case U'\u00EB':
-        case U'\u0113':
-            s.push_back('e');
-            break;
-        case U'\u00EC':
-        case U'\u00ED':
-        case U'\u00EE':
-        case U'\u00EF':
-        case U'\u012B':
-            s.push_back('i');
-            break;
-        case U'\u00F1':
-            s.push_back('n');
-            break;
-        case U'\u00F2':
-        case U'\u00F3':
-        case U'\u00F4':
-        case U'\u00F5':
-        case U'\u00F6':
-        case U'\u00F8':
-        case U'\u014D':
-            s.push_back('o');
-            break;
-        case U'\u0153':
-            s += "oe";
-            break;
-        case U'\u00F9':
-        case U'\u00FA':
-        case U'\u00FB':
-        case U'\u00FC':
-        case U'\u016B':
-            s.push_back('u');
-            break;
-        case U'\u00FD':
-        case U'\u00FF':
-            s.push_back('y');
+        case U'\u2109':
+            s += " F";
             break;
         default:
             s.append(text, start, idx - start);
@@ -649,16 +439,68 @@ std::string SanitizeAscii(std::string_view text) {
     return s;
 }
 
-std::string StripSpeakerTags(std::string_view text) {
+std::string StripSpeakerTags(std::string_view text, std::string_view source_jp) {
+    std::string trimmed = TrimUnicode(text);
+    const std::string trimmed_jp = TrimUnicode(source_jp);
+    const bool jp_starts_with_bracket =
+        !trimmed_jp.empty() &&
+        (trimmed_jp.front() == '[' ||
+         trimmed_jp.rfind(kFullwidthLeftBracketUtf8, 0) == 0);
+
+    if (jp_starts_with_bracket) {
+        while (!trimmed.empty() && trimmed.front() == '[') {
+            const std::size_t close = trimmed.find(']');
+            if (close == std::string::npos) {
+                break;
+            }
+            const std::string_view label =
+                std::string_view(trimmed).substr(1U, close - 1U);
+            if (!IsKnownEnglishSpeakerLabel(label)) {
+                break;
+            }
+            trimmed = TrimUnicode(std::string_view(trimmed).substr(close + 1U));
+        }
+        return TrimUnicode(SanitizeAscii(trimmed));
+    }
+
     static const boost::regex kSpeakerTagRe(
         R"re(^(?:\[(?:NARRATION|[A-Za-z0-9\s()'"?&$.,!_/-]+)\]\s*)+)re");
-    const std::string raw(text);
-    return TrimUnicode(SanitizeAscii(boost::regex_replace(raw, kSpeakerTagRe, "")));
+    return TrimUnicode(SanitizeAscii(boost::regex_replace(trimmed, kSpeakerTagRe, "")));
 }
 
-std::string BuildUserPrompt(const std::vector<std::string>& batch_lines,
-                            const std::vector<std::string>& previous_context,
-                            const std::vector<std::string>& context_after) {
+std::string EscapePromptNewlines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0U; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            if (i + 1U < text.size() && text[i + 1U] == '\n') {
+                ++i;
+            }
+            out += "\\n";
+            continue;
+        }
+        if (text[i] == '\n') {
+            out += "\\n";
+            continue;
+        }
+        out.push_back(text[i]);
+    }
+    return out;
+}
+
+std::string FormatBilingualContextLine(std::string_view speaker_tag,
+                                       std::string_view clean_jp,
+                                       std::string_view clean_en) {
+    const std::string tag = speaker_tag.empty() ? "[NARRATION]" : std::string(speaker_tag);
+    return tag + " JP: " + EscapePromptNewlines(clean_jp) +
+           " | EN: " + EscapePromptNewlines(clean_en);
+}
+
+std::string BuildUserPromptWithInlineContext(
+    const std::vector<std::string>& batch_lines,
+    const std::vector<InlineContextLine>& inline_context,
+    const std::vector<std::string>& previous_context,
+    const std::vector<std::string>& context_after) {
     std::string user_prompt;
     if (!previous_context.empty()) {
         user_prompt += "<previous_context>\n";
@@ -673,15 +515,27 @@ std::string BuildUserPrompt(const std::vector<std::string>& batch_lines,
     }
 
     user_prompt += "<lines_to_translate>\n";
-    for (std::size_t i = 0; i < batch_lines.size(); ++i) {
+    std::size_t inline_cursor = 0U;
+    for (std::size_t i = 0U; i < batch_lines.size(); ++i) {
+        while (inline_cursor < inline_context.size() &&
+               inline_context[inline_cursor].before_target_index <= i) {
+            user_prompt += std::string(kReadOnlyContextMarker) +
+                           inline_context[inline_cursor].formatted_line + "\n";
+            ++inline_cursor;
+        }
         user_prompt += std::to_string(i + 1U) + ". " + batch_lines[i] + "\n";
+    }
+    while (inline_cursor < inline_context.size()) {
+        user_prompt += std::string(kReadOnlyContextMarker) +
+                       inline_context[inline_cursor].formatted_line + "\n";
+        ++inline_cursor;
     }
     user_prompt += "</lines_to_translate>\n\n";
 
     if (!context_after.empty()) {
         user_prompt += "<context_after>\n";
         const std::size_t take = std::min(context_after.size(), kContextAfterLines);
-        for (std::size_t i = 0; i < take; ++i) {
+        for (std::size_t i = 0U; i < take; ++i) {
             user_prompt += context_after[i] + "\n";
         }
         user_prompt += "</context_after>\n\n";
@@ -689,17 +543,40 @@ std::string BuildUserPrompt(const std::vector<std::string>& batch_lines,
 
     user_prompt +=
         "Translate the " + std::to_string(batch_lines.size()) +
-        " lines inside <lines_to_translate> to English. "
-        "Use <previous_context> (if present) for scene continuity, and "
-        "<context_after> (if present) for lookahead context, but do NOT translate them. "
+        " numbered lines inside <lines_to_translate> to English. ";
+    if (!inline_context.empty()) {
+        user_prompt +=
+            "Lines marked [READ-ONLY CONTEXT] are already translated for continuity -- "
+            "do NOT translate or renumber them. ";
+    }
+    if (!previous_context.empty() && !context_after.empty()) {
+        user_prompt +=
+            "Use <previous_context> for scene continuity and "
+            "<context_after> for lookahead context, but do NOT translate them. ";
+    } else if (!previous_context.empty()) {
+        user_prompt +=
+            "Use <previous_context> for scene continuity, but do NOT translate it. ";
+    } else if (!context_after.empty()) {
+        user_prompt +=
+            "Use <context_after> for lookahead context, but do NOT translate it. ";
+    }
+    user_prompt +=
         "Never include [Speaker] tags in your output. "
         "Output EXACTLY " + std::to_string(batch_lines.size()) +
-        " numbered translations, one per line.";
+        " numbered translations (1.." + std::to_string(batch_lines.size()) +
+        "), one per line.";
     return user_prompt;
 }
 
+std::string BuildUserPrompt(const std::vector<std::string>& batch_lines,
+                            const std::vector<std::string>& previous_context,
+                            const std::vector<std::string>& context_after) {
+    return BuildUserPromptWithInlineContext(batch_lines, {}, previous_context, context_after);
+}
+
 std::map<int, std::string> ParseNumberedResponse(std::string_view response_text) {
-    static const boost::regex kNumberedLineRe(R"(^(\d+)[.\):\s]+\s*(.*))");
+    const std::string_view unwrapped =
+        vn::llm::unwrap_markdown_code_fence(response_text);
     std::map<int, std::string> translations;
     int current_num = kNoActiveLineNumber;
     std::vector<std::string> current_parts;
@@ -709,16 +586,87 @@ std::map<int, std::string> ParseNumberedResponse(std::string_view response_text)
             return;
         }
         std::string joined;
-        for (std::size_t i = 0; i < current_parts.size(); ++i) {
+        for (std::size_t i = 0U; i < current_parts.size(); ++i) {
             if (i > 0U) {
                 joined += ' ';
             }
             joined += current_parts[i];
         }
-        translations[current_num] = StripSpeakerTags(TrimUnicode(joined));
+        const std::string cleaned = StripSpeakerTags(TrimUnicode(joined));
+        if (!cleaned.empty()) {
+            translations[current_num] = cleaned;
+        }
     };
 
-    std::size_t pos = 0;
+    std::size_t pos = 0U;
+    while (pos <= unwrapped.size()) {
+        const std::size_t nl = unwrapped.find('\n', pos);
+        const std::string_view slice =
+            (nl == std::string_view::npos) ? unwrapped.substr(pos)
+                                           : unwrapped.substr(pos, nl - pos);
+        pos = (nl == std::string_view::npos) ? unwrapped.size() + 1U : nl + 1U;
+
+        const std::string line = TrimUnicode(slice);
+        if (line.empty()) {
+            continue;
+        }
+        const vn::llm::ParsedNumberedOpener hdr =
+            vn::llm::parse_numbered_line_opener(line);
+        if (hdr.kind == vn::llm::NumberedOpenerKind::ValidItem ||
+            hdr.kind == vn::llm::NumberedOpenerKind::BareOpenerOnly) {
+            flush_current();
+            current_num = hdr.number;
+            const std::string clean_part = StripSpeakerTags(TrimUnicode(hdr.body));
+            current_parts.clear();
+            if (!clean_part.empty()) {
+                current_parts.push_back(clean_part);
+            }
+            continue;
+        }
+        if (hdr.kind == vn::llm::NumberedOpenerKind::Continuation &&
+            current_num >= 0) {
+            current_parts.push_back(line);
+        }
+    }
+    flush_current();
+    return translations;
+}
+
+StrictParsedBatch ParseNumberedResponseStrict(std::string_view response_text,
+                                              int expected) {
+    StrictParsedBatch result;
+    if (expected <= 0) {
+        return result;
+    }
+
+    int active_num = kNoActiveLineNumber;
+    std::vector<std::string> active_parts;
+    std::set<int> poisoned_indices;
+
+    auto flush_active = [&]() {
+        if (active_num < 1) {
+            active_parts.clear();
+            return;
+        }
+        std::string joined;
+        for (std::size_t i = 0U; i < active_parts.size(); ++i) {
+            if (i > 0U) {
+                joined += ' ';
+            }
+            joined += active_parts[i];
+        }
+        const std::string cleaned = StripSpeakerTags(TrimUnicode(joined));
+        if (cleaned.empty()) {
+            ++result.rejected;
+        } else {
+            result.entries[active_num] = cleaned;
+            result.final_tail = cleaned;
+        }
+        active_num = kNoActiveLineNumber;
+        active_parts.clear();
+    };
+
+    std::size_t pos = 0U;
     while (pos <= response_text.size()) {
         const std::size_t nl = response_text.find('\n', pos);
         const std::string_view slice =
@@ -731,24 +679,294 @@ std::map<int, std::string> ParseNumberedResponse(std::string_view response_text)
         if (line.empty()) {
             continue;
         }
-        boost::smatch match;
-        if (boost::regex_match(line, match, kNumberedLineRe)) {
-            flush_current();
-            current_num = std::stoi(match[kLineNumberCaptureGroup].str());
-            const std::string clean_part =
-                StripSpeakerTags(TrimUnicode(match[kLineBodyCaptureGroup].str()));
-            current_parts.clear();
+
+        const vn::llm::ParsedNumberedOpener hdr =
+            vn::llm::parse_numbered_line_opener(line);
+        if (hdr.kind == vn::llm::NumberedOpenerKind::MalformedOpener) {
+            flush_active();
+            ++result.rejected;
+            continue;
+        }
+        if (hdr.kind == vn::llm::NumberedOpenerKind::ValidItem ||
+            hdr.kind == vn::llm::NumberedOpenerKind::BareOpenerOnly) {
+            flush_active();
+            if (hdr.number < 1 || hdr.number > expected) {
+                ++result.rejected;
+                continue;
+            }
+            if (poisoned_indices.find(hdr.number) != poisoned_indices.end() ||
+                result.entries.find(hdr.number) != result.entries.end()) {
+                result.entries.erase(hdr.number);
+                poisoned_indices.insert(hdr.number);
+                ++result.rejected;
+                continue;
+            }
+            active_num = hdr.number;
+            const std::string clean_part = StripSpeakerTags(TrimUnicode(hdr.body));
             if (!clean_part.empty()) {
-                current_parts.push_back(clean_part);
+                active_parts.push_back(clean_part);
             }
             continue;
         }
-        if (current_num >= 0) {
-            current_parts.push_back(line);
+
+        if (active_num >= 1) {
+            active_parts.push_back(line);
+        } else {
+            ++result.rejected;
         }
     }
-    flush_current();
-    return translations;
+    flush_active();
+    return result;
+}
+
+BatchSliceOutcome ExtractUsableBatchTranslations(std::string_view response_text,
+                                                 std::string_view finish_reason,
+                                                 std::size_t requested) {
+    BatchSliceOutcome outcome;
+    outcome.finish_reason = std::string(finish_reason);
+    if (requested == 0U) {
+        outcome.kind = BatchStopKind::Completed;
+        return outcome;
+    }
+
+    const bool is_max_tokens = (finish_reason == "MAX_TOKENS");
+    const std::string_view unwrapped =
+        vn::llm::unwrap_markdown_code_fence(response_text);
+    StrictParsedBatch strict =
+        ParseNumberedResponseStrict(unwrapped, static_cast<int>(requested));
+
+    if (!is_max_tokens) {
+        if (strict.rejected == 0 && strict.entries.size() == requested) {
+            bool contiguous = true;
+            for (std::size_t i = 1U; i <= requested; ++i) {
+                if (strict.entries.find(static_cast<int>(i)) == strict.entries.end()) {
+                    contiguous = false;
+                    break;
+                }
+            }
+            if (contiguous) {
+                outcome.kind = BatchStopKind::Completed;
+                outcome.translations = std::move(strict.entries);
+                return outcome;
+            }
+        }
+        outcome.kind = BatchStopKind::UnusableUnblocked;
+        return outcome;
+    }
+
+    // MAX_TOKENS truncation: salvage strictly contiguous 1..(M-1) completed
+    // prefix, dropping the final in-flight line M that may have cut off mid-sentence.
+    int contiguous_count = 0;
+    while (contiguous_count < static_cast<int>(requested) &&
+           strict.entries.find(contiguous_count + 1) != strict.entries.end()) {
+        ++contiguous_count;
+    }
+
+    const int salvage_count = (contiguous_count >= 2) ? (contiguous_count - 1) : 0;
+    for (int idx = 1; idx <= salvage_count; ++idx) {
+        outcome.translations[idx] = std::move(strict.entries[idx]);
+    }
+    outcome.kind = BatchStopKind::MaxTokensPartial;
+    return outcome;
+}
+
+std::map<int, std::string> TranslateWindowTwoTrack(
+    ITranslationBackend& backend,
+    std::vector<WindowTurn>& window,
+    const std::vector<std::string>& previous_context,
+    const std::vector<std::string>& context_after) {
+    std::vector<std::size_t> target_positions;
+    target_positions.reserve(window.size());
+    for (std::size_t i = 0U; i < window.size(); ++i) {
+        if (window[i].is_target) {
+            target_positions.push_back(i);
+        }
+    }
+    if (target_positions.empty()) {
+        return {};
+    }
+
+    std::map<int, std::string> combined_results;
+
+    auto build_sliding_prev = [&](std::size_t win_first) {
+        std::vector<std::string> sub_prev = previous_context;
+        for (std::size_t w = 0U; w < win_first; ++w) {
+            const WindowTurn& turn = window[w];
+            if (turn.blocked) {
+                continue;
+            }
+            if (!turn.resolved_en.empty()) {
+                sub_prev.push_back(FormatBilingualContextLine(
+                    turn.speaker_tag, turn.clean_jp, turn.resolved_en));
+            } else if (!turn.prompt_line.empty()) {
+                sub_prev.push_back(turn.prompt_line);
+            }
+        }
+        if (sub_prev.size() > kContextWindowLines) {
+            sub_prev.erase(
+                sub_prev.begin(),
+                sub_prev.begin() +
+                    static_cast<std::ptrdiff_t>(sub_prev.size() - kContextWindowLines));
+        }
+        return sub_prev;
+    };
+
+    auto build_sliding_after = [&](std::size_t win_last) {
+        std::vector<std::string> sub_after;
+        sub_after.reserve(kContextAfterLines);
+        for (std::size_t w = win_last + 1U;
+             w < window.size() && sub_after.size() < kContextAfterLines;
+             ++w) {
+            const WindowTurn& turn = window[w];
+            if (turn.blocked || turn.prompt_line.empty()) {
+                continue;
+            }
+            sub_after.push_back(turn.prompt_line);
+        }
+        for (std::size_t i = 0U;
+             i < context_after.size() && sub_after.size() < kContextAfterLines;
+             ++i) {
+            sub_after.push_back(context_after[i]);
+        }
+        return sub_after;
+    };
+
+    auto commit_slice_entry = [&](std::size_t target_idx, const std::string& raw_en) {
+        WindowTurn& turn = window[target_positions[target_idx]];
+        const std::string cleaned = StripSpeakerTags(raw_en, turn.clean_jp);
+        if (!cleaned.empty()) {
+            turn.resolved_en = cleaned;
+            combined_results[static_cast<int>(target_idx + 1U)] = cleaned;
+        }
+    };
+
+    // Single Two-Track recursive combinator:
+    // - Track A (!ContentBlocked): keeps 100% sliding (sub_prev, sub_after) + full SYSTEM_PROMPT.
+    // - Track B (ContentBlocked): bisects WITH sliding context + SYSTEM_PROMPT down to size == 1,
+    //   stripping context ({}) + NeutralSystemPrompt ONLY on a confirmed size == 1 refused leaf.
+    std::function<void(std::size_t, std::size_t, bool, bool)> resolve_slice =
+        [&](std::size_t target_lo,
+            std::size_t target_hi,
+            bool is_top_level,
+            bool retried_single_unblocked) {
+            if (target_lo >= target_hi) {
+                return;
+            }
+            const std::size_t slice_len = target_hi - target_lo;
+            const std::size_t win_first = target_positions[target_lo];
+            const std::size_t win_last = target_positions[target_hi - 1U];
+
+            BatchSliceRequest req;
+            req.prompt_lines.reserve(slice_len);
+            req.previous_context = build_sliding_prev(win_first);
+            req.context_after = build_sliding_after(win_last);
+            req.use_neutral_prompt = false;
+            req.is_top_level = is_top_level;
+
+            std::size_t local_target = 0U;
+            for (std::size_t w = win_first; w <= win_last; ++w) {
+                const WindowTurn& turn = window[w];
+                if (turn.is_target) {
+                    req.prompt_lines.push_back(turn.prompt_line);
+                    ++local_target;
+                } else if (!turn.blocked && !turn.resolved_en.empty()) {
+                    req.inline_context.push_back(InlineContextLine{
+                        local_target,
+                        FormatBilingualContextLine(
+                            turn.speaker_tag, turn.clean_jp, turn.resolved_en),
+                    });
+                }
+            }
+
+            const BatchSliceOutcome outcome = backend.ExecuteSlice(req);
+            switch (outcome.kind) {
+            case BatchStopKind::Completed:
+                for (std::size_t k = 0U; k < slice_len; ++k) {
+                    const auto it = outcome.translations.find(static_cast<int>(k + 1U));
+                    if (it != outcome.translations.end()) {
+                        commit_slice_entry(target_lo + k, it->second);
+                    }
+                }
+                return;
+
+            case BatchStopKind::ZeroThoughtRefused:
+                return;
+
+            case BatchStopKind::MaxTokensPartial: {
+                std::size_t salvaged = 0U;
+                while (salvaged < slice_len) {
+                    const auto it = outcome.translations.find(static_cast<int>(salvaged + 1U));
+                    if (it == outcome.translations.end()) {
+                        break;
+                    }
+                    commit_slice_entry(target_lo + salvaged, it->second);
+                    ++salvaged;
+                }
+                if (salvaged > 0U) {
+                    LogInfo("    MAX_TOKENS salvaged " + std::to_string(salvaged) + "/" +
+                            std::to_string(slice_len) +
+                            " lines -- continuing suffix with full context");
+                    resolve_slice(target_lo + salvaged, target_hi, false, false);
+                    return;
+                }
+                if (slice_len > 1U) {
+                    const std::size_t mid = target_lo + slice_len / kBinarySplitDivisor;
+                    LogInfo("    MAX_TOKENS with 0 salvaged lines -- splitting " +
+                            std::to_string(slice_len) + " lines with full context");
+                    resolve_slice(target_lo, mid, false, false);
+                    resolve_slice(mid, target_hi, false, false);
+                }
+                return;
+            }
+
+            case BatchStopKind::UnusableUnblocked:
+                if (slice_len > 1U) {
+                    const std::size_t mid = target_lo + slice_len / kBinarySplitDivisor;
+                    LogInfo("    Unblocked count/parse mismatch -- splitting " +
+                            std::to_string(slice_len) +
+                            " lines into contextual sub-slices");
+                    resolve_slice(target_lo, mid, false, false);
+                    resolve_slice(mid, target_hi, false, false);
+                    return;
+                }
+                if (!retried_single_unblocked) {
+                    resolve_slice(target_lo, target_hi, false, true);
+                }
+                return;
+
+            case BatchStopKind::ContentBlocked: {
+                if (slice_len > 1U) {
+                    const std::size_t mid = target_lo + slice_len / kBinarySplitDivisor;
+                    LogInfo("    Content blocked (" + outcome.finish_reason +
+                            ") -- bisecting " + std::to_string(slice_len) +
+                            " lines with sliding context");
+                    resolve_slice(target_lo, mid, false, false);
+                    resolve_slice(mid, target_hi, false, false);
+                    return;
+                }
+
+                // Confirmed size == 1 refused leaf: clip from sibling context and
+                // attempt last-resort isolated neutral prompt (retaining SFW <name_reference>).
+                window[win_first].blocked = true;
+                LogInfo("    Isolated blocked leaf -- retrying size == 1 with neutral prompt");
+                BatchSliceRequest leaf_req;
+                leaf_req.prompt_lines = {window[win_first].prompt_line};
+                leaf_req.use_neutral_prompt = true;
+                leaf_req.is_top_level = false;
+                const BatchSliceOutcome leaf_out = backend.ExecuteSlice(leaf_req);
+                if (leaf_out.kind == BatchStopKind::Completed) {
+                    const auto it = leaf_out.translations.find(1);
+                    if (it != leaf_out.translations.end()) {
+                        commit_slice_entry(target_lo, it->second);
+                    }
+                }
+                return;
+            }
+            }
+        };
+
+    resolve_slice(0U, target_positions.size(), true, false);
+    return combined_results;
 }
 
 std::map<int, std::string> TranslateBatchWithFallback(
@@ -759,29 +977,18 @@ std::map<int, std::string> TranslateBatchWithFallback(
     if (prompt_lines.empty()) {
         return {};
     }
-
-    auto translations =
-        backend.TranslateBatch(prompt_lines, previous_context, context_after, false);
-    if (!translations.empty() || backend.WasLastBatchZeroThoughtRefused()) {
-        return translations;
+    std::vector<WindowTurn> window;
+    window.reserve(prompt_lines.size());
+    for (const std::string& pline : prompt_lines) {
+        const ParsedPromptSpeakerLine split = SplitPromptSpeakerLine(pline);
+        WindowTurn turn;
+        turn.prompt_line = pline;
+        turn.speaker_tag = split.speaker_tag;
+        turn.clean_jp = split.clean_jp;
+        turn.is_target = true;
+        window.push_back(std::move(turn));
     }
-
-    if (!previous_context.empty() || !context_after.empty()) {
-        LogInfo("    Empty response with context window -- retrying batch without context");
-        translations = backend.TranslateBatch(prompt_lines, {}, {}, false);
-        if (!translations.empty() || backend.WasLastBatchZeroThoughtRefused()) {
-            return translations;
-        }
-    }
-
-    LogInfo("    Retrying batch with neutral literary prompt...");
-    translations = backend.TranslateBatch(prompt_lines, {}, {}, true);
-    if (!translations.empty() || prompt_lines.size() <= 1U) {
-        return translations;
-    }
-
-    LogInfo("    Batch refused or empty -- splitting into sub-batches...");
-    return SubBatchTranslateRecursive(backend, prompt_lines, 0U);
+    return TranslateWindowTwoTrack(backend, window, previous_context, context_after);
 }
 
 boost::json::object BuildGenerateContentRequest(const boost::json::value& body) {
@@ -816,6 +1023,7 @@ struct GeminiClient::Impl {
     std::unique_ptr<vn::llm::ILlmClient> llm_client;
     vn::llm::ZeroThoughtCircuitBreaker thought_guard;
     bool last_batch_zero_thought_refused = false;
+    bool last_batch_content_blocked = false;
     GeminiUsage last_usage;
     GeminiUsage cumulative_usage;
 
@@ -912,39 +1120,55 @@ struct GeminiClient::Impl {
         return ConvertLlmResponseToJson(resp, nullptr);
     }
 
-    std::map<int, std::string> TranslateBatchImpl(
-        const std::vector<std::string>& prompt_lines,
-        const std::vector<std::string>& previous_context,
-        const std::vector<std::string>& context_after,
-        bool use_neutral_prompt) {
+    BatchSliceOutcome ExecuteSliceImpl(const BatchSliceRequest& request) {
         last_batch_zero_thought_refused = false;
-        const bool is_top_level = !use_neutral_prompt;
+        last_batch_content_blocked = false;
+        if (request.prompt_lines.empty()) {
+            return BatchSliceOutcome{BatchStopKind::Completed, {}, "STOP"};
+        }
+
+        const bool is_top_level = request.is_top_level && !request.use_neutral_prompt;
 
         vn::llm::LlmRequest req;
         req.model = model;
-        req.system_prompt = use_neutral_prompt
+        req.system_prompt = request.use_neutral_prompt
                                 ? glossary.NeutralSystemPrompt()
                                 : glossary.SystemPrompt();
-        req.user_prompt = BuildUserPrompt(prompt_lines, previous_context, context_after);
-        req.max_output_tokens = vn::llm::compute_batch_max_output_tokens(prompt_lines.size());
+        req.user_prompt = BuildUserPromptWithInlineContext(
+            request.prompt_lines,
+            request.inline_context,
+            request.previous_context,
+            request.context_after);
         req.thinking_level = std::string(vn::llm::kDefaultThinkingLevel);
+        req.max_output_tokens =
+            SelectBatchMaxOutputTokens(req.thinking_level, request.prompt_lines.size());
         req.enforce_min_output_floor = true;
         req.safety_block_none = true;
         req.retry_on_zero_thoughts =
             is_top_level &&
-            prompt_lines.size() >= vn::llm::kMinInitialBatchSliceForThoughtCheck;
+            request.prompt_lines.size() >= vn::llm::kMinInitialBatchSliceForThoughtCheck;
 
-        const vn::llm::LlmResponse resp =
-            ExecuteLlmRequest(req, is_top_level, prompt_lines.size());
+        vn::llm::LlmResponse resp;
+        try {
+            resp = ExecuteLlmRequest(req, is_top_level, request.prompt_lines.size());
+        } catch (const ApiError& ex) {
+            const std::string_view msg(ex.what());
+            if (msg.find(kNoNonThoughtTextFragment) != std::string_view::npos) {
+                LogInfo("    Thought budget exhausted candidate output -- splitting slice");
+                return BatchSliceOutcome{BatchStopKind::UnusableUnblocked, {}, "MAX_TOKENS"};
+            }
+            throw;
+        }
 
         if (resp.content_blocked) {
-            return {};
+            last_batch_content_blocked = true;
+            return BatchSliceOutcome{BatchStopKind::ContentBlocked, {}, resp.finish_reason};
         }
 
         const std::string_view active_model =
             req.model.empty() ? std::string_view(model) : std::string_view(req.model);
         if (is_top_level &&
-            prompt_lines.size() >= vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
+            request.prompt_lines.size() >= vn::llm::kMinSubsequentBatchSliceForThoughtCheck &&
             vn::llm::is_guarded_thinking_mode(active_model, req.thinking_level) &&
             resp.usage.thought_tokens <= 0) {
             last_batch_zero_thought_refused = true;
@@ -953,14 +1177,29 @@ struct GeminiClient::Impl {
                     "/" +
                     std::to_string(vn::llm::kConsecutiveZeroThoughtBatchLimit) +
                     ") -- keeping lines uncached");
-            return {};
+            return BatchSliceOutcome{BatchStopKind::ZeroThoughtRefused, {}, resp.finish_reason};
         }
 
-        auto parsed = ParseNumberedResponse(TrimUnicode(resp.text));
-        if (is_top_level && !parsed.empty()) {
+        BatchSliceOutcome outcome = ExtractUsableBatchTranslations(
+            resp.text, resp.finish_reason, request.prompt_lines.size());
+        if (is_top_level && outcome.kind == BatchStopKind::Completed) {
             thought_guard.record_top_level_batch_completed();
         }
-        return parsed;
+        return outcome;
+    }
+
+    std::map<int, std::string> TranslateBatchImpl(
+        const std::vector<std::string>& prompt_lines,
+        const std::vector<std::string>& previous_context,
+        const std::vector<std::string>& context_after,
+        bool use_neutral_prompt) {
+        BatchSliceRequest req;
+        req.prompt_lines = prompt_lines;
+        req.previous_context = previous_context;
+        req.context_after = context_after;
+        req.use_neutral_prompt = use_neutral_prompt;
+        req.is_top_level = !use_neutral_prompt;
+        return ExecuteSliceImpl(req).translations;
     }
 };
 
@@ -1005,8 +1244,19 @@ std::map<int, std::string> GeminiClient::TranslateBatch(
         prompt_lines, previous_context, context_after, use_neutral_prompt);
 }
 
+BatchSliceOutcome GeminiClient::ExecuteSlice(const BatchSliceRequest& request) {
+    if (!impl_) {
+        throw ApiError("GeminiClient is moved-from");
+    }
+    return impl_->ExecuteSliceImpl(request);
+}
+
 bool GeminiClient::WasLastBatchZeroThoughtRefused() const noexcept {
     return impl_ ? impl_->last_batch_zero_thought_refused : false;
+}
+
+bool GeminiClient::WasLastBatchContentBlocked() const noexcept {
+    return impl_ ? impl_->last_batch_content_blocked : false;
 }
 
 boost::json::value GeminiClient::Messages(const boost::json::value& body, int timeout_sec) {

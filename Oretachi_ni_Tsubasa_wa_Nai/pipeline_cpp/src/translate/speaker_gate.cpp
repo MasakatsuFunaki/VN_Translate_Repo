@@ -76,25 +76,108 @@ SpeakerCheckReport MakeFailure(SpeakerCheckReport report,
     return report;
 }
 
-std::size_t FindBestClauseSplitIndex(std::string_view text) {
+bool IsAsciiAlpha(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z');
+}
+
+char ToLowerAscii(char ch) noexcept {
+    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+}
+
+bool IsAbbreviationDot(std::string_view text, std::size_t dot_pos) noexcept {
+    if (dot_pos == 0U || dot_pos >= text.size() || text[dot_pos] != '.') {
+        return false;
+    }
+    std::size_t word_end = dot_pos;
+    std::size_t word_start = word_end;
+    while (word_start > 0U && IsAsciiAlpha(text[word_start - 1U])) {
+        --word_start;
+    }
+    if (word_start == word_end) {
+        return false;
+    }
+    // Dotted initialisms such as "e.g." or "U.S."
+    if (word_start > 1U && text[word_start - 1U] == '.' &&
+        IsAsciiAlpha(text[word_start - 2U])) {
+        return true;
+    }
+    const std::size_t word_len = word_end - word_start;
+    // Single-letter honorific/middle initials ("A. ", "J. ").
+    if (word_len == 1U) {
+        return true;
+    }
+    constexpr std::string_view kKnownAbbreviations[] = {
+        "mr", "mrs", "ms", "dr", "st", "mt", "jr", "sr",
+        "vs", "no", "prof", "capt", "gen", "lt", "sgt", "etc",
+    };
+    std::string lowered;
+    lowered.reserve(word_len);
+    for (std::size_t i = word_start; i < word_end; ++i) {
+        lowered.push_back(ToLowerAscii(text[i]));
+    }
+    for (const std::string_view abbr : kKnownAbbreviations) {
+        if (lowered == abbr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool IsAdjacentToInlineControl(std::string_view text, std::size_t split_at) noexcept {
+    if (split_at < text.size() && text[split_at] == '\\') {
+        return true;
+    }
+    if (split_at + kMidlinePauseToken.size() <= text.size() &&
+        text.substr(split_at, kMidlinePauseToken.size()) == kMidlinePauseToken) {
+        return true;
+    }
+    if (split_at > 0U && text[split_at - 1U] == '\\') {
+        return true;
+    }
+    if (split_at >= kMidlinePauseToken.size() &&
+        text.substr(split_at - kMidlinePauseToken.size(), kMidlinePauseToken.size()) ==
+            kMidlinePauseToken) {
+        return true;
+    }
+    return false;
+}
+
+std::size_t CountSubstrings(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) {
+        return 0U;
+    }
+    std::size_t count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = haystack.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+std::size_t FindBestClauseSplitIndex(std::string_view text, std::size_t target_pos) {
     if (text.size() < kMidpointDivisor) {
         return std::string_view::npos;
     }
-    const std::size_t mid = text.size() / kMidpointDivisor;
     std::size_t best_pos = std::string_view::npos;
-    std::size_t best_dist = text.size();
+    std::size_t best_dist = text.size() + 1U;
 
     for (std::size_t i = 1U; i + 1U < text.size(); ++i) {
         const char ch = text[i];
         const bool is_punct_boundary =
             (ch == '.' || ch == ',' || ch == ';' || ch == '!' || ch == '?') &&
-            text[i + 1U] == ' ';
+            text[i + 1U] == ' ' &&
+            !IsAbbreviationDot(text, i);
         if (!is_punct_boundary) {
             continue;
         }
         const std::size_t split_at = i + 2U;
-        const std::size_t dist = (split_at > mid) ? (split_at - mid) : (mid - split_at);
-        if (dist < best_dist && split_at < text.size()) {
+        if (split_at >= text.size() || IsAdjacentToInlineControl(text, split_at)) {
+            continue;
+        }
+        const std::size_t dist =
+            (split_at > target_pos) ? (split_at - target_pos) : (target_pos - split_at);
+        if (dist < best_dist) {
             best_dist = dist;
             best_pos = split_at;
         }
@@ -108,7 +191,11 @@ std::size_t FindBestClauseSplitIndex(std::string_view text) {
             continue;
         }
         const std::size_t split_at = i + 1U;
-        const std::size_t dist = (split_at > mid) ? (split_at - mid) : (mid - split_at);
+        if (split_at >= text.size() || IsAdjacentToInlineControl(text, split_at)) {
+            continue;
+        }
+        const std::size_t dist =
+            (split_at > target_pos) ? (split_at - target_pos) : (target_pos - split_at);
         if (dist < best_dist) {
             best_dist = dist;
             best_pos = split_at;
@@ -151,17 +238,24 @@ struct SpeakerGate::Impl {
             return cleaned_en;
         }
 
-        if (src_info.has_midline_pause &&
-            cleaned_en.find(kMidlinePauseToken) == std::string::npos) {
-            const std::size_t split_idx = FindBestClauseSplitIndex(cleaned_en);
-            if (split_idx != std::string_view::npos && split_idx < cleaned_en.size()) {
-                cleaned_en.insert(split_idx, kMidlinePauseToken);
+        const std::size_t required_pauses =
+            CountSubstrings(src_info.clean_text, kMidlinePauseToken);
+        std::size_t current_pauses = CountSubstrings(cleaned_en, kMidlinePauseToken);
+        while (current_pauses < required_pauses) {
+            const std::size_t target_pos =
+                (cleaned_en.size() * (current_pauses + 1U)) / (required_pauses + 1U);
+            const std::size_t split_idx = FindBestClauseSplitIndex(cleaned_en, target_pos);
+            if (split_idx == std::string_view::npos || split_idx >= cleaned_en.size()) {
+                break;
             }
+            cleaned_en.insert(split_idx, kMidlinePauseToken);
+            ++current_pauses;
         }
 
         if (src_info.has_inline_linebreak &&
             cleaned_en.find('\\') == std::string::npos) {
-            const std::size_t split_idx = FindBestClauseSplitIndex(cleaned_en);
+            const std::size_t split_idx =
+                FindBestClauseSplitIndex(cleaned_en, cleaned_en.size() / kMidpointDivisor);
             if (split_idx != std::string_view::npos && split_idx < cleaned_en.size()) {
                 cleaned_en.insert(split_idx, "\\");
             }

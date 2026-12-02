@@ -85,14 +85,14 @@ constexpr SpeakerGlossaryPair kBuiltinSpeakers[] = {
     {"成田", "Narita"},
     {"鷲介", "Shuusuke"},
     {"千歳鷲介", "Shuusuke Chitose"},
-    {"京", "Kyou"},
-    {"山科京", "Kyou Yamashina"},
+    {"京", "Kyo"},
+    {"山科京", "Kyo Yamashina"},
     {"山科", "Yamashina"},
     {"愛", "Ai"},
-    {"香田愛", "Ai Kouda"},
+    {"香田愛", "Ai Kohda"},
     {"亜衣", "Ai"},
     {"香田亜衣", "Ai Kohda"},
-    {"香田", "Kouda"},
+    {"香田", "Kohda"},
     {"美空", "Misora"},
     {"春日春恵", "Harue Kasuga"},
     {"春恵", "Harue"},
@@ -104,12 +104,12 @@ constexpr SpeakerGlossaryPair kBuiltinSpeakers[] = {
     {"日野英里子", "Eriko Hino"},
     {"英里子", "Eriko"},
     {"日野", "Hino"},
-    {"米田優", "Yuu Yoneda"},
+    {"米田優", "Yu Yoneda"},
     {"米田", "Yoneda"},
-    {"優", "Yuu"},
-    {"針生蔵人", "Kuroudo Hariu"},
+    {"優", "Yu"},
+    {"針生蔵人", "Kurando Hariu"},
     {"針生", "Hariu"},
-    {"蔵人", "Kuroudo"},
+    {"蔵人", "Kurando"},
     {"翔", "Kakeru"},
     {"鳳翔", "Kakeru Ootori"},
     {"カケル", "Kakeru"},
@@ -118,9 +118,9 @@ constexpr SpeakerGlossaryPair kBuiltinSpeakers[] = {
     {"森里和馬", "Kazuma Morisato"},
     {"森里", "Morisato"},
     {"和馬", "Kazuma"},
-    {"軽部狩男", "Kario Karube"},
+    {"軽部狩男", "Karuo Karube"},
     {"軽部", "Karube"},
-    {"狩男", "Kario"},
+    {"狩男", "Karuo"},
     {"ガルーダ", "Garuda"},
     {"聖騎士ホーク", "Holy Knight Hawk"},
     {"ホーク", "Hawk"},
@@ -130,7 +130,7 @@ constexpr SpeakerGlossaryPair kBuiltinSpeakers[] = {
     {"伽楼羅", "Karura"},
     {"咲夜", "Sakuya"},
     {"アリス", "Alice"},
-    {"プラチナ", "Platina"},
+    {"プラチナ", "Platinum"},
     {"マルチネス", "Martinez"},
     {"ガロウ", "Garou"},
     {"バニィD", "Bunny D"},
@@ -474,6 +474,14 @@ struct TranslationCatalog::Impl {
         SeedBuiltinSpeakers();
     }
 
+    void Reset() {
+        canonical_entry_count = 0;
+        persistent_pool.clear();
+        lookup_map.clear();
+        speaker_map.clear();
+        SeedBuiltinSpeakers();
+    }
+
     void SeedBuiltinSpeakers() {
         for (const auto& pair : kBuiltinSpeakers) {
             const std::string utf8_k(pair.jp_utf8);
@@ -739,9 +747,9 @@ std::size_t TranslationCatalog::LoadFromFile(const char* path) {
 }
 
 std::size_t TranslationCatalog::LoadFromStream(std::istream& stream) {
+    impl_->Reset();
     std::string line;
     bool first_line = true;
-    const std::size_t before = impl_->canonical_entry_count;
 
     while (std::getline(stream, line)) {
         if (!line.empty() && line.back() == '\r') {
@@ -766,7 +774,7 @@ std::size_t TranslationCatalog::LoadFromStream(std::istream& stream) {
         impl_->InsertRow(jp_col, en_col);
     }
 
-    return impl_->canonical_entry_count - before;
+    return impl_->canonical_entry_count;
 }
 
 std::size_t TranslationCatalog::LoadFromString(std::string_view tsv_content) {
