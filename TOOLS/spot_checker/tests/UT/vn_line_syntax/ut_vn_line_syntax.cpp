@@ -128,6 +128,14 @@ TEST(VnLineSyntax, AnalyzesAndValidatesQuoteEnvelopesAcrossDialogueThoughtsAndSp
          "\"pleased to meet you.\"", false},
         {"odd_quote_parity_rejected", "「彼は言った」", "\"He spoke.\"",
          "\"He said \"hello.\"", false},
+        {"nested_quotes_inside_unbroken_jp_corner_quote_allowed",
+         "「第一位『謎』、第二位『衝撃』だ」",
+         "\"First was 'Mystery', second was Shock.\"",
+         "\"First was \"Mystery,\" second was \"Shock.\"\"", true},
+        {"two_dialogue_sentences_forbidden_on_narration_jp",
+         "彼は挨拶して立ち去った。",
+         "\"He greeted her and left.\"",
+         "\"Hello,\" he said, \"goodbye.\"", false},
     };
 
     for (const auto& tc : kCases) {
@@ -142,9 +150,10 @@ TEST(VnLineSyntax, AnalyzesAndValidatesQuoteEnvelopesAcrossDialogueThoughtsAndSp
 
 TEST(VnLineSyntax, ExtractsOrderedEngineControlTokensAndStripsInlineWrappers) {
     const std::vector<std::string> tokens = extract_engine_control_tokens(
-        "\\n%s gained %02d%% EXP ($str10)$&<12>[r]\r\nNext\\@");
+        "\\n%s gained %02d%%%NEXP ($str10)$&<12>[r]＊Ａ＊Ｂ\r\nNext\\@");
     const std::vector<std::string> expected{
-        "\\n", "%s", "%02d", "%%", "$str10", "$&", "<12>", "[r]", "\n", "\\@"};
+        "\\n", "%s", "%02d", "%%", "%N", "$str10", "$&",
+        "<12>", "[r]", "＊Ａ", "＊Ｂ", "\n", "\\@"};
     ASSERT_EQ(tokens.size(), expected.size());
     EXPECT_EQ(tokens, expected);
 

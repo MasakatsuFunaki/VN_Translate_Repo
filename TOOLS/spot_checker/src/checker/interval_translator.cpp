@@ -1276,6 +1276,43 @@ std::vector<IntervalLine> build_chunk_context_before(
     return ctx;
 }
 
+std::vector<IntervalLine> build_chunk_context_after(
+    const ParsedIntervalFile& doc,
+    const std::vector<std::string>& translated_en,
+    const std::vector<bool>& failed_flags,
+    IntervalChunkRange chunk,
+    std::size_t max_context_lines) {
+    if (max_context_lines == 0U) {
+        return {};
+    }
+
+    const std::size_t chunk_end =
+        std::min(doc.lines.size(), chunk.offset + chunk.count);
+    const std::size_t avail_upcoming = doc.lines.size() - chunk_end;
+    const std::size_t from_upcoming_lines =
+        std::min(avail_upcoming, max_context_lines);
+    const std::size_t remaining = max_context_lines - from_upcoming_lines;
+    const std::size_t from_doc_after =
+        std::min(doc.context_after.size(), remaining);
+
+    std::vector<IntervalLine> ctx;
+    ctx.reserve(from_upcoming_lines + from_doc_after);
+    for (std::size_t i = 0; i < from_upcoming_lines; ++i) {
+        const std::size_t line_idx = chunk_end + i;
+        IntervalLine item = doc.lines[line_idx];
+        if (!failed_flags[line_idx] && !translated_en[line_idx].empty()) {
+            item.en = translated_en[line_idx];
+        } else {
+            item.en.clear();
+        }
+        ctx.push_back(std::move(item));
+    }
+    for (std::size_t i = 0; i < from_doc_after; ++i) {
+        ctx.push_back(doc.context_after[i]);
+    }
+    return ctx;
+}
+
 int compute_chunk_max_output_tokens(std::size_t chunk_line_count) noexcept {
     const std::size_t estimated = chunk_line_count * kEstimatedTokensPerLine;
     const int clamped_low = std::max(
@@ -1422,9 +1459,10 @@ std::string build_local_interval_system_prompt(
         "MUST translate ONLY input line `i.`. NEVER merge a narration tag "
         "(e.g. `〜は言う。` / `X says.`) with the next or previous dialogue "
         "line, and NEVER split or shift lines.\n"
-        "2. Treat `<context_before>` strictly as read-only prior continuity; "
-        "NEVER re-translate or include `<context_before>` lines in your "
-        "numbered output.\n"
+        "2. Treat `<context_before>` and `<context_after>` strictly as "
+        "read-only surrounding continuity; NEVER re-translate or include "
+        "`<context_before>` or `<context_after>` lines in your numbered "
+        "output.\n"
         "3. Do NOT add introductions, explanations, translator notes, romaji "
         "glosses, or Markdown code fences.\n"
         "4. Do NOT echo `[Speaker]` or `[NARRATION]` labels in your output.\n"
@@ -1920,6 +1958,9 @@ struct IntervalTranslator::Impl {
         const std::vector<IntervalLine> ctx_before = build_chunk_context_before(
             doc, translated_en, failed_flags, chunk.offset,
             options.rolling_context_lines);
+        const std::vector<IntervalLine> ctx_after = build_chunk_context_after(
+            doc, translated_en, failed_flags, chunk,
+            options.rolling_context_lines);
         std::vector<IntervalLine> chunk_lines;
         chunk_lines.reserve(chunk.count);
         std::vector<std::string> raw_speakers;
@@ -1948,7 +1989,7 @@ struct IntervalTranslator::Impl {
         LlmRequest req;
         req.system_prompt = system_prompt;
         req.user_prompt =
-            build_local_interval_user_prompt(ctx_before, chunk_lines, {});
+            build_local_interval_user_prompt(ctx_before, chunk_lines, ctx_after);
         req.thinking_level.clear();
         req.thinking_budget = 0;
         req.max_output_tokens = compute_chunk_max_output_tokens(chunk.count);

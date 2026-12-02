@@ -44,6 +44,10 @@ public:
     // in-place preserving `key`'s original position.
     void set(std::string key, std::string value);
 
+    // Removes `key` if present, preserving the relative insertion order of all
+    // remaining keys. Returns true iff `key` existed and was removed.
+    bool erase(std::string_view key);
+
     const std::vector<std::string>& keys() const noexcept { return keys_; }
 
 private:

@@ -21,7 +21,7 @@
 
 namespace spot_checker {
 
-// Full persisted state of `argon_spot_check.json` (parsed once per run, never
+// Full persisted state of `spot_check.json` (parsed once per run, never
 // silently discarding corrupt JSON). Preserves 100% of shipped keys (`game_dir`,
 // `model`, `mode`, `total_entries`, `hotspots_detected`, `h_windows_skipped`,
 // `radar_calls_made`, `radar_passages_triaged`, `adaptive_expansions`,
@@ -34,7 +34,7 @@ namespace spot_checker {
 // `blocked_spans`, and `radar_results`.
 struct CheckpointState {
     std::string game_dir;
-    std::string model{kDefaultArgonModel};
+    std::string model{kDefaultGeminiModel};
     std::string mode = "hotspot";
     std::size_t total_entries = 0;
     double ols_slope = 0.0;
@@ -64,7 +64,7 @@ struct CheckpointState {
     std::vector<Improvement> improvements;
 };
 
-// Parses `argon_spot_check.json` contents into `CheckpointState`.
+// Parses `spot_check.json` contents into `CheckpointState`.
 // - If `"checked_spans"` is absent on legacy checkpoints, synthesizes
 //   `[offset, default_window_size)` spans from `"checked_offsets"`.
 // - Parses optional `"windows_blocked"`, `"lines_blocked"`, `"blocked_offsets"`,

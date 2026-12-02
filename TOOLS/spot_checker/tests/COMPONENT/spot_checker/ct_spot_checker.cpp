@@ -7,7 +7,7 @@
 
 #include "checker/spot_checker.h"
 
-#include "client/argon_wire_codec.h"
+#include "client/gemini_wire_codec.h"
 #include "common/status.h"
 #include "common/utf8_text.h"
 #include "common/win32_cli_env.h"
@@ -801,7 +801,7 @@ TEST(SpotCheckerComponentTest,
                   static_cast<int>(vn::llm::kMinOutputTokensFloor));
         EXPECT_TRUE(req.json_mode);
         const auto wire_doc =
-            boost::json::parse(build_argon_request_json(req)).as_object();
+            boost::json::parse(build_gemini_request_json(req)).as_object();
         const auto& wire_thinking = wire_doc.at("generationConfig")
                                         .as_object()
                                         .at("thinkingConfig")
@@ -1354,7 +1354,7 @@ TEST(SpotCheckerComponentTest,
     EXPECT_EQ(res1.value().windows_checked, 1U);
     EXPECT_EQ(res1.value().improvements_found, 1U);
 
-    // Run 2: resume from persisted `argon_spot_check.json` with `max_api_calls = 0`.
+    // Run 2: resume from persisted `spot_check.json` with `max_api_calls = 0`.
     SpotCheckConfig run2_cfg = run1_cfg;
     run2_cfg.max_api_calls = 0U;
     auto checker2 = SpotChecker::create(run2_cfg, deps);
@@ -1384,8 +1384,8 @@ TEST(SpotCheckerComponentTest,
     EXPECT_EQ(res3.value().hotspots_detected, 0U);
     EXPECT_TRUE(transport.requests().empty());
 
-    // Run 4: corrupting `argon_spot_check.json` fails loudly with `ErrorCode::CorruptCheckpoint`.
-    sandbox.write_bytes("NovelResume/script_output/argon_spot_check.json",
+    // Run 4: corrupting `spot_check.json` fails loudly with `ErrorCode::CorruptCheckpoint`.
+    sandbox.write_bytes("NovelResume/script_output/spot_check.json",
                         "{ truncated_checkpoint: [");
     auto checker4 = SpotChecker::create(run2_cfg, deps);
     ASSERT_TRUE(checker4.is_ok());
@@ -1629,7 +1629,7 @@ TEST(SpotCheckerComponentTest,
 
         // Window 1's checkpoint must still be valid JSON on disk.
         const auto ckpt_raw = TempSandbox::read_bytes(
-            game_dir / "script_output" / "argon_spot_check.json");
+            game_dir / "script_output" / "spot_check.json");
         ASSERT_FALSE(ckpt_raw.empty());
         const auto ckpt_obj = boost::json::parse(ckpt_raw).as_object();
         EXPECT_EQ(ckpt_obj.at("improvements_count").to_number<std::size_t>(), 1U);
@@ -1954,7 +1954,7 @@ TEST(SpotCheckerComponentTest,
     run1_cfg.radar_calls = 1U;
     run1_cfg.max_windows = kBlockedMaxWindows;
     run1_cfg.auto_apply = true;
-    run1_cfg.model = std::string(kDefaultArgonModel);
+    run1_cfg.model = std::string(kDefaultGeminiModel);
 
     auto checker1 = SpotChecker::create(run1_cfg, deps);
     ASSERT_TRUE(checker1.is_ok()) << checker1.error_message();
@@ -1996,7 +1996,7 @@ TEST(SpotCheckerComponentTest,
 
     const auto ckpt1 =
         boost::json::parse(TempSandbox::read_bytes(
-                               game_dir / "script_output" / "argon_spot_check.json"))
+                               game_dir / "script_output" / "spot_check.json"))
             .as_object();
     EXPECT_EQ(ckpt1.at("windows_blocked").to_number<std::size_t>(), 1U);
     EXPECT_EQ(ckpt1.at("lines_blocked").to_number<std::size_t>(),
@@ -2069,7 +2069,7 @@ TEST(SpotCheckerComponentTest,
 
     const auto ckpt3 =
         boost::json::parse(TempSandbox::read_bytes(
-                               game_dir / "script_output" / "argon_spot_check.json"))
+                               game_dir / "script_output" / "spot_check.json"))
             .as_object();
     EXPECT_EQ(ckpt3.at("model").as_string(), "gemini-4-neon");
     EXPECT_EQ(ckpt3.at("windows_blocked").to_number<std::size_t>(), 0U);
@@ -2632,7 +2632,7 @@ TEST(SpotCheckerComponentTest,
     EXPECT_EQ(list_recursive_relative_files(game_dir), before_files);
     EXPECT_EQ(TempSandbox::read_bytes(tt_path), initial_tt);
 
-    // 2. Historical on-disk `argon_spot_check.json` recording `"model": "gemini-4-argon"`:
+    // 2. Historical on-disk `spot_check.json` recording `"model": "gemini-4-argon"`:
     //    offline `apply_improvements()` with default `SpotCheckConfig` (`gemini-4-carbon`)
     //    must load, propagate improvements idempotently, and make `0` LLM calls.
     boost::json::object saved_imp;
@@ -2669,7 +2669,7 @@ TEST(SpotCheckerComponentTest,
     legacy_ckpt["improvements"] = boost::json::array{saved_imp};
 
     const auto ckpt_path = sandbox.write_bytes(
-        "HistoricalArgonNovel/script_output/argon_spot_check.json",
+        "HistoricalArgonNovel/script_output/spot_check.json",
         boost::json::serialize(legacy_ckpt));
 
     SpotCheckConfig carbon_cfg;
@@ -2879,7 +2879,7 @@ TEST(SpotCheckerComponentTest,
     ASSERT_FALSE(wrong_dump.is_ok());
     EXPECT_EQ(wrong_dump.error_code(), ErrorCode::InvalidArgument);
     EXPECT_FALSE(std::filesystem::exists(
-        game_dir / "script_output" / "argon_spot_check.json"));
+        game_dir / "script_output" / "spot_check.json"));
     EXPECT_TRUE(tripwire_transport.requests().empty());
 
     // Non-directory `--out` path (existing regular file) is rejected with IoError.
@@ -3197,7 +3197,7 @@ TEST(SpotCheckerComponentTest,
             EXPECT_EQ(req.max_output_tokens, expected_max_tokens);
 
             const auto wire_obj =
-                boost::json::parse(build_argon_request_json(req)).as_object();
+                boost::json::parse(build_gemini_request_json(req)).as_object();
             const auto& gen_cfg = wire_obj.at("generationConfig").as_object();
             EXPECT_EQ(gen_cfg.at("maxOutputTokens").as_int64(),
                       expected_max_tokens);
@@ -3304,7 +3304,7 @@ TEST(SpotCheckerComponentTest,
         "BudgetNovel/script_output/translation_cache_anthropic.json",
         cache_oss.str());
     const auto ckpt_path =
-        game_dir / "script_output" / "argon_spot_check.json";
+        game_dir / "script_output" / "spot_check.json";
 
     transport.set_default_handler(
         [&](const LlmRequest& req, std::size_t /*call_idx*/)
@@ -3592,7 +3592,7 @@ TEST(SpotCheckerComponentTest,
     cfg.game_dir = wide_to_utf8(game_dir.wstring());
     cfg.mode = SpotCheckMode::Linear;
     cfg.offset = kLinearOffset;
-    cfg.window_size = kSmallWindowSize;
+    cfg.window_size = kDefaultMinBlockedSplitLines;
     cfg.context_before = kContextBefore;
     cfg.context_after = 0U;
     cfg.radar_calls = 0U;
@@ -3626,7 +3626,7 @@ TEST(SpotCheckerComponentTest,
     EXPECT_TRUE(crypt.encrypt_calls().empty());
 
     const auto ckpt_path =
-        game_dir / "script_output" / "argon_spot_check.json";
+        game_dir / "script_output" / "spot_check.json";
     ASSERT_TRUE(std::filesystem::is_regular_file(ckpt_path));
     const auto ckpt1_obj =
         boost::json::parse(TempSandbox::read_bytes(ckpt_path)).as_object();
@@ -3708,6 +3708,329 @@ TEST(SpotCheckerComponentTest,
         boost::json::parse(TempSandbox::read_bytes(ckpt_path)).as_object();
     ASSERT_EQ(ckpt2_obj.at("checked_spans").as_array().size(), 1U);
     EXPECT_TRUE(ckpt2_obj.at("blocked_spans").as_array().empty());
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+}
+
+TEST(SpotCheckerComponentTest,
+     BisectFirstPreservesContextOnTwelveLineRefusedWindowAndSyncsContextualHomographsAndPronouns) {
+    // End-to-end CT proving:
+    // - A `content_blocked` 12-line window (`[4, 16)`, `window_size = 12 > 5`)
+    //   bisects into `[4, 10)` (6 lines) and `[10, 16)` (6 lines) WITH
+    //   `<context_before>`, `<context_after>`, `[READ-ONLY CONTEXT]`, and
+    //   `systemInstruction` (`<name_reference>`) intact first (`force_no_context = false`).
+    // - Blocked 6-line child `[4, 10)` bisects into `[4, 7)` (3 lines <= 5) and
+    //   `[7, 10)` (3 lines <= 5) WITH context first, stripping surrounding
+    //   context ONLY on the un-splittable 3-line leaf `[4, 7)` while still
+    //   retaining `systemInstruction` (`<name_reference>` + `<terminology>`).
+    // - Clean sibling `[7, 10)` and clean right half `[10, 16)` succeed on their
+    //   first call WITH context intact (clipped cleanly past blocked `[4, 7)`).
+    // - Contextual writeback on `[10, 16)` updates `"どういうこと？"` at index 12
+    //   without corrupting index 1 (`"\"What did he mean?\""`) or
+    //   `cache_map["どういうこと？"]`, purges `"ぼく": "boku"` via `U+3000`-trimmed
+    //   `"　　ぼく　　" -> "Me"`, and blocks `"ぼく"` from `ToneGlossary` person names.
+    constexpr std::size_t kCorpusLines = 22;
+    constexpr std::size_t kWindowOffset = 4;
+    constexpr std::size_t kTwelveLineWindow = 12;
+    constexpr std::size_t kContextSpan = 4;
+    constexpr std::size_t kEarlyHomographIdx = 1;
+    constexpr std::size_t kBlockedTriggerIdx = 5;
+    constexpr std::size_t kSiblingFixIdx = 8;
+    constexpr std::size_t kTargetHomographIdx = 12;
+    constexpr std::size_t kLockedCleanMidIdx = 10;
+    constexpr std::size_t kPaddedPronounIdx = 13;
+
+    constexpr std::string_view kHomographJp = "どういうこと？";
+    constexpr std::string_view kHomographScene1En = "\"What did he mean?\"";
+    constexpr std::string_view kHomographBrokenEn = "\"What did he 意味?\"";
+    constexpr std::string_view kHomographScene2En = "\"What is going on?\"";
+
+    constexpr std::string_view kPaddedBokuJp = "　　ぼく　　";
+    constexpr std::string_view kToxicBokuEn = "boku";
+    constexpr std::string_view kCleanBokuEn = "Me";
+
+    constexpr std::string_view kBlockedLeafJp =
+        "「地下室の暗い檻の奥で鎖が冷たく鳴り響いた」";
+    constexpr std::string_view kBlockedLeafOldEn =
+        "\"Chains rattled coldly deep inside the 地下室の檻.\"";
+
+    constexpr std::string_view kSiblingDefectJp =
+        "「予備の懐中電灯が机の引き出しに残っていたぞ」";
+    constexpr std::string_view kSiblingDefectOldEn =
+        "\"A spare 懐中電灯 remained inside the desk drawer.\"";
+    constexpr std::string_view kSiblingDefectNewEn =
+        "\"A spare flashlight was still inside the desk drawer.\"";
+
+    TempSandbox sandbox("ct_bisect_first_12_homograph");
+    ScriptedLlmTransport transport;
+    FaultInjectingFileStore store;
+    RecordingCryptSync crypt;
+    FakeClock clock;
+    CapturingLogSink logs;
+    const auto deps = bind_deps(transport, store, crypt, clock, logs);
+
+    const auto game_dir = sandbox.path() / "BisectFirstNovel";
+    sandbox.write_bytes("BisectFirstNovel/TONE_OF_NOVEL.md",
+                        load_colocated_tone_guide());
+
+    std::vector<SyntheticRow> scene01;
+    scene01.reserve(kCorpusLines);
+    for (std::size_t i = 0U; i < kCorpusLines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene01.push_back({std::string(base.speaker_jp),
+                           std::string(base.jp),
+                           std::string(base.en),
+                           false});
+    }
+    scene01[kEarlyHomographIdx] = {
+        "蒼井 遥", std::string(kHomographJp), std::string(kHomographScene1En), false};
+    scene01[kBlockedTriggerIdx] = {
+        "高瀬 蓮", std::string(kBlockedLeafJp), std::string(kBlockedLeafOldEn), false};
+    scene01[kSiblingFixIdx] = {
+        "高瀬 蓮", std::string(kSiblingDefectJp), std::string(kSiblingDefectOldEn), false};
+    scene01[kTargetHomographIdx] = {
+        "蒼井 遥", std::string(kHomographJp), std::string(kHomographBrokenEn), false};
+    // Seed a speaker="ぼく", speaker_en="boku" row on the padded pronoun badge to
+    // prove corpus harvesting + ToneGlossary never locks "boku" as a person name!
+    scene01[kPaddedPronounIdx] = {
+        "ぼく", std::string(kPaddedBokuJp), std::string(kToxicBokuEn), false};
+
+    const auto tt_path = sandbox.write_bytes(
+        "BisectFirstNovel/script_output/translated_text.json",
+        serialize_crlf_indent1_corpus(scene01, {}));
+
+    const std::string initial_cache_gemini =
+        "{\n"
+        "  \"zz_head\": \"Head\",\n"
+        "  \"ぼく\": \"boku\",\n"
+        "  \"どういうこと？\": \"\\\"What did he mean?\\\"\",\n"
+        "  " + json_escape(kSiblingDefectJp) + ": " + json_escape(kSiblingDefectOldEn) + ",\n"
+        "  \"aa_tail\": \"Tail\"\n"
+        "}\n";
+    const auto cache_path = sandbox.write_bytes(
+        "BisectFirstNovel/script_output/translation_cache_gemini.json",
+        initial_cache_gemini);
+
+    transport.set_default_handler(
+        [&](const LlmRequest& req, std::size_t /*call_idx*/)
+            -> Result<LlmResponse> {
+            // Inspect outbound wire JSON on EVERY call (`verifier-2` Gate 4).
+            const auto wire_obj =
+                boost::json::parse(build_gemini_request_json(req)).as_object();
+            const std::string sys_text(
+                wire_obj.at("systemInstruction")
+                    .as_object()
+                    .at("parts")
+                    .as_array()[0]
+                    .as_object()
+                    .at("text")
+                    .as_string());
+            if (sys_text.find("Haruka Aoi") == std::string::npos ||
+                sys_text.find("Hoshimi Academy") == std::string::npos) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "wire systemInstruction dropped SFW <name_reference> / <terminology>");
+            }
+            if (sys_text.find("boku") != std::string::npos ||
+                sys_text.find("ぼく") != std::string::npos) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "ToneGlossary leaked Japanese pronoun into wire <name_reference>");
+            }
+            const std::string wire_user_text(
+                wire_obj.at("contents")
+                    .as_array()[0]
+                    .as_object()
+                    .at("parts")
+                    .as_array()[0]
+                    .as_object()
+                    .at("text")
+                    .as_string());
+            if (wire_user_text != req.user_prompt) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::InvalidArgument,
+                    "wire contents[0].parts[0].text diverged from user_prompt");
+            }
+
+            if (req.user_prompt.find(kBlockedLeafJp) != std::string::npos) {
+                LlmResponse blocked;
+                blocked.finish_reason = "PROHIBITED_CONTENT";
+                blocked.prompt_tokens = kBlockedWinPromptTokens;
+                blocked.output_tokens = kBlockedWinOutputTokens;
+                blocked.thought_tokens = kBlockedWinThoughtTokens;
+                blocked.content_blocked = true;
+                return Result<LlmResponse>::success(blocked);
+            }
+
+            std::vector<std::string> items;
+            const auto sib = inspect_target_in_user_prompt(
+                req.user_prompt, kSiblingDefectJp);
+            if (sib.found && sib.editable) {
+                items.push_back(build_candidate_item_json(
+                    sib.target_id,
+                    kSiblingDefectNewEn,
+                    "mistranslation",
+                    "major",
+                    0.96,
+                    "Translate leaked kanji 懐中電灯"));
+            }
+            const auto homo =
+                inspect_target_in_user_prompt(req.user_prompt, kHomographJp);
+            if (homo.found && homo.editable) {
+                items.push_back(build_candidate_item_json(
+                    homo.target_id,
+                    kHomographScene2En,
+                    "mistranslation",
+                    "critical",
+                    0.97,
+                    "Translate leaked kanji contextually for scene 2"));
+            }
+            const auto boku =
+                inspect_target_in_user_prompt(req.user_prompt, kPaddedBokuJp);
+            if (boku.found && boku.editable) {
+                items.push_back(build_candidate_item_json(
+                    boku.target_id,
+                    kCleanBokuEn,
+                    "mistranslation",
+                    "major",
+                    0.96,
+                    "Translate standalone pronoun badge to Me"));
+            }
+
+            std::string raw = "[";
+            for (std::size_t i = 0U; i < items.size(); ++i) {
+                if (i > 0U) {
+                    raw += ",";
+                }
+                raw += items[i];
+            }
+            raw += "]";
+
+            LlmResponse resp;
+            resp.text = std::move(raw);
+            resp.finish_reason = "STOP";
+            resp.prompt_tokens = kNormalWinPromptTokens;
+            resp.output_tokens = kNormalWinOutputTokens;
+            resp.thought_tokens = kNormalWinThoughtTokens;
+            return Result<LlmResponse>::success(resp);
+        });
+
+    SpotCheckConfig cfg;
+    cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    cfg.mode = SpotCheckMode::Linear;
+    cfg.offset = kWindowOffset;
+    cfg.window_size = kTwelveLineWindow;
+    cfg.context_before = kContextSpan;
+    cfg.context_after = kContextSpan;
+    cfg.radar_calls = 0U;
+    cfg.max_windows = 4U;
+    cfg.review_all_in_window = false;
+    cfg.auto_apply = true;
+    cfg.model = "gemini-4-carbon";
+
+    auto checker_res = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker_res.is_ok()) << checker_res.error_message();
+    const auto run_res = checker_res.value().run();
+    ASSERT_TRUE(run_res.is_ok()) << run_res.error_message();
+    const auto& rep = run_res.value();
+
+    // Expected exact call sequence under Bisect-First, Strip-Last:
+    // Call 0: `[4, 16)` (12 lines) WITH `<context_before>` & `<context_after>` -> blocked
+    // Call 1: `[4, 10)` (6 lines)  WITH `<context_before>` & `<context_after>` -> blocked
+    // Call 2: `[4, 7)`  (3 lines)  WITH `<context_before>` & `<context_after>` -> blocked
+    // Call 3: `[4, 7)`  (3 lines)  WITHOUT surrounding context (leaf strip!)  -> blocked
+    // Call 4: `[7, 10)` (3 lines)  WITH `<context_after>` (before clipped at `[4, 7)`) -> ok
+    // Call 5: `[10, 16)` (6 lines) WITH `<context_before>` & `<context_after>` + `[READ-ONLY CONTEXT]` -> ok
+    ASSERT_EQ(transport.requests().size(), 6U);
+
+    // Call 0: 12-line parent has both XML context blocks and `[READ-ONLY CONTEXT]`.
+    EXPECT_NE(transport.requests()[0].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("</context_after>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("[READ-ONLY CONTEXT]"),
+              std::string::npos);
+
+    // Call 1: 6-line left child `[4, 10)` bisected WITH context intact!
+    EXPECT_NE(transport.requests()[1].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[1].user_prompt.find("</context_after>"),
+              std::string::npos);
+    EXPECT_TRUE(inspect_target_in_user_prompt(
+                    transport.requests()[1].user_prompt, kBlockedLeafJp)
+                    .found);
+    EXPECT_FALSE(inspect_target_in_user_prompt(
+                     transport.requests()[1].user_prompt, kPaddedBokuJp)
+                     .found);
+
+    // Call 2: 3-line leaf `[4, 7)` tried WITH context first!
+    EXPECT_NE(transport.requests()[2].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[2].user_prompt.find("</context_after>"),
+              std::string::npos);
+
+    // Call 3: ONLY the `<= 5`-line leaf `[4, 7)` strips `<context_before>` / `<context_after>`
+    // XML blocks, while `system_prompt` still retains `<name_reference>`!
+    EXPECT_EQ(transport.requests()[3].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[3].user_prompt.find("</context_after>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[3].system_prompt.find("Haruka Aoi"),
+              std::string::npos);
+
+    // Call 4: clean sibling leaf `[7, 10)` retains `<context_after>` and clips
+    // `<context_before>` past blocked `[4, 7)` so `kBlockedLeafJp` never poisons it!
+    EXPECT_EQ(transport.requests()[4].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[4].user_prompt.find(kBlockedLeafJp),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[4].user_prompt.find("</context_after>"),
+              std::string::npos);
+
+    // Call 5: clean 6-line right half `[10, 16)` retains BOTH `<context_before>`
+    // (clipped to `[7, 10)` without `kBlockedLeafJp`) AND `<context_after>`,
+    // plus `[READ-ONLY CONTEXT]` on locked clean line 10!
+    EXPECT_NE(transport.requests()[5].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[5].user_prompt.find(kBlockedLeafJp),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[5].user_prompt.find("</context_after>"),
+              std::string::npos);
+    const auto locked_mid = inspect_target_in_user_prompt(
+        transport.requests()[5].user_prompt, scene01[kLockedCleanMidIdx].jp);
+    EXPECT_TRUE(locked_mid.found);
+    EXPECT_FALSE(locked_mid.editable);
+
+    EXPECT_EQ(rep.windows_blocked, 1U);
+    EXPECT_EQ(rep.lines_blocked, 3U);
+    EXPECT_EQ(rep.blocked_spans,
+              (std::vector<std::pair<std::size_t, std::size_t>>{{4U, 3U}}));
+    EXPECT_EQ(rep.improvements_found, 3U);
+    EXPECT_EQ(rep.script_entries_updated, 3U);
+
+    // Verify `translated_text.json` contextual isolation + `translation_cache_gemini.json` sync!
+    const auto updated_tt =
+        boost::json::parse(TempSandbox::read_bytes(tt_path)).as_object();
+    const auto& s01 =
+        updated_tt.at("scene_01").as_object().at("strings").as_array();
+    ASSERT_EQ(s01.size(), kCorpusLines);
+    EXPECT_EQ(s01[kEarlyHomographIdx].as_object().at("translated").as_string(),
+              kHomographScene1En);
+    EXPECT_EQ(s01[kBlockedTriggerIdx].as_object().at("translated").as_string(),
+              kBlockedLeafOldEn);
+    EXPECT_EQ(s01[kSiblingFixIdx].as_object().at("translated").as_string(),
+              kSiblingDefectNewEn);
+    EXPECT_EQ(s01[kTargetHomographIdx].as_object().at("translated").as_string(),
+              kHomographScene2En);
+    EXPECT_EQ(s01[kPaddedPronounIdx].as_object().at("translated").as_string(),
+              kCleanBokuEn);
+
+    const std::string updated_cache_raw = TempSandbox::read_bytes(cache_path);
+    const auto parsed_cache = boost::json::parse(updated_cache_raw).as_object();
+    // "ぼく": "boku" purged; "どういうこと？" preserved; unambiguous sibling updated!
+    EXPECT_FALSE(parsed_cache.contains("ぼく"));
+    EXPECT_EQ(updated_cache_raw.find("boku"), std::string::npos);
+    EXPECT_EQ(parsed_cache.at("どういうこと？").as_string(), kHomographScene1En);
+    EXPECT_EQ(parsed_cache.at(kSiblingDefectJp).as_string(), kSiblingDefectNewEn);
     EXPECT_FALSE(has_any_tmp_files(game_dir));
 }
 

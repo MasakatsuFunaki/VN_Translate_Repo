@@ -211,12 +211,13 @@ public:
     //   ancestors) via `store` when `deps.glossary == nullptr` and
     //   `options.auto_load_tone_guide == true`.
     // - Translates each interval in chunks of `options.chunk_size` with rolling
-    //   prior `JP -> EN` continuity (`<context_before>` only; never injects
-    //   untranslated upcoming lines or `<context_after>` into the LLM prompt so
-    //   12B models cannot bleed lookahead lines across chunk boundaries, while
-    //   still preserving `context_after` verbatim in the output JSON); retries
-    //   transient transport errors (`is_retryable_interval_transport_error`) up
-    //   to `options.max_transport_retries` times with
+    //   prior `JP -> EN` continuity (`<context_before>`) and upcoming lookahead
+    //   continuity (`<context_after>`, populated from up to
+    //   `options.rolling_context_lines` upcoming interval lines plus the
+    //   interval's trailing `context_after`, without leaking stale pre-existing
+    //   `en` on untranslated target lines); retries transient transport errors
+    //   (`is_retryable_interval_transport_error`) up to
+    //   `options.max_transport_retries` times with
     //   `options.transport_retry_delay_ms` delay between attempts before giving
     //   up and returning the last `Status` (non-retryable transport errors
     //   abort immediately); retries malformed/leaked/blocked chunks up to

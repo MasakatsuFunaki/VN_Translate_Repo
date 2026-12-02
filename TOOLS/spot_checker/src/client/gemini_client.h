@@ -23,7 +23,7 @@ inline constexpr int kDefaultMaxApiRetries = vn::llm::kDefaultMaxRetries;
 inline constexpr std::chrono::milliseconds kDefaultInitialBackoff =
     vn::llm::kDefaultInitialBackoff;
 
-struct ArgonClientOptions {
+struct GeminiClientOptions {
     std::string api_key;
     std::string model{kDefaultModel};
     int max_retries = kDefaultMaxApiRetries;
@@ -40,18 +40,18 @@ struct ArgonClientOptions {
 // network I/O when `vn::llm::is_disallowed_model` rejects the configured model
 // (e.g. any `"argon"` model identifier or embedded NUL byte) or when
 // `request.thinking_level` is invalid.
-class ArgonClient final : public ILlmTransport {
+class GeminiClient final : public ILlmTransport {
 public:
-    explicit ArgonClient(ArgonClientOptions options = {});
-    explicit ArgonClient(std::string api_key,
-                         std::string model = std::string(kDefaultModel));
-    ~ArgonClient() override;
+    explicit GeminiClient(GeminiClientOptions options = {});
+    explicit GeminiClient(std::string api_key,
+                          std::string model = std::string(kDefaultModel));
+    ~GeminiClient() override;
 
-    ArgonClient(ArgonClient&&) noexcept;
-    ArgonClient& operator=(ArgonClient&&) noexcept;
+    GeminiClient(GeminiClient&&) noexcept;
+    GeminiClient& operator=(GeminiClient&&) noexcept;
 
-    ArgonClient(const ArgonClient&) = delete;
-    ArgonClient& operator=(const ArgonClient&) = delete;
+    GeminiClient(const GeminiClient&) = delete;
+    GeminiClient& operator=(const GeminiClient&) = delete;
 
     Result<LlmResponse> generate(const LlmRequest& request) override;
 

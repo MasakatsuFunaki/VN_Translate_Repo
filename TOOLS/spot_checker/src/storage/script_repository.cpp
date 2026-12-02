@@ -17,6 +17,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -591,6 +592,264 @@ void rollback_commits(IFileStore& store,
     }
 }
 
+constexpr std::string_view kStandaloneJpPronouns[] = {
+    "ぼく",     "僕",     "ボク",   "俺",     "おれ",   "オレ",   "私",
+    "わたし",   "ワタシ", "あたし", "アタシ", "わたくし", "わし",   "おいら",
+    "うち",     "ウチ",   "自分",   "拙者",   "吾輩",   "お前",   "おまえ",
+    "貴様",     "てめぇ", "てめえ", "あんた", "アンタ", "君",     "きみ",
+    "キミ",     "あなた", "貴方",
+};
+
+constexpr std::string_view kUnconditionalToxicRomajiTokens[] = {
+    "boku",   "watashi", "watakushi", "atashi", "atai",   "washi",
+    "oira",   "uchi",    "sessha",    "wagahai", "omae",  "kisama",
+    "temee",  "aitsu",   "koitsu",    "soitsu",
+};
+
+bool is_japanese_pronoun(std::string_view trimmed_jp) noexcept {
+    for (const std::string_view pron : kStandaloneJpPronouns) {
+        if (trimmed_jp == pron) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool has_ascii_alpha(std::string_view text) noexcept {
+    for (const char ch : text) {
+        if ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_non_jp_translation(std::string_view jp, std::string_view en) {
+    const std::string trimmed_en = trim_unicode(en);
+    if (trimmed_en.empty() || en == jp || trimmed_en == trim_unicode(jp)) {
+        return false;
+    }
+    return !has_japanese(en) || has_ascii_alpha(en);
+}
+
+bool is_toxic_cache_value(std::string_view key, std::string_view val) {
+    const std::string trimmed_val = trim_unicode(val);
+    if (trimmed_val.empty() || val == key || trimmed_val == trim_unicode(key)) {
+        return true;
+    }
+    if (has_japanese(val) || contains_translator_romaji_note(val)) {
+        return true;
+    }
+    if (key.find("ローマ字") != std::string_view::npos) {
+        return false;
+    }
+    for (const std::string_view tok : kUnconditionalToxicRomajiTokens) {
+        if (contains_word_ascii_ci(val, tok) &&
+            !contains_word_ascii_ci(key, tok)) {
+            return true;
+        }
+    }
+    if (key.find("鉱") == std::string_view::npos &&
+        contains_word_ascii_ci(val, "ore") &&
+        !contains_word_ascii_ci(key, "ore")) {
+        if (key.find("俺") != std::string_view::npos ||
+            key.find("オレ") != std::string_view::npos ||
+            key.find("おれ") != std::string_view::npos ||
+            contains_word_ascii_ci(val, "ore's") ||
+            to_lower_ascii(trimmed_val) == "ore") {
+            return true;
+        }
+    }
+    return false;
+}
+
+std::unordered_map<std::string, std::unordered_set<std::string>>
+collect_distinct_non_jp_translations(const bj::object& scripts_map) {
+    std::unordered_map<std::string, std::unordered_set<std::string>> by_norm_jp;
+    for (const auto& kv : scripts_map) {
+        const auto [unused_arr_k, arr] = resolve_entry_array(kv.value());
+        (void)unused_arr_k;
+        if (arr == nullptr) {
+            continue;
+        }
+        for (const auto& elem : *arr) {
+            if (!elem.is_object()) {
+                continue;
+            }
+            const auto& entry_obj = elem.as_object();
+            const std::string type = json_string_or_empty(entry_obj, "type");
+            if (type == "COMMAND" || type == "INPUT" || type == "label") {
+                continue;
+            }
+            if (const auto* hj = entry_obj.if_contains("has_jp");
+                hj != nullptr && hj->is_bool() && !hj->as_bool()) {
+                continue;
+            }
+            const auto [unused_tk, jp] = extract_jp_field(entry_obj);
+            (void)unused_tk;
+            if (!has_japanese(jp)) {
+                continue;
+            }
+            const std::string en = extract_en_field(entry_obj);
+            if (!is_non_jp_translation(jp, en)) {
+                continue;
+            }
+            const std::string norm_jp = trim_unicode(jp);
+            if (!norm_jp.empty()) {
+                by_norm_jp[norm_jp].insert(en);
+            }
+            const std::string norm_stripped =
+                trim_unicode(strip_inline_control_wrappers(jp));
+            if (!norm_stripped.empty() && norm_stripped != norm_jp) {
+                by_norm_jp[norm_stripped].insert(en);
+            }
+        }
+    }
+    return by_norm_jp;
+}
+
+Result<std::size_t> apply_improvements_to_json_root(
+    bj::object& root_obj,
+    const std::vector<Improvement>& improvements) {
+    if (improvements.empty()) {
+        return Result<std::size_t>::success(0U);
+    }
+
+    bj::object* scripts_map = resolve_scripts_map_mut(root_obj);
+    const auto pre_distinct_en =
+        collect_distinct_non_jp_translations(*scripts_map);
+
+    // Track whether all improvements touching `trim_unicode(jp)` agree on a
+    // single `improved_en` (conflicting `improved_en`s map to empty sentinel).
+    std::unordered_map<std::string, std::string> agreed_improved_by_norm_jp;
+    agreed_improved_by_norm_jp.reserve(improvements.size());
+    for (const Improvement& imp : improvements) {
+        const std::string norm_jp = trim_unicode(imp.jp_text);
+        if (norm_jp.empty()) {
+            continue;
+        }
+        const auto [it, inserted] =
+            agreed_improved_by_norm_jp.emplace(norm_jp, imp.improved_en);
+        if (!inserted && it->second != imp.improved_en) {
+            it->second.clear();
+        }
+    }
+
+    struct DuplicateRule {
+        std::string old_en;
+        std::string improved_en;
+    };
+    std::unordered_map<std::string, DuplicateRule> dup_rules;
+    dup_rules.reserve(improvements.size());
+
+    std::size_t updated_count = 0;
+    for (const Improvement& imp : improvements) {
+        if (imp.improved_en.empty()) {
+            return Result<std::size_t>::failure(
+                ErrorCode::InvalidArgument,
+                "improvement has empty improved_en for script '" +
+                    imp.script_name + "'");
+        }
+        auto* script_val = scripts_map->if_contains(imp.script_name);
+        if (script_val == nullptr) {
+            return Result<std::size_t>::failure(
+                ErrorCode::InvalidArgument,
+                "target script not found in translated_text.json: " +
+                    imp.script_name);
+        }
+        bj::array* arr = resolve_entry_array_mut(*script_val);
+        if (arr == nullptr || imp.entry_index >= arr->size() ||
+            !(*arr)[imp.entry_index].is_object()) {
+            return Result<std::size_t>::failure(
+                ErrorCode::InvalidArgument,
+                "target entry_index out of range for " + imp.script_name + "[" +
+                    std::to_string(imp.entry_index) + "]");
+        }
+
+        auto& entry_obj = (*arr)[imp.entry_index].as_object();
+        if (update_entry_translation_fields(entry_obj, imp.improved_en)) {
+            ++updated_count;
+        }
+
+        const std::string norm_jp = trim_unicode(imp.jp_text);
+        if (utf8_codepoint_count(norm_jp) < kMinUnambiguousDuplicateCodepoints) {
+            continue;
+        }
+        const auto agreed_it = agreed_improved_by_norm_jp.find(norm_jp);
+        if (agreed_it == agreed_improved_by_norm_jp.end() ||
+            agreed_it->second.empty()) {
+            continue;
+        }
+        const auto pre_it = pre_distinct_en.find(norm_jp);
+        if (pre_it != pre_distinct_en.end()) {
+            if (pre_it->second.size() > 1U) {
+                continue;
+            }
+            if (pre_it->second.size() == 1U) {
+                const std::string& only_en = *pre_it->second.begin();
+                if (only_en != imp.old_en && only_en != imp.improved_en) {
+                    continue;
+                }
+            }
+        }
+        dup_rules.try_emplace(
+            imp.jp_text, DuplicateRule{imp.old_en, imp.improved_en});
+    }
+
+    if (!dup_rules.empty()) {
+        for (auto& kv : *scripts_map) {
+            bj::array* arr = resolve_entry_array_mut(kv.value());
+            if (arr == nullptr) {
+                continue;
+            }
+            for (auto& elem : *arr) {
+                if (!elem.is_object()) {
+                    continue;
+                }
+                auto& entry_obj = elem.as_object();
+                const auto [unused_tk, jp] = extract_jp_field(entry_obj);
+                (void)unused_tk;
+                if (jp.empty()) {
+                    continue;
+                }
+                const auto rule_it = dup_rules.find(jp);
+                if (rule_it == dup_rules.end()) {
+                    continue;
+                }
+                const DuplicateRule& rule = rule_it->second;
+                const std::string cur_en = extract_en_field(entry_obj);
+                if (cur_en == rule.old_en || cur_en == jp ||
+                    cur_en == rule.improved_en) {
+                    if (update_entry_translation_fields(entry_obj,
+                                                        rule.improved_en)) {
+                        ++updated_count;
+                    }
+                }
+            }
+        }
+    }
+
+    return Result<std::size_t>::success(updated_count);
+}
+
+std::vector<std::string> build_cache_probe_keys(std::string_view raw_jp) {
+    std::vector<std::string> keys;
+    auto push_unique = [&](std::string candidate) {
+        if (candidate.empty()) {
+            return;
+        }
+        if (std::find(keys.begin(), keys.end(), candidate) == keys.end()) {
+            keys.push_back(std::move(candidate));
+        }
+    };
+    const std::string stripped = strip_inline_control_wrappers(raw_jp);
+    push_unique(std::string(raw_jp));
+    push_unique(stripped);
+    push_unique(trim_unicode(raw_jp));
+    push_unique(trim_unicode(stripped));
+    return keys;
+}
+
 }  // namespace
 
 ScriptRepository::ScriptRepository(IFileStore& store, ICryptSync& crypt) noexcept
@@ -829,88 +1088,15 @@ Result<std::string> ScriptRepository::apply_improvements_memory(
         return Result<std::string>::success(std::string(translated_json_utf8));
     }
 
-    bj::object* scripts_map = resolve_scripts_map_mut(root.as_object());
-
-    struct DuplicateRule {
-        std::string old_en;
-        std::string improved_en;
-    };
-    std::unordered_map<std::string, std::vector<DuplicateRule>> dup_rules;
-    dup_rules.reserve(improvements.size());
-
-    std::size_t updated_count = 0;
-    for (const Improvement& imp : improvements) {
-        if (imp.improved_en.empty()) {
-            return Result<std::string>::failure(
-                ErrorCode::InvalidArgument,
-                "improvement has empty improved_en for script '" +
-                    imp.script_name + "'");
-        }
-        auto* script_val = scripts_map->if_contains(imp.script_name);
-        if (script_val == nullptr) {
-            return Result<std::string>::failure(
-                ErrorCode::InvalidArgument,
-                "target script not found in translated_text.json: " +
-                    imp.script_name);
-        }
-        bj::array* arr = resolve_entry_array_mut(*script_val);
-        if (arr == nullptr || imp.entry_index >= arr->size() ||
-            !(*arr)[imp.entry_index].is_object()) {
-            return Result<std::string>::failure(
-                ErrorCode::InvalidArgument,
-                "target entry_index out of range for " + imp.script_name + "[" +
-                    std::to_string(imp.entry_index) + "]");
-        }
-
-        auto& entry_obj = (*arr)[imp.entry_index].as_object();
-        if (update_entry_translation_fields(entry_obj, imp.improved_en)) {
-            ++updated_count;
-        }
-        if (!imp.jp_text.empty()) {
-            dup_rules[imp.jp_text].push_back(
-                DuplicateRule{imp.old_en, imp.improved_en});
-        }
+    const Result<std::size_t> upd_res =
+        apply_improvements_to_json_root(root.as_object(), improvements);
+    if (!upd_res.is_ok()) {
+        return Result<std::string>::failure(upd_res.status());
     }
-
-    if (!dup_rules.empty()) {
-        for (auto& kv : *scripts_map) {
-            bj::array* arr = resolve_entry_array_mut(kv.value());
-            if (arr == nullptr) {
-                continue;
-            }
-            for (auto& elem : *arr) {
-                if (!elem.is_object()) {
-                    continue;
-                }
-                auto& entry_obj = elem.as_object();
-                const auto [unused_tk, jp] = extract_jp_field(entry_obj);
-                (void)unused_tk;
-                if (jp.empty()) {
-                    continue;
-                }
-                const auto rule_it = dup_rules.find(jp);
-                if (rule_it == dup_rules.end()) {
-                    continue;
-                }
-                const std::string cur_en = extract_en_field(entry_obj);
-                for (const DuplicateRule& rule : rule_it->second) {
-                    if (cur_en == rule.old_en || cur_en == jp ||
-                        cur_en == rule.improved_en) {
-                        if (update_entry_translation_fields(entry_obj,
-                                                            rule.improved_en)) {
-                            ++updated_count;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     if (out_script_entries_updated != nullptr) {
-        *out_script_entries_updated = updated_count;
+        *out_script_entries_updated = upd_res.value();
     }
-    if (updated_count == 0) {
+    if (upd_res.value() == 0U) {
         return Result<std::string>::success(std::string(translated_json_utf8));
     }
     return Result<std::string>::success(serialize_json_with_style(root, style));
@@ -1007,12 +1193,41 @@ Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(
         return Result<SyncCounts>::failure(orig_translated_res.status());
     }
 
+    const JsonFormatStyle tt_style =
+        detect_json_format_style(orig_translated_res.value());
+    const std::string_view tt_body =
+        strip_utf8_bom(orig_translated_res.value());
+    boost::system::error_code tt_ec;
+    bj::value tt_root =
+        bj::parse(bj::string_view(tt_body.data(), tt_body.size()), tt_ec);
+    if (tt_ec) {
+        return Result<SyncCounts>::failure(
+            ErrorCode::CorruptJson,
+            "invalid JSON in translated_text.json: " + tt_ec.message());
+    }
+    if (!tt_root.is_object()) {
+        return Result<SyncCounts>::failure(
+            ErrorCode::CorruptJson,
+            "translated_text.json root must be a JSON object");
+    }
+
     SyncCounts counts;
-    const auto new_translated_res = apply_improvements_memory(
-        orig_translated_res.value(), improvements,
-        &counts.script_entries_updated);
-    if (!new_translated_res.is_ok()) {
-        return Result<SyncCounts>::failure(new_translated_res.status());
+    const Result<std::size_t> upd_res =
+        apply_improvements_to_json_root(tt_root.as_object(), improvements);
+    if (!upd_res.is_ok()) {
+        return Result<SyncCounts>::failure(upd_res.status());
+    }
+    counts.script_entries_updated = upd_res.value();
+
+    std::unordered_set<std::string> ambiguous_norm_jps;
+    {
+        const auto post_distinct_en = collect_distinct_non_jp_translations(
+            *resolve_scripts_map(tt_root.as_object()));
+        for (const auto& [norm_key, en_set] : post_distinct_en) {
+            if (en_set.size() > 1U) {
+                ambiguous_norm_jps.insert(norm_key);
+            }
+        }
     }
 
     std::vector<PendingFileCommit> commits;
@@ -1020,7 +1235,7 @@ Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(
         commits.push_back(PendingFileCommit{
             translated_path,
             orig_translated_res.value(),
-            new_translated_res.value(),
+            serialize_json_with_style(tt_root, tt_style),
         });
     }
 
@@ -1047,22 +1262,46 @@ Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(
         OrderedStringMap& cache_map = map_res.value();
         std::size_t file_updates = 0;
         for (const Improvement& imp : improvements) {
-            if (!imp.jp_text.empty()) {
-                if (const std::string* cur = cache_map.find(imp.jp_text);
-                    cur != nullptr && *cur != imp.improved_en) {
-                    cache_map.set(imp.jp_text, imp.improved_en);
-                    ++file_updates;
-                }
-            }
+            const std::string norm_jp = trim_unicode(imp.jp_text);
+            const std::string norm_stripped =
+                trim_unicode(strip_inline_control_wrappers(imp.jp_text));
+            const bool is_homograph =
+                ambiguous_norm_jps.count(norm_jp) != 0U ||
+                (!norm_stripped.empty() &&
+                 ambiguous_norm_jps.count(norm_stripped) != 0U);
+            const bool is_pronoun =
+                is_japanese_pronoun(norm_jp) ||
+                (!norm_stripped.empty() && is_japanese_pronoun(norm_stripped));
 
-            const std::string stripped_jp =
-                strip_inline_control_wrappers(imp.jp_text);
-            if (!stripped_jp.empty() && stripped_jp != imp.jp_text) {
-                if (const std::string* cur = cache_map.find(stripped_jp);
-                    cur != nullptr && *cur != imp.improved_en &&
-                    (*cur == imp.old_en ||
-                     *cur == strip_speaker_prefix_body(imp.old_en))) {
-                    cache_map.set(stripped_jp, imp.improved_en);
+            for (const std::string& probe_key :
+                 build_cache_probe_keys(imp.jp_text)) {
+                const std::string* cur = cache_map.find(probe_key);
+                if (cur == nullptr) {
+                    continue;
+                }
+                if (is_toxic_cache_value(probe_key, *cur)) {
+                    if (is_homograph || is_pronoun) {
+                        if (cache_map.erase(probe_key)) {
+                            ++file_updates;
+                        }
+                    } else if (*cur != imp.improved_en) {
+                        cache_map.set(probe_key, imp.improved_en);
+                        ++file_updates;
+                    }
+                    continue;
+                }
+                if (is_homograph || is_japanese_pronoun(probe_key)) {
+                    continue;
+                }
+                if (probe_key == imp.jp_text) {
+                    if (*cur != imp.improved_en) {
+                        cache_map.set(probe_key, imp.improved_en);
+                        ++file_updates;
+                    }
+                } else if (*cur != imp.improved_en &&
+                           (*cur == imp.old_en ||
+                            *cur == strip_speaker_prefix_body(imp.old_en))) {
+                    cache_map.set(probe_key, imp.improved_en);
                     ++file_updates;
                 }
             }

@@ -23,7 +23,7 @@ class IClock;
 class ILogSink;
 
 // Optional outer boundary ports for deterministic component testing. Any null
-// pointer defaults to its production implementation (`ArgonClient`,
+// pointer defaults to its production implementation (`GeminiClient`,
 // `DiskFileStore`, `BatchProcessCryptSync`, `SystemClock`, `ConsoleLogSink`).
 struct SpotCheckerDependencies {
     ILlmTransport* transport = nullptr;
@@ -62,7 +62,7 @@ public:
     //   scan report ONLY to `config().out_path`; if `config().out_path.empty()`,
     //   performs zero disk writes anywhere. Never writes or modifies any file
     //   inside `config().game_dir`.
-    // - Otherwise: resumes from any existing `argon_spot_check.json` (returning
+    // - Otherwise: resumes from any existing `spot_check.json` (returning
     //   `ErrorCode::CorruptCheckpoint` if corrupt), enforces `max_windows`,
     //   `max_api_calls`, and incremental-run `max_budget_eur` (stopping cleanly
     //   with checkpoint persisted and pending `auto_apply` sync completed when
@@ -78,33 +78,38 @@ public:
     //   never enter LLM prompts while short non-H dirty/crude banter is checked
     //   intact without redaction.
     // - Progressive content-refusal recovery (`LlmResponse::content_blocked`,
-    //   activated strictly on refusal and never on normal windows):
+    //   activated strictly on refusal and never on normal windows — Bisect-First,
+    //   Strip-Last):
     //   1. Stage 1 Radar refusal: records call/token usage, logs a warning, and
     //      falls back to deterministic statistical hotspot order so no candidate
     //      passage is dropped before Stage 2.
-    //   2. Stage 2 context-stripped retry: if a window with non-empty
+    //   2. Stage 2 bisection with context intact: if a multi-line window with
+    //      `length > kDefaultMinBlockedSplitLines` is refused, splits
+    //      `[offset, offset + length)` at `length / 2` into two context-bearing
+    //      child sub-windows (`force_no_context = false`) pushed to the front
+    //      of the work queue without marking visited and without consuming
+    //      `max_windows` on the split parent, so clean halves retain full
+    //      `<context_before>` and `<context_after>`.
+    //   3. Stage 2 leaf context-stripped retry: if an un-splittable leaf span
+    //      (`length <= kDefaultMinBlockedSplitLines`) with non-empty
     //      `context_before` or `context_after` is refused (and `max_api_calls`
-    //      allows), retries that target window once with zero surrounding
-    //      context (`context_before = 0`, `context_after = 0`).
-    //   3. Stage 2 narrow bisection on persistent refusal: if a context-free
-    //      window is still refused and `length > kDefaultMinBlockedSplitLines`,
-    //      splits `[offset, offset + length)` at `length / 2` into two
-    //      context-free child sub-windows pushed to the front of the work queue
-    //      without marking visited and without consuming `max_windows` on the
-    //      split parent.
+    //      / `max_budget_eur` allow), retries that leaf once with zero
+    //      surrounding context while retaining the full system prompt and
+    //      `<name_reference>` glossary.
     //   4. Stage 2 leaf blocked-span tracking & model-aware resume: if a
     //      context-free leaf (`length <= kDefaultMinBlockedSplitLines`) is
     //      persistently refused, records it in `blocked_offsets` /
     //      `blocked_spans` and `windows_blocked` / `lines_blocked` (never in
     //      `checked_offsets` / `checked_spans` or `windows_checked` /
-    //      `lines_checked`), persists checkpoint state, skips `blocked_spans`
-    //      when resuming with the same `config().model`, and automatically
-    //      re-queues `blocked_spans` when resuming with a different
-    //      `config().model` (clearing any newly checked span from
+    //      `lines_checked`), clips subsequent windows' surrounding context at
+    //      confirmed blocked spans, persists checkpoint state, skips
+    //      `blocked_spans` when resuming with the same `config().model`, and
+    //      automatically re-queues `blocked_spans` when resuming with a
+    //      different `config().model` (clearing any newly checked span from
     //      `blocked_spans` on success).
     Result<SpotCheckReport> run();
 
-    // Offline apply mode (`--apply`): loads `argon_spot_check.json`, writes all
+    // Offline apply mode (`--apply`): loads `spot_check.json`, writes all
     // recorded improvements idempotently into `translated_text.json`,
     // `translation_cache_*.json`, and `.json.enc` without making any LLM calls,
     // and returns exact delta counts (`0` on an already-synced second run).

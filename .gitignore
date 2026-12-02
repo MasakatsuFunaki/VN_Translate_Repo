@@ -11,6 +11,8 @@
 !/tools/llm_client/
 !/TOOLS/spot_checker/
 !/tools/spot_checker/
+/tools/local_llm/
+/tools/proposals/
 
 # The aggregate install tree the root build.py stages -- build output, and the
 # release artifact is built from it rather than committed.
@@ -100,12 +102,14 @@ amakano2pe/map_images/
 **/narrative_patched/
 **/_debug_title_originals/
 **/script_output/extracted_text.json
+**/script_output/spot_check.json
 **/script_output/argon_spot_check.json
 **/script_output/narrative_candidates.json
 **/script_output/narrative_scanned.json
 **/script_output/*_report.txt
 **/script_output/last_gemini_translate/
 **/script_output/last_anthropic_translate/
+**/script_output/h_scenes/
 EXTRAVAGANZA_02_MUSHIGURUI_HD10/choices/
 **/translations.tsv
 **/translation_table.tsv

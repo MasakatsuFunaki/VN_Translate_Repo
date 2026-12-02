@@ -5,7 +5,7 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-#include "client/argon_client.h"
+#include "client/gemini_client.h"
 
 #include "common/utf8_text.h"
 #include "vn/llm/llm_client.h"
@@ -26,12 +26,12 @@ constexpr int kHttpOkMax = 299;
 
 }  // namespace
 
-struct ArgonClient::Impl {
-    ArgonClientOptions options;
+struct GeminiClient::Impl {
+    GeminiClientOptions options;
     std::string init_model_error;
     std::unique_ptr<vn::llm::ILlmClient> client;
 
-    explicit Impl(ArgonClientOptions opts) : options(std::move(opts)) {
+    explicit Impl(GeminiClientOptions opts) : options(std::move(opts)) {
         try {
             vn::llm::ensure_supported_model(options.model);
         } catch (const vn::llm::LlmError& ex) {
@@ -139,21 +139,21 @@ struct ArgonClient::Impl {
     }
 };
 
-ArgonClient::ArgonClient(ArgonClientOptions options)
+GeminiClient::GeminiClient(GeminiClientOptions options)
     : impl_(std::make_unique<Impl>(std::move(options))) {}
 
-ArgonClient::ArgonClient(std::string api_key, std::string model)
-    : ArgonClient(ArgonClientOptions{std::move(api_key), std::move(model)}) {}
+GeminiClient::GeminiClient(std::string api_key, std::string model)
+    : GeminiClient(GeminiClientOptions{std::move(api_key), std::move(model)}) {}
 
-ArgonClient::~ArgonClient() = default;
-ArgonClient::ArgonClient(ArgonClient&&) noexcept = default;
-ArgonClient& ArgonClient::operator=(ArgonClient&&) noexcept = default;
+GeminiClient::~GeminiClient() = default;
+GeminiClient::GeminiClient(GeminiClient&&) noexcept = default;
+GeminiClient& GeminiClient::operator=(GeminiClient&&) noexcept = default;
 
-Result<LlmResponse> ArgonClient::generate(const LlmRequest& request) {
+Result<LlmResponse> GeminiClient::generate(const LlmRequest& request) {
     return impl_->generate(request);
 }
 
-std::string ArgonClient::resolve_gemini_api_key(
+std::string GeminiClient::resolve_gemini_api_key(
     const std::filesystem::path& dotenv_override) {
     return vn::llm::resolve_gemini_api_key(dotenv_override);
 }

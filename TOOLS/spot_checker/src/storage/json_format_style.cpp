@@ -100,6 +100,16 @@ void OrderedStringMap::set(std::string key, std::string value) {
     }
 }
 
+bool OrderedStringMap::erase(std::string_view key) {
+    const auto it = values_.find(std::string(key));
+    if (it == values_.end()) {
+        return false;
+    }
+    values_.erase(it);
+    keys_.erase(std::remove(keys_.begin(), keys_.end(), key), keys_.end());
+    return true;
+}
+
 Result<OrderedStringMap> parse_ordered_json_string_map(
     std::string_view raw_json,
     std::string_view source_label) {

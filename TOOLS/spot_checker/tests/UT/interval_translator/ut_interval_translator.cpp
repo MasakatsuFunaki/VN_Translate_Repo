@@ -859,5 +859,12 @@ TEST(IntervalTranslatorUnit,
     }
 }
 
+TEST(IntervalTranslatorUnit,
+     SystemPromptExplicitlyFencesBothContextBeforeAndContextAfterAsReadOnly) {
+    const std::string sys = build_local_interval_system_prompt({});
+    EXPECT_NE(sys.find("<context_before>"), std::string::npos);
+    EXPECT_NE(sys.find("<context_after>"), std::string::npos);
+}
+
 }  // namespace
 }  // namespace spot_checker

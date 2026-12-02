@@ -791,7 +791,7 @@ std::string serialize_checkpoint_json(const CheckpointState& state) {
     bj::object root;
     root["game_dir"] = to_bj_sv(state.game_dir);
     root["model"] = to_bj_sv(state.model.empty()
-                                 ? kDefaultArgonModel
+                                 ? kDefaultGeminiModel
                                  : std::string_view(state.model));
     root["mode"] = to_bj_sv(state.mode.empty()
                                 ? kDefaultMode

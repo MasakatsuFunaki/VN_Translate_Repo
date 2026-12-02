@@ -20,13 +20,13 @@
 namespace spot_checker {
 
 inline constexpr std::string_view kDefaultModel = vn::llm::kDefaultModel;
-inline constexpr std::string_view kDefaultArgonModel = kDefaultModel;
+inline constexpr std::string_view kDefaultGeminiModel = kDefaultModel;
 inline constexpr std::string_view kDefaultThinkingLevel =
     vn::llm::kDefaultThinkingLevel;
-inline constexpr std::string_view kDefaultArgonHost =
+inline constexpr std::string_view kDefaultGeminiHost =
     "generativelanguage.googleapis.com";
-inline constexpr std::string_view kDefaultArgonPort = "443";
-inline constexpr std::string_view kDefaultArgonBasePath = "/v1beta/models";
+inline constexpr std::string_view kDefaultGeminiPort = "443";
+inline constexpr std::string_view kDefaultGeminiBasePath = "/v1beta/models";
 
 inline constexpr double kDefaultZThreshold = 0.0;
 inline constexpr double kDefaultMinConfidence = 0.85;
@@ -78,7 +78,7 @@ enum class ValidationRejection {
 // Returns stable snake_case identifier for `code` (e.g. "quote_envelope_mismatch").
 std::string_view to_string(ValidationRejection code) noexcept;
 
-// Returns true iff `category` is one of the 6 shipped `argon_spot_check.json`
+// Returns true iff `category` is one of the 6 shipped `spot_check.json`
 // defect categories:
 //   - "mistranslation"
 //   - "broken_callback"
@@ -264,7 +264,7 @@ struct SpotCheckConfig {
     double max_budget_eur = kDefaultMaxBudgetEur;
     std::size_t periodic_sync_interval = kDefaultPeriodicSyncInterval;
     std::string out_path;
-    std::string model{kDefaultArgonModel};
+    std::string model{kDefaultGeminiModel};
     std::string thinking_level{kDefaultThinkingLevel};
 };
 

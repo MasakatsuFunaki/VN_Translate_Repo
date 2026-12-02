@@ -98,6 +98,27 @@ TEST(JsonFormatStyle, PreservesInsertionOrderAcrossInPlaceUpdatesAndEscapes) {
     EXPECT_EQ(reparsed.value().keys(), expected_keys);
     ASSERT_NE(reparsed.value().find("あ"), nullptr);
     EXPECT_EQ(*reparsed.value().find("あ"), "Updated \"A\"\nLine 2");
+
+    // Erase missing, middle, head, and tail keys while preserving insertion order.
+    EXPECT_FALSE(map.erase("missing"));
+    EXPECT_TRUE(map.erase("か"));
+    EXPECT_FALSE(map.contains("か"));
+    EXPECT_EQ(map.keys(), (std::vector<std::string>{"ん", "あ", "さ", "た"}));
+
+    EXPECT_TRUE(map.erase("ん"));
+    EXPECT_TRUE(map.erase("た"));
+    EXPECT_EQ(map.keys(), (std::vector<std::string>{"あ", "さ"}));
+
+    // Re-inserting a previously erased key appends at the tail.
+    map.set("ん", "Reinserted N");
+    EXPECT_EQ(map.keys(), (std::vector<std::string>{"あ", "さ", "ん"}));
+
+    EXPECT_TRUE(map.erase("あ"));
+    EXPECT_TRUE(map.erase("さ"));
+    EXPECT_TRUE(map.erase("ん"));
+    EXPECT_TRUE(map.empty());
+    EXPECT_FALSE(map.erase("ん"));
+    EXPECT_EQ(serialize_ordered_json_string_map(map, style), "{}\n");
 }
 
 TEST(JsonFormatStyle, RejectsCorruptAndNonObjectJsonWithSourceLabel) {

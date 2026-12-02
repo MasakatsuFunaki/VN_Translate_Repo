@@ -11,7 +11,7 @@
 #include "checker/prompt_codec.h"
 #include "checker/spot_check_checkpoint.h"
 #include "checker/window_planner.h"
-#include "client/argon_client.h"
+#include "client/gemini_client.h"
 #include "common/utf8_text.h"
 #include "common/win32_cli_env.h"
 #include "detector/h_scene_dumper.h"
@@ -56,7 +56,7 @@ constexpr std::size_t kBisectHalfDivisor = 2;
 constexpr std::size_t kProgressBufferBytes = 256;
 constexpr std::string_view kScriptOutputDir = "script_output";
 constexpr std::string_view kDefaultHScenesDir = "h_scenes";
-constexpr std::string_view kDefaultCheckpointFilename = "argon_spot_check.json";
+constexpr std::string_view kDefaultCheckpointFilename = "spot_check.json";
 constexpr std::string_view kHotspotModeName = "hotspot";
 constexpr std::string_view kLinearModeName = "linear";
 constexpr std::string_view kDefaultBlockReason = "CONTENT_BLOCKED";
@@ -392,11 +392,11 @@ struct SpotChecker::Impl {
         if (transport != nullptr) {
             return *transport;
         }
-        ArgonClientOptions opts;
+        GeminiClientOptions opts;
         opts.model = config.model;
         opts.clock = clock;
         opts.log_sink = log_sink;
-        owned_transport = std::make_unique<ArgonClient>(std::move(opts));
+        owned_transport = std::make_unique<GeminiClient>(std::move(opts));
         transport = owned_transport.get();
         return *transport;
     }
@@ -567,6 +567,7 @@ struct SpotChecker::Impl {
         }
 
         std::vector<bool> h_scene_mask;
+        std::vector<bool> context_barrier_mask(working_entries.size(), false);
         IntervalTracker h_scene_tracker;
         rep.h_scene_spans = detect_h_scene_spans(working_entries);
         if (config.skip_h_scenes) {
@@ -577,6 +578,17 @@ struct SpotChecker::Impl {
                     working_entries.size(), saturated_add(h_off, h_len));
                 for (std::size_t idx = h_off; idx < h_end; ++idx) {
                     h_scene_mask[idx] = true;
+                    context_barrier_mask[idx] = true;
+                }
+            }
+        }
+        if (prev_res.value().has_value() &&
+            prev_res.value()->model == config.model) {
+            for (const auto& [b_off, b_len] : blocked_bookkeeper.spans()) {
+                const std::size_t b_end = std::min(
+                    working_entries.size(), saturated_add(b_off, b_len));
+                for (std::size_t idx = b_off; idx < b_end; ++idx) {
+                    context_barrier_mask[idx] = true;
                 }
             }
         }
@@ -1039,7 +1051,7 @@ struct SpotChecker::Impl {
                                                    cur_len,
                                                    req_before,
                                                    req_after,
-                                                   h_mask_ptr);
+                                                   &context_barrier_mask);
             if (slice.target.empty()) {
                 continue;
             }
@@ -1110,55 +1122,13 @@ struct SpotChecker::Impl {
             record_llm_usage(
                 llm_res.value(), false, run_usage, rep.token_usage);
 
-            if (llm_res.value().content_blocked &&
-                (!prompt_slice.context_before.empty() ||
-                 !prompt_slice.context_after.empty())) {
-                const std::string_view ctx_reason =
-                    llm_res.value().finish_reason.empty()
-                        ? kDefaultBlockReason
-                        : std::string_view(llm_res.value().finish_reason);
-                if (config.max_api_calls > 0 &&
-                    run_usage.api_calls >= config.max_api_calls) {
-                    log_sink->warn(
-                        "[Window offset=" + std::to_string(cur_offset) +
-                        ", len=" + std::to_string(slice.target.size()) +
-                        "] Content blocked with context (" +
-                        std::string(ctx_reason) +
-                        "); max_api_calls reached before context-stripped retry");
-                    break;
-                }
-                if (budget_cap_reached(run_usage, config)) {
-                    log_budget_stop();
-                    break;
-                }
-                log_sink->warn(
-                    "[Window offset=" + std::to_string(cur_offset) +
-                    ", len=" + std::to_string(slice.target.size()) +
-                    "] Content blocked with context (" +
-                    std::string(ctx_reason) +
-                    "); retrying target window without surrounding context");
-                slice.context_before.clear();
-                slice.context_after.clear();
-                prompt_slice.context_before.clear();
-                prompt_slice.context_after.clear();
-
-                llm_res = invoke_llm(build_spot_check_user_prompt(
-                    prompt_slice, config.fix_punctuation));
-                if (!llm_res.is_ok()) {
-                    flush_pending_sync_on_abort();
-                    return Result<SpotCheckReport>::failure(llm_res.status());
-                }
-                record_llm_usage(
-                    llm_res.value(), false, run_usage, rep.token_usage);
-            }
-
             if (llm_res.value().content_blocked) {
-                const std::string_view reason =
-                    llm_res.value().finish_reason.empty()
-                        ? kDefaultBlockReason
-                        : std::string_view(llm_res.value().finish_reason);
                 const std::size_t target_len = slice.target.size();
                 if (target_len > kDefaultMinBlockedSplitLines) {
+                    const std::string_view reason =
+                        llm_res.value().finish_reason.empty()
+                            ? kDefaultBlockReason
+                            : std::string_view(llm_res.value().finish_reason);
                     const std::size_t left_len =
                         target_len / kBisectHalfDivisor;
                     const std::size_t right_offset = cur_offset + left_len;
@@ -1166,16 +1136,16 @@ struct SpotChecker::Impl {
                     log_sink->warn(
                         "[Window offset=" + std::to_string(cur_offset) +
                         ", len=" + std::to_string(target_len) +
-                        "] Content blocked without context (" +
-                        std::string(reason) + "); bisecting into [" +
+                        "] Content blocked (" + std::string(reason) +
+                        "); bisecting with context into [" +
                         std::to_string(cur_offset) + ", +" +
                         std::to_string(left_len) + ") and [" +
                         std::to_string(right_offset) + ", +" +
                         std::to_string(right_len) + ")");
+                    work_queue.push_front(WorkItem{
+                        right_offset, right_len, item.force_no_context});
                     work_queue.push_front(
-                        WorkItem{right_offset, right_len, true});
-                    work_queue.push_front(
-                        WorkItem{cur_offset, left_len, true});
+                        WorkItem{cur_offset, left_len, item.force_no_context});
                     const Status split_save_st = persist_checkpoint_only();
                     if (!split_save_st.is_ok()) {
                         return Result<SpotCheckReport>::failure(split_save_st);
@@ -1183,18 +1153,74 @@ struct SpotChecker::Impl {
                     continue;
                 }
 
-                log_sink->warn(
-                    "[Window offset=" + std::to_string(cur_offset) +
-                    ", len=" + std::to_string(target_len) +
-                    "] Leaf span persistently content-blocked (" +
-                    std::string(reason) + "); recording in blocked_spans");
-                blocked_bookkeeper.record_blocked_leaf(cur_offset, target_len);
-                skip_tracker.mark_visited(cur_offset, target_len);
-                const Status blocked_save_st = persist_checkpoint_only();
-                if (!blocked_save_st.is_ok()) {
-                    return Result<SpotCheckReport>::failure(blocked_save_st);
+                if (!prompt_slice.context_before.empty() ||
+                    !prompt_slice.context_after.empty()) {
+                    const std::string_view ctx_reason =
+                        llm_res.value().finish_reason.empty()
+                            ? kDefaultBlockReason
+                            : std::string_view(llm_res.value().finish_reason);
+                    if (config.max_api_calls > 0 &&
+                        run_usage.api_calls >= config.max_api_calls) {
+                        log_sink->warn(
+                            "[Window offset=" + std::to_string(cur_offset) +
+                            ", len=" + std::to_string(target_len) +
+                            "] Leaf content blocked with context (" +
+                            std::string(ctx_reason) +
+                            "); max_api_calls reached before context-stripped retry");
+                        break;
+                    }
+                    if (budget_cap_reached(run_usage, config)) {
+                        log_budget_stop();
+                        break;
+                    }
+                    log_sink->warn(
+                        "[Window offset=" + std::to_string(cur_offset) +
+                        ", len=" + std::to_string(target_len) +
+                        "] Leaf content blocked with context (" +
+                        std::string(ctx_reason) +
+                        "); retrying leaf without surrounding context");
+                    slice.context_before.clear();
+                    slice.context_after.clear();
+                    prompt_slice.context_before.clear();
+                    prompt_slice.context_after.clear();
+
+                    llm_res = invoke_llm(build_spot_check_user_prompt(
+                        prompt_slice, config.fix_punctuation));
+                    if (!llm_res.is_ok()) {
+                        flush_pending_sync_on_abort();
+                        return Result<SpotCheckReport>::failure(
+                            llm_res.status());
+                    }
+                    record_llm_usage(
+                        llm_res.value(), false, run_usage, rep.token_usage);
                 }
-                continue;
+
+                if (llm_res.value().content_blocked) {
+                    const std::string_view reason =
+                        llm_res.value().finish_reason.empty()
+                            ? kDefaultBlockReason
+                            : std::string_view(llm_res.value().finish_reason);
+                    log_sink->warn(
+                        "[Window offset=" + std::to_string(cur_offset) +
+                        ", len=" + std::to_string(target_len) +
+                        "] Leaf span persistently content-blocked (" +
+                        std::string(reason) + "); recording in blocked_spans");
+                    blocked_bookkeeper.record_blocked_leaf(
+                        cur_offset, target_len);
+                    skip_tracker.mark_visited(cur_offset, target_len);
+                    const std::size_t blocked_end = std::min(
+                        working_entries.size(),
+                        saturated_add(cur_offset, target_len));
+                    for (std::size_t idx = cur_offset; idx < blocked_end;
+                         ++idx) {
+                        context_barrier_mask[idx] = true;
+                    }
+                    const Status blocked_save_st = persist_checkpoint_only();
+                    if (!blocked_save_st.is_ok()) {
+                        return Result<SpotCheckReport>::failure(blocked_save_st);
+                    }
+                    continue;
+                }
             }
 
             rep.editable_lines_unlocked += slice.editable_ids.size();

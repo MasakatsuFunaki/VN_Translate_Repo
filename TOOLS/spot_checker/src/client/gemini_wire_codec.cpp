@@ -5,7 +5,7 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-#include "client/argon_wire_codec.h"
+#include "client/gemini_wire_codec.h"
 
 #include "vn/llm/gemini_wire_codec.h"
 #include "vn/llm/llm_client.h"
@@ -21,7 +21,7 @@ constexpr int kHttpOkMax = 299;
 
 }  // namespace
 
-std::string build_argon_request_json(const LlmRequest& request) {
+std::string build_gemini_request_json(const LlmRequest& request) {
     vn::llm::LlmRequest vn_req;
     vn_req.system_prompt = request.system_prompt;
     vn_req.user_prompt = request.user_prompt;
@@ -35,8 +35,8 @@ std::string build_argon_request_json(const LlmRequest& request) {
     return vn::llm::build_gemini_request_json(vn_req);
 }
 
-Result<LlmResponse> parse_argon_response_json(std::string_view raw_json,
-                                              int http_status) {
+Result<LlmResponse> parse_gemini_response_json(std::string_view raw_json,
+                                               int http_status) {
     try {
         vn::llm::LlmResponse parsed =
             vn::llm::parse_gemini_response_json(raw_json, http_status);

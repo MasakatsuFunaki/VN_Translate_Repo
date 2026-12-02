@@ -266,9 +266,13 @@ std::string default_editorial_rules_prompt(bool fix_punctuation) {
         "   DO NOT touch it. Never make lateral synonym swaps or stylistic edits just for the sake\n"
         "   of changing words. Only output a fix for lines marked [EDITABLE SUSPECT] when there is\n"
         "   an objective improvement with confidence >= 0.85.\n"
-        "6. PURE ASCII FORMATTING: Use '--' for em-dashes, '...' for ellipses, and straight ASCII\n"
-        "   quotes (\" and '). Preserve outer quotation marks on spoken dialogue. Never include\n"
-        "   parenthetical romaji glosses or translator notes.\n";
+        "6. PURE ASCII FORMATTING & INLINE ENGINE TOKENS: Use '--' for em-dashes, '...' for\n"
+        "   ellipses, and straight ASCII quotes (\" and '). Preserve outer quotation marks on\n"
+        "   spoken dialogue, and use single quotes ('...') for nested quotes (such as 『...』)\n"
+        "   inside outer \"...\" dialogue. Preserve all inline VN engine control tokens and\n"
+        "   placeholders (such as %N, %s, %d, $&, $str0..$str99, [r], [p], [l], [np], <N>,\n"
+        "   \\n, \\@, ＊Ａ, ＊Ｂ) verbatim in exact count and order -- NEVER strip or alter them.\n"
+        "   Never include parenthetical romaji glosses or translator notes.\n";
     if (!fix_punctuation) {
         rules +=
             "7. DO NOT FIX PUNCTUATION, DASHES, ELLIPSES, BRACKETS, OR PARENTHESES: Never output\n"

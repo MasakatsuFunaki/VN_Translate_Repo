@@ -11,9 +11,11 @@
 // Compile-time physical insulation gate: include EVERY public header first and
 // reject the build immediately if any Windows, WinSock, WinCrypt, OpenSSL, or
 // Boost header/macro leaked across the public boundary.
+#include "vn/llm/batch_text_codec.h"
 #include "vn/llm/gemini_wire_codec.h"
 #include "vn/llm/llm_client.h"
 #include "vn/llm/llm_types.h"
+#include "vn/llm/text_guard.h"
 #include "vn/llm/zero_thought_guard.h"
 
 #ifdef min
@@ -869,6 +871,723 @@ TEST(ModelBaselineGauntletUt, AcceptsValidBaselineAndRejectsAllSixDegradationMod
         seven_lines, kHealthyGauntletThoughts);
     EXPECT_FALSE(short_verdict.passed);
     EXPECT_FALSE(short_verdict.failures.empty());
+}
+
+TEST(TextGuardUt, RomajiAndNoteGuardEnforcesWordBoundariesMineralExemptionAndWhitelist) {
+    struct RomajiCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason expected_reason;
+    };
+    constexpr RomajiCase kCases[] = {
+        {"english_bokeh_not_boku",
+         "背景のボケが綺麗だ。",
+         "The background bokeh looks crisp.",
+         PreCacheRejectReason::None},
+        {"english_before_more_bore_wash_even_with_ore_in_jp",
+         "俺は顔を洗った。",
+         "Before I wash my face, tell me more -- do not bore me.",
+         PreCacheRejectReason::None},
+        {"untagged_boku_rejected",
+         "ぼくは知らない。",
+         "Wait, boku did not know about that.",
+         PreCacheRejectReason::RomajiPronoun},
+        {"untagged_watashi_capitalized_rejected",
+         "私は学生です。",
+         "Watashi is a second-year student.",
+         PreCacheRejectReason::RomajiPronoun},
+        {"untagged_omae_in_quotes_rejected",
+         "「お前は誰だ！」",
+         "\"Who do you think omae is?!\"",
+         PreCacheRejectReason::RomajiPronoun},
+        {"literal_ascii_token_in_jp_exempted",
+         "パスワードはBOKUだ。",
+         "The password is boku.",
+         PreCacheRejectReason::None},
+        {"metalinguistic_romaji_in_jp_exempted",
+         "ローマ字で書くとwatashiになる。",
+         "In romaji it is written watashi.",
+         PreCacheRejectReason::None},
+        {"ore_on_kanji_ore_with_money_kanji_rejected",
+         "俺はお金がない",
+         "I swear ore has no money left.",
+         PreCacheRejectReason::RomajiOreHomograph},
+        {"ore_on_katakana_ore_with_stone_and_iron_still_rejected",
+         "オレは石と鉄を運ぶ",
+         "I haul stone, iron, and ore.",
+         PreCacheRejectReason::RomajiOreHomograph},
+        {"ore_on_hiragana_ore_rejected",
+         "おれの番だ。",
+         "Now it is ore turn.",
+         PreCacheRejectReason::RomajiOreHomograph},
+        {"mid_sentence_capitalized_ore_without_jp_ore_rejected",
+         "そんなことは言っていない。",
+         "Wait, Ore never said anything like that.",
+         PreCacheRejectReason::RomajiOreHomograph},
+        {"possessive_ores_without_jp_ore_rejected",
+         "こちらの責任だ。",
+         "That mistake is ore's fault.",
+         PreCacheRejectReason::RomajiOreHomograph},
+        {"mineral_kanji_kou_in_tekkouseki_exempts_ore",
+         "俺はこの鉄鉱石を運ぶ。",
+         "I will haul this iron ore.",
+         PreCacheRejectReason::None},
+        {"sentence_initial_ore_without_jp_ore_accepted",
+         "貴重な資源だ。",
+         "Ore from this mountain vein is unusually pure.",
+         PreCacheRejectReason::None},
+        {"lowercase_mineral_ore_without_jp_ore_accepted",
+         "山で資源を掘る。",
+         "They mine copper ore in the hills.",
+         PreCacheRejectReason::None},
+        {"parenthetical_tl_colon_note_rejected",
+         "ひどいサメ肌。",
+         "Terrible sharkskin (TL: rough skin).",
+         PreCacheRejectReason::TranslatorNote},
+        {"bracketed_tn_note_rejected",
+         "先輩がた",
+         "You upperclassmen [T/N: plural suffix]",
+         PreCacheRejectReason::TranslatorNote},
+        {"parenthetical_note_colon_rejected",
+         "桜の季節",
+         "Cherry season (Note: early April).",
+         PreCacheRejectReason::TranslatorNote},
+        {"parenthetical_lit_dot_rejected",
+         "猫の手も借りたい",
+         "Swamped with work (lit. want to borrow a cat's paw).",
+         PreCacheRejectReason::TranslatorNote},
+        {"parenthetical_romaji_colon_rejected",
+         "碧緋",
+         "Hekihi (romaji: hekihi).",
+         PreCacheRejectReason::TranslatorNote},
+        {"legitimate_parenthetical_prose_accepted",
+         "みゆきがエクスタシーに達した（嘘）。",
+         "Miyuki reached ecstasy (not) -- (literally speaking).",
+         PreCacheRejectReason::None},
+        {"unwhitelisted_hyphenated_onii_chan_rejected",
+         "「お兄ちゃん！」",
+         "\"Onii-chan!\"",
+         PreCacheRejectReason::RomajiKinshipOrInterjection},
+        {"unwhitelisted_unhyphenated_oneesan_rejected",
+         "お姉さんが来た。",
+         "My oneesan just arrived.",
+         PreCacheRejectReason::RomajiKinshipOrInterjection},
+        {"unwhitelisted_interjection_naruhodo_rejected",
+         "なるほど、そういうことか。",
+         "Naruhodo, so that is what happened.",
+         PreCacheRejectReason::RomajiKinshipOrInterjection},
+        {"standalone_english_nee_maiden_name_accepted",
+         "旧姓は田中。",
+         "Mary Smith, nee Tanaka.",
+         PreCacheRejectReason::None},
+    };
+
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict v = check_romaji_or_note_leak(tc.jp, tc.en);
+        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
+            << v.detail;
+        EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
+    }
+
+    const std::vector<std::string_view> whitelist = {"onii-chan", "ojou-sama"};
+    const PreCacheVerdict allowed_kinship = check_romaji_or_note_leak(
+        "「お兄ちゃん、お嬢様！」", "\"Onii-chan, Ojou-sama!\"", whitelist);
+    EXPECT_TRUE(allowed_kinship.accepted) << allowed_kinship.detail;
+    EXPECT_EQ(allowed_kinship.reason, PreCacheRejectReason::None);
+
+    const PreCacheVerdict unwhitelisted_imouto = check_romaji_or_note_leak(
+        "妹が笑った。", "My imouto laughed.", whitelist);
+    EXPECT_FALSE(unwhitelisted_imouto.accepted);
+    EXPECT_EQ(unwhitelisted_imouto.reason,
+              PreCacheRejectReason::RomajiKinshipOrInterjection);
+}
+
+TEST(TextGuardUt, LeakedJapaneseScannerCoversAllSixBlocksBoundariesAndUtf8Seams) {
+    struct LeakedCase {
+        const char* label;
+        std::string_view en;
+        bool allow_outer_corner_quotes;
+        bool reject_fullwidth_ascii;
+        bool expected_leaked;
+    };
+    constexpr LeakedCase kCases[] = {
+        {"clean_ascii_prose",
+         "\"Hello, world!\" -- 100% pure ASCII.",
+         false, true, false},
+        {"non_jp_latin1_utf8_e_acute",
+         "Caf\xC3\xA9 au lait",
+         false, true, false},
+        {"just_below_cjk_symbols_u2fff",
+         "Border \xE2\xBF\xBF ok",
+         false, true, false},
+        {"just_above_katakana_u3100",
+         "Border \xE3\x84\x80 ok",
+         false, true, false},
+        {"partial_cjk_unified_leak",
+         "Hello, 人見",
+         false, true, true},
+        {"punctuation_folded_hiragana_echo",
+         "\"...どうして?\"",
+         false, true, true},
+        {"katakana_leak",
+         "Wait for キリ!",
+         false, true, true},
+        {"halfwidth_katakana_a",
+         "Signal ｱ detected",
+         false, true, true},
+        {"halfwidth_katakana_first_u_ff66_even_when_fullwidth_opted_out",
+         "Edge \xEF\xBD\xA6",
+         false, false, true},
+        {"halfwidth_katakana_last_u_ff9f",
+         "Edge \xEF\xBE\x9F",
+         false, true, true},
+        {"halfwidth_prolonged_mark_u_ff70",
+         "Long \xEF\xBD\xB0",
+         false, false, true},
+        {"katakana_prolonged_mark_u_30fc",
+         "Long ー vowel",
+         false, true, true},
+        {"ideographic_iteration_mark_u_3005",
+         "Day by 々",
+         false, true, true},
+        {"hiragana_iteration_mark_u_309d",
+         "Repeat \xE3\x82\x9D",
+         false, true, true},
+        {"katakana_iteration_mark_u_30fd",
+         "Repeat \xE3\x83\xBD",
+         false, true, true},
+        {"cjk_ext_a_first_u_3400",
+         "ExtA \xE3\x90\x80",
+         false, true, true},
+        {"cjk_ext_a_last_u_4dbf",
+         "ExtA \xE4\xB6\xBF",
+         false, true, true},
+        {"cjk_unified_first_u_4e00",
+         "Kanji 一",
+         false, true, true},
+        {"cjk_unified_last_u_9fff",
+         "Kanji \xE9\xBF\xBF",
+         false, true, true},
+        {"cjk_ext_b_surrogate_plane_u_20bb7",
+         "Yoshinoya \xF0\xA0\xAE\xB7",
+         false, true, true},
+        {"cjk_fullwidth_space_u_3000",
+         "Sugamo\xE3\x80\x80Mutsuki",
+         false, true, true},
+        {"cjk_ideographic_period_u_3002",
+         "End of line。",
+         false, true, true},
+        {"fullwidth_ascii_exclamation_rejected_by_default",
+         "Hello！",
+         false, true, true},
+        {"fullwidth_ascii_latin_a_allowed_when_opted_out",
+         "Grade Ａ",
+         false, false, false},
+        {"outer_corner_quotes_rejected_by_default",
+         "「Hello, world.」",
+         false, true, true},
+        {"outer_single_corner_quotes_allowed_when_enabled",
+         "  「Hello, world.」  ",
+         true, true, false},
+        {"outer_double_corner_quotes_allowed_when_enabled",
+         "『Hello, world.』",
+         true, true, false},
+        {"outer_corner_quotes_with_inner_kanji_still_rejected",
+         "「Hello, 人見」",
+         true, true, true},
+        {"unclosed_outer_corner_quote_rejected",
+         "「Hello, world.",
+         true, true, true},
+        {"interior_corner_quotes_still_rejected",
+         "He said 「Hello」.",
+         true, true, true},
+        {"utf8_lone_continuation_0x80_seam",
+         "Bad \x80 byte",
+         false, true, true},
+        {"utf8_0xff_byte_seam",
+         "Bad \xFF byte",
+         false, true, true},
+        {"utf8_truncated_three_byte_kanji_at_eof",
+         "Truncated \xE4\xBA",
+         false, true, true},
+        {"utf8_surrogate_half_u_d800_rejected",
+         "Surrogate \xED\xA0\x80",
+         false, true, true},
+        {"utf8_overlong_slash_c0_af_rejected",
+         "Overlong \xC0\xAF",
+         false, true, true},
+    };
+
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(has_leaked_japanese(tc.en, tc.allow_outer_corner_quotes,
+                                      tc.reject_fullwidth_ascii),
+                  tc.expected_leaked);
+    }
+}
+
+TEST(TextGuardUt, GlossaryDriftGuardEnforcesForbiddenDriftsPronounSafetyAndClauseOpeners) {
+    const std::vector<GlossaryGuardRule> rules = {
+        {"兎蛙", {"Toa"}, {"Towa", "Togawa", "Usagawa", "Usakawa"}, {}, true},
+        {"遠矢", {"Tooya"}, {"Toya"}, {"十夜"}, true},
+        {"寧", {"Nei"}, {"Yasushi"}, {"丁寧"}, true},
+        {"夜月神社", {"Yozuki Shrine"}, {"Yotsuki Shrine"}, {}, false},
+        {"クロ", {"Kuro"}, {}, {}, true},
+    };
+
+    struct DriftCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason expected_reason;
+    };
+    constexpr DriftCase kCases[] = {
+        {"canonical_toa_accepted",
+         "兎蛙は微笑んだ。",
+         "Toa smiled.",
+         PreCacheRejectReason::None},
+        {"plural_family_surname_accepted",
+         "兎蛙は代々続く家系だ。",
+         "The Toas come from an old family lineage.",
+         PreCacheRejectReason::None},
+        {"canonical_name_after_willplus_percent_n_linebreak_accepted",
+         "クロ＝ボケ%N兎蛙＝ツッコミ",
+         "Kuro = Funny Man%NToa = Straight Man",
+         PreCacheRejectReason::None},
+        {"elongated_shout_and_sfx_tilde_clause_openers_accepted",
+         "「おーい、兎蛙～！」",
+         "\"Hey, Toaaa~~~ That worked! *Nom*...\"",
+         PreCacheRejectReason::None},
+        {"forbidden_drift_togawa_rejected",
+         "兎蛙は微笑んだ。",
+         "Togawa smiled.",
+         PreCacheRejectReason::GlossaryForbiddenDrift},
+        {"forbidden_drift_towa_rejected_mid_sentence",
+         "兎蛙を見た。",
+         "I looked over at Towa.",
+         PreCacheRejectReason::GlossaryForbiddenDrift},
+        {"english_toward_and_towel_never_match_towa_and_pronoun_accepted",
+         "兎蛙はタオルへ歩いた。",
+         "He walked toward the towel.",
+         PreCacheRejectReason::None},
+        {"first_person_pronoun_i_accepted_when_toa_omitted",
+         "兎蛙は頷いた。",
+         "I nodded quietly.",
+         PreCacheRejectReason::None},
+        {"quote_opener_and_senpai_title_accepted",
+         "「兎蛙先輩、おはよう」",
+         "\"Good morning, Senpai.\"",
+         PreCacheRejectReason::None},
+        {"clause_openers_after_bang_quote_dash_ellipsis_and_weekday_accepted",
+         "「待って！」兎蛙は月曜日に振り返った。",
+         "\"Stop!\" Gently, he turned back -- Maybe on Monday... Definitely.",
+         PreCacheRejectReason::None},
+        {"sibling_glossary_character_kuro_accepted_when_toa_uses_pronoun",
+         "兎蛙はクロを見た。",
+         "He looked straight at Kuro.",
+         PreCacheRejectReason::None},
+        {"closing_quote_after_comma_does_not_mask_unknown_alias",
+         "「おはよう」と兎蛙は言った。",
+         "\"Good morning,\" Kawazu said.",
+         PreCacheRejectReason::GlossaryUnknownAlias},
+        {"mid_sentence_unknown_proper_noun_alias_rejected",
+         "兎蛙に声をかけた。",
+         "I called out to Usagi.",
+         PreCacheRejectReason::GlossaryUnknownAlias},
+        {"tooya_drifted_to_toya_without_toya_in_jp_rejected",
+         "遠矢が笑った。",
+         "Toya laughed.",
+         PreCacheRejectReason::GlossaryForbiddenDrift},
+        {"tooya_and_toya_cooccurring_in_jp_allows_both_names",
+         "遠矢と十夜が笑った。",
+         "Tooya and Toya laughed.",
+         PreCacheRejectReason::None},
+        {"superstring_negative_guard_teinei_suppresses_nei_rule",
+         "丁寧にお辞儀した。",
+         "She bowed politely to Yasushi.",
+         PreCacheRejectReason::None},
+        {"uncovered_nei_outside_teinei_still_rejects_yasushi",
+         "寧は丁寧にお辞儀した。",
+         "Yasushi bowed politely.",
+         PreCacheRejectReason::GlossaryForbiddenDrift},
+        {"non_person_place_canonical_present_accepted",
+         "夜月神社へ向かう。",
+         "We headed toward Yozuki Shrine.",
+         PreCacheRejectReason::None},
+        {"non_person_place_missing_canonical_rejected",
+         "夜月神社へ向かう。",
+         "We headed toward the old hill shrine.",
+         PreCacheRejectReason::GlossaryMissingCanonical},
+    };
+
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict v = check_glossary_drift(tc.jp, tc.en, rules);
+        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
+            << v.detail;
+        EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
+    }
+}
+
+TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnvelopes) {
+    struct ParityCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason expected_reason;
+    };
+    constexpr ParityCase kCases[] = {
+        {"percent_n_preserved",
+         "第一位%N第二位",
+         "1st Place%N2nd Place",
+         PreCacheRejectReason::None},
+        {"percent_n_dropped_rejected",
+         "第一位%N第二位",
+         "1st Place / 2nd Place",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"printf_percent_s_and_d_preserved",
+         "%sを%d個手に入れた。",
+         "Obtained %d %s.",
+         PreCacheRejectReason::None},
+        {"printf_percent_d_dropped_rejected",
+         "%sを%d個手に入れた。",
+         "Obtained %s.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"dollar_amp_and_dollar_str_digits_multiset_preserved",
+         "$&は$str01と$str12を選んだ。",
+         "$& chose $str12 and $str01.",
+         PreCacheRejectReason::None},
+        {"dollar_str_index_mutated_rejected",
+         "$str01を選んだ。",
+         "Chose $str02.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"kirikiri_tags_newline_backslash_at_and_angle_n_preserved",
+         "一行目[r]\n二行目[p][l][np]\\@<N>",
+         "Line one[r]\nLine two[p][l][np]\\@<N>",
+         PreCacheRejectReason::None},
+        {"kirikiri_tag_dropped_rejected",
+         "待って[r]行くよ[p]",
+         "Wait[r] let's go",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"siglus_namae_macros_a_and_b_preserved",
+         "「おはよう、＊Ａ、＊Ｂ」",
+         "\"Good morning, ＊Ａ, ＊Ｂ.\"",
+         PreCacheRejectReason::None},
+        {"siglus_namae_macro_a_dropped_rejected",
+         "「おはよう、＊Ａ」",
+         "\"Good morning.\"",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"unbalanced_unescaped_double_quote_rejected",
+         "「おはよう」",
+         "\"Good morning.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"escaped_inner_double_quotes_stay_balanced",
+         "「『挨拶』だ」",
+         "\"It is \\\"greeting\\\" time.\"",
+         PreCacheRejectReason::None},
+        {"jp_single_corner_brackets_require_outer_double_quotes",
+         "「おはよう」",
+         "Good morning.",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
+        {"jp_double_corner_brackets_accept_single_quotes",
+         "『さよなら』",
+         "'Goodbye.'",
+         PreCacheRejectReason::None},
+        {"jp_double_corner_brackets_accept_double_quotes",
+         "『さよなら』",
+         "\"Goodbye.\"",
+         PreCacheRejectReason::None},
+        {"unbracketed_narration_with_contraction_apostrophe_accepted",
+         "まだ終わっていない。",
+         "It isn't over yet.",
+         PreCacheRejectReason::None},
+    };
+
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict v = check_control_and_quote_parity(tc.jp, tc.en);
+        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
+            << v.detail;
+        EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
+    }
+
+    ControlQuoteParityOptions soft_wrap_opts;
+    soft_wrap_opts.check_newline_parity = false;
+    const PreCacheVerdict rewrapped = check_control_and_quote_parity(
+        "一行目\n二行目", "Single reflowed English line.", soft_wrap_opts);
+    EXPECT_TRUE(rewrapped.accepted) << rewrapped.detail;
+}
+
+TEST(TextGuardUt, UnifiedPreCacheGuardIntegratesAllChecksAndSiglusMacrosEndToEnd) {
+    PreCacheGuardOptions opts;
+    opts.glossary_rules = {
+        {"兎蛙", {"Toa"}, {"Towa", "Togawa", "Usagawa", "Usakawa"}, {}, true},
+        {"人見", {"Hitomi"}, {}, {}, true},
+    };
+
+    static constexpr char kEmbeddedNulEnRaw[] = "Hello\0world";
+    constexpr std::string_view kEmbeddedNulEn(
+        kEmbeddedNulEnRaw, sizeof(kEmbeddedNulEnRaw) - 1U);
+
+    struct UnifiedCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason expected_reason;
+    };
+    const UnifiedCase cases[] = {
+        {"empty_en_for_non_empty_jp_rejected",
+         "おはよう。",
+         "   \t\r\n ",
+         PreCacheRejectReason::EmptyTranslation},
+        {"embedded_nul_in_en_rejected",
+         "おはよう。",
+         kEmbeddedNulEn,
+         PreCacheRejectReason::EmbeddedNullByte},
+        {"untranslated_exact_jp_echo_rejected",
+         "「……どうして？」",
+         "「……どうして？」",
+         PreCacheRejectReason::UntranslatedEcho},
+        {"pure_ascii_identity_line_accepted",
+         "OK",
+         "OK",
+         PreCacheRejectReason::None},
+        {"punctuation_folded_jp_echo_rejected",
+         "「……どうして？」",
+         "\"...どうして?\"",
+         PreCacheRejectReason::LeakedJapanese},
+        {"partial_cjk_leak_rejected",
+         "こんにちは、人見先生。",
+         "Hello, 人見.",
+         PreCacheRejectReason::LeakedJapanese},
+        {"siglus_namae_macro_in_jp_and_en_accepted_end_to_end",
+         "「おはよう、＊Ａ」",
+         "\"Good morning, ＊Ａ.\"",
+         PreCacheRejectReason::None},
+        {"spurious_siglus_namae_macro_not_in_jp_rejected",
+         "「おはよう」",
+         "\"Good morning, ＊Ａ.\"",
+         PreCacheRejectReason::LeakedJapanese},
+        {"valid_line_after_failures_accepted",
+         "「兎蛙、おはよう%N元気？」",
+         "\"Good morning, Toa.%NHow are you?\"",
+         PreCacheRejectReason::None},
+    };
+
+    for (const auto& tc : cases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict v = check_pre_cache_line(tc.jp, tc.en, opts);
+        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
+            << v.detail;
+        EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
+        if (!v.accepted) {
+            EXPECT_FALSE(reject_reason_name(v.reason).empty());
+            EXPECT_FALSE(v.detail.empty());
+        }
+    }
+}
+
+TEST(BatchTextCodecUt, TryDecodeUtf8CodepointEnforcesRfc3629SeamsAndRecoversAfterInvalidByte) {
+    static constexpr char kNulAndMaxAscii[] = "\0\x7F";
+    const std::string_view nul_and_del(kNulAndMaxAscii, sizeof(kNulAndMaxAscii) - 1U);
+    std::size_t idx = 0U;
+    char32_t cp = U'X';
+    ASSERT_TRUE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
+    EXPECT_EQ(cp, U'\0');
+    EXPECT_EQ(idx, 1U);
+    ASSERT_TRUE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
+    EXPECT_EQ(cp, U'\x7F');
+    EXPECT_EQ(idx, 2U);
+    EXPECT_FALSE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
+    EXPECT_EQ(idx, 2U);
+
+    struct ValidScalarCase {
+        const char* label;
+        std::string_view bytes;
+        char32_t expected_cp;
+    };
+    constexpr ValidScalarCase kValidCases[] = {
+        {"min_two_byte_u0080", "\xC2\x80", 0x0080U},
+        {"max_two_byte_u07ff", "\xDF\xBF", 0x07FFU},
+        {"min_three_byte_u0800", "\xE0\xA0\x80", 0x0800U},
+        {"before_surrogates_ud7ff", "\xED\x9F\xBF", 0xD7FFU},
+        {"after_surrogates_ue000", "\xEE\x80\x80", 0xE000U},
+        {"max_three_byte_uffff", "\xEF\xBF\xBF", 0xFFFFU},
+        {"min_four_byte_u10000", "\xF0\x90\x80\x80", 0x10000U},
+        {"max_unicode_u10ffff", "\xF4\x8F\xBF\xBF", 0x10FFFFU},
+    };
+    for (const auto& tc : kValidCases) {
+        SCOPED_TRACE(tc.label);
+        std::size_t pos = 0U;
+        char32_t out = 0U;
+        ASSERT_TRUE(try_decode_utf8_codepoint(tc.bytes, pos, out));
+        EXPECT_EQ(out, tc.expected_cp);
+        EXPECT_EQ(pos, tc.bytes.size());
+    }
+
+    struct InvalidUtf8Case {
+        const char* label;
+        std::string_view bytes;
+    };
+    constexpr InvalidUtf8Case kInvalidCases[] = {
+        {"empty_input", ""},
+        {"lone_continuation_0x80", "\x80"},
+        {"invalid_lead_0xff", "\xFF"},
+        {"overlong_nul_c0_80", "\xC0\x80"},
+        {"overlong_del_c1_bf", "\xC1\xBF"},
+        {"truncated_two_byte_lead", "\xC3"},
+        {"two_byte_bad_trail", "\xC3("},
+        {"overlong_three_byte_e0_80_80", "\xE0\x80\x80"},
+        {"utf16_high_surrogate_ed_a0_80", "\xED\xA0\x80"},
+        {"utf16_low_surrogate_ed_bf_bf", "\xED\xBF\xBF"},
+        {"truncated_three_byte_tail", "\xE3\x81"},
+        {"overlong_four_byte_f0_80_80_80", "\xF0\x80\x80\x80"},
+        {"above_max_unicode_f4_90_80_80", "\xF4\x90\x80\x80"},
+        {"truncated_four_byte_tail", "\xF0\x9F\x98"},
+    };
+    for (const auto& tc : kInvalidCases) {
+        SCOPED_TRACE(tc.label);
+        std::size_t pos = 0U;
+        char32_t sentinel = 0x1234U;
+        EXPECT_FALSE(try_decode_utf8_codepoint(tc.bytes, pos, sentinel));
+        EXPECT_EQ(pos, 0U);
+        EXPECT_EQ(sentinel, 0x1234U);
+    }
+
+    // Valid -> Failing -> Valid stream seam: stepping 1 byte past ill-formed lead
+    // resumes clean decoding on the immediately following valid scalar.
+    const std::string_view mixed = "A\xC3(é";
+    std::size_t stream_pos = 0U;
+    char32_t decoded = 0U;
+    ASSERT_TRUE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
+    EXPECT_EQ(decoded, U'A');
+    EXPECT_FALSE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
+    EXPECT_EQ(stream_pos, 1U);
+    ++stream_pos;
+    ASSERT_TRUE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
+    EXPECT_EQ(decoded, U'(');
+    ASSERT_TRUE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
+    EXPECT_EQ(decoded, U'é');
+    EXPECT_EQ(stream_pos, mixed.size());
+}
+
+TEST(BatchTextCodecUt, FoldedLatinAndTypographyCanonicalizePinnedVectorsIdempotentlyAndPreserveEngineTokens) {
+    auto fold_sample = [](std::string_view src) {
+        std::string out;
+        std::size_t i = 0U;
+        while (i < src.size()) {
+            const std::size_t start = i;
+            char32_t cp = 0U;
+            if (!try_decode_utf8_codepoint(src, i, cp)) {
+                out.push_back(src[i++]);
+                continue;
+            }
+            if (cp < 0x80U) {
+                out.push_back(static_cast<char>(cp));
+                continue;
+            }
+            if (append_folded_latin_diacritic(cp, out) ||
+                append_folded_common_typography(cp, out)) {
+                continue;
+            }
+            out.append(src.substr(start, i - start));
+        }
+        return out;
+    };
+
+    const std::string pinned = fold_sample(
+        "«Café\u00A0Alexandria»—Harue’s crêpe, naïve façade, señor Ōtori, "
+        "Tōya, Ægir, œuf, ß, Ł? Wait…\u3000now〜!\u200B\uFEFF");
+    EXPECT_EQ(
+        pinned,
+        "\"Cafe Alexandria\"--Harue's crepe, naive facade, senor Otori, "
+        "Toya, AEgir, oeuf, ss, Ł? Wait... now~!");
+    // Quotient canonicalizer idempotence (`N(N(x)) == N(x)`) paired with pinned vector above:
+    EXPECT_EQ(fold_sample(pinned), pinned);
+
+    // Engine-specific codepoints (`U+00D7` ×, `U+00F7` ÷, `U+2025` ‥, `「」`, `℃`, CJK)
+    // must return false so per-game wrappers retain exact charset control.
+    std::string untouched;
+    for (char32_t cp : {U'A', U'\u00D7', U'\u00F7', U'\u2025', U'「', U'」', U'\u2103', U'桜'}) {
+        EXPECT_FALSE(append_folded_latin_diacritic(cp, untouched));
+        EXPECT_FALSE(append_folded_common_typography(cp, untouched));
+    }
+    EXPECT_TRUE(untouched.empty());
+}
+
+TEST(BatchTextCodecUt, UnwrapMarkdownCodeFenceHandlesClosedUnclosedTruncatedAndInlineBackticks) {
+    struct FenceCase {
+        const char* label;
+        std::string_view input;
+        std::string_view expected;
+    };
+    constexpr FenceCase kCases[] = {
+        {"plain_unfenced_returned_verbatim", "1. First.\n2. Second.\n", "1. First.\n2. Second.\n"},
+        {"closed_fence_with_lang_tag_and_outer_unicode_space",
+         "\u3000 ```text\r\n1. First.\n2. Second.\n```\n ",
+         "1. First.\n2. Second.\n"},
+        {"unclosed_max_tokens_fence_unwrapped",
+         "```markdown\n1. Complete.\n2. Cut mid-sen",
+         "1. Complete.\n2. Cut mid-sen"},
+        {"truncated_inside_opening_fence_header_returns_empty",
+         "```text",
+         ""},
+        {"single_line_inline_code_not_mistaken_for_block_fence",
+         "```1. Inline```",
+         "```1. Inline```"},
+        {"invalid_backtick_in_info_string_rejected",
+         "```bad`info\n1. First.\n```",
+         "```bad`info\n1. First.\n```"},
+    };
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(unwrap_markdown_code_fence(tc.input), tc.expected);
+    }
+}
+
+TEST(BatchTextCodecUt, ParseNumberedLineOpenerSeparatesValidOpenersFromMalformedAndContinuations) {
+    struct OpenerCase {
+        const char* label;
+        std::string_view line;
+        NumberedOpenerKind expected_kind;
+        int expected_number;
+        std::string_view expected_body;
+    };
+    constexpr OpenerCase kCases[] = {
+        {"ascii_dot_opener", "1. First line.", NumberedOpenerKind::ValidItem, 1, "First line."},
+        {"ascii_paren_opener", "2) Second line.", NumberedOpenerKind::ValidItem, 2, "Second line."},
+        {"ascii_colon_opener", "40: Final batch item.", NumberedOpenerKind::ValidItem, 40, "Final batch item."},
+        {"italic_star_opener", "*1.* Italic opener.", NumberedOpenerKind::ValidItem, 1, "Italic opener."},
+        {"bold_double_star_opener", "**2.** Bold opener.", NumberedOpenerKind::ValidItem, 2, "Bold opener."},
+        {"pre_delim_closed_bold_opener", "**3**: Pre-closed stars.", NumberedOpenerKind::ValidItem, 3, "Pre-closed stars."},
+        {"fullwidth_digits_and_dot", "１０．　Fullwidth body　", NumberedOpenerKind::ValidItem, 10, "Fullwidth body"},
+        {"fullwidth_paren_and_colon", "２） Paren", NumberedOpenerKind::ValidItem, 2, "Paren"},
+        {"zero_index_preserved_for_strict_caller_rejection", "0. Zero item", NumberedOpenerKind::ValidItem, 0, "Zero item"},
+        {"int32_max_boundary_accepted", "2147483647. Max int", NumberedOpenerKind::ValidItem, 2147483647, "Max int"},
+        {"int32_max_plus_one_rejected_as_malformed", "2147483648. Overflow", NumberedOpenerKind::MalformedOpener, 0, ""},
+        {"uint64_overflow_rejected_as_malformed", "99999999999999999999. Overflow", NumberedOpenerKind::MalformedOpener, 0, ""},
+        {"negative_opener_rejected_as_malformed", "-1. Negative", NumberedOpenerKind::MalformedOpener, 0, ""},
+        {"bare_opener_at_truncation_tail", "3.", NumberedOpenerKind::BareOpenerOnly, 3, ""},
+        {"bare_opener_with_only_ideographic_space", "4. \u3000 ", NumberedOpenerKind::BareOpenerOnly, 4, ""},
+        {"bare_integer_wrapped_continuation", "12", NumberedOpenerKind::Continuation, 0, ""},
+        {"number_followed_by_word_continuation", "20 minutes later", NumberedOpenerKind::Continuation, 0, ""},
+        {"decimal_number_continuation", "3.14 in class.", NumberedOpenerKind::Continuation, 0, ""},
+        {"fullwidth_decimal_continuation", "３．５ hours", NumberedOpenerKind::Continuation, 0, ""},
+        {"clock_time_continuation", "10:30 PM", NumberedOpenerKind::Continuation, 0, ""},
+        {"negative_temperature_prose_continuation", "-5 degrees outside", NumberedOpenerKind::Continuation, 0, ""},
+    };
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.label);
+        const ParsedNumberedOpener actual = parse_numbered_line_opener(tc.line);
+        EXPECT_EQ(actual.kind, tc.expected_kind);
+        if (tc.expected_kind == NumberedOpenerKind::ValidItem ||
+            tc.expected_kind == NumberedOpenerKind::BareOpenerOnly) {
+            EXPECT_EQ(actual.number, tc.expected_number);
+            EXPECT_EQ(actual.body, tc.expected_body);
+        }
+    }
 }
 
 }  // namespace

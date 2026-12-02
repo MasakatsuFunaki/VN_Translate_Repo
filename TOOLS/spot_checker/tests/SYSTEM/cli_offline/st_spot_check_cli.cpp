@@ -104,7 +104,7 @@ std::string build_multi_schema_corpus_crlf(bool inject_defects) {
         std::string jp(r.jp);
         std::string en(r.en);
         if (inject_defects && i == 6U) {
-            jp = "「星見学園の図書室にある鍵は机の上にありますよ」";
+            jp = "「星見学園の古い図書室にある鍵は机の上にありますよ」";
             en = "\"The Hoshimi Academy library 鍵 is under the chair.\"";
         }
         oss << "   {\r\n";
@@ -128,7 +128,7 @@ std::string build_multi_schema_corpus_crlf(bool inject_defects) {
         std::string en(r.en);
         if (inject_defects && i == 3U) {
             // Cross-script duplicate JP matching `scene_01[6]`.
-            jp = "「星見学園の図書室にある鍵は机の上にありますよ」";
+            jp = "「星見学園の古い図書室にある鍵は机の上にありますよ」";
             en = "\"The Hoshimi Academy library 鍵 is under the chair.\"";
         }
         oss << "   {\r\n"
@@ -348,7 +348,7 @@ TEST(SpotCheckCliSystemTest,
     const auto game_dir = sandbox.path() / "EncryptedNovel";
 
     constexpr std::string_view kDefectJp =
-        "「星見学園の図書室にある鍵は机の上にありますよ」";
+        "「星見学園の古い図書室にある鍵は机の上にありますよ」";
     constexpr std::string_view kOldEn =
         "\"The Hoshimi Academy library 鍵 is under the chair.\"";
     constexpr std::string_view kNewEn =
@@ -367,7 +367,7 @@ TEST(SpotCheckCliSystemTest,
         "EncryptedNovel/script_output/translation_cache_anthropic.json",
         initial_cache);
 
-    // Pre-populated `argon_spot_check.json` checkpoint.
+    // Pre-populated `spot_check.json` checkpoint.
     boost::json::object imp;
     imp["global_index"] = 6;
     imp["script"] = "scene_01";
@@ -387,7 +387,7 @@ TEST(SpotCheckCliSystemTest,
 
     boost::json::object ckpt;
     ckpt["game_dir"] = wide_to_utf8(game_dir.wstring());
-    ckpt["model"] = "gemini-4-argon";
+    ckpt["model"] = "gemini-4-carbon";
     ckpt["mode"] = "hotspot";
     ckpt["total_entries"] = kSyntheticEntryCount;
     ckpt["improvements_count"] = 1;
@@ -396,7 +396,7 @@ TEST(SpotCheckCliSystemTest,
     ckpt["improvements"] = boost::json::array{imp};
 
     const auto ckpt_path = sandbox.write_bytes(
-        "EncryptedNovel/script_output/argon_spot_check.json",
+        "EncryptedNovel/script_output/spot_check.json",
         boost::json::serialize(ckpt));
 
     const std::string decrypt_bat =
