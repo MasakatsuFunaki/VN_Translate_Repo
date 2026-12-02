@@ -341,9 +341,6 @@ bj::object make_corpus_with_prepended_rows(const std::vector<bj::object>& front_
 }
 
 void seed_glossary_and_coverage_line(tr::Cache& cache) {
-    for (const auto& [jp, en] : tr::name_translations_ordered()) {
-        cache.set_default(jp, en);
-    }
     cache.set(kSharedCoverageJp, kSharedCoverageEn);
 }
 
@@ -1432,7 +1429,7 @@ TEST(OfflineTranslateAll, SeedsGlossaryAppliesPostprocessWritesTranslatedJsonAnd
     const bj::object extracted = make_corpus_with_all_speakers({
         make_entry(0, "dialogue", "太一", "「屋上へ%N行こう」"),
         make_entry(0, "narration", "", "チャイムが鳴った。\r\n"),
-        make_entry(0, "dialogue", "", "太一"),
+        make_entry(0, "name", "", "太一"),
         make_entry(0, "narration", "", "……"),
     });
     crc::write_file_text(input_path.u8string(),
@@ -1454,6 +1451,14 @@ TEST(OfflineTranslateAll, SeedsGlossaryAppliesPostprocessWritesTranslatedJsonAnd
     ASSERT_EQ(tr::translate_all(opt), tr::kExitOk);
     ASSERT_TRUE(fs::exists(output_path));
     ASSERT_TRUE(fs::exists(tsv_path));
+
+    // Dialogue cache must NEVER be polluted with speaker/homograph glossary entries.
+    const tr::Cache saved_offline_cache = tr::load_cache(cache_path.u8string());
+    EXPECT_EQ(saved_offline_cache.size(), kThreeElements);
+    EXPECT_FALSE(saved_offline_cache.contains("霧"));
+    EXPECT_FALSE(saved_offline_cache.contains("サメ"));
+    EXPECT_FALSE(saved_offline_cache.contains("みんな"));
+    EXPECT_FALSE(saved_offline_cache.contains("二人"));
 
     const bj::array out_strings = crc::json_parse_file(output_path.u8string())
                                       .as_object()
@@ -1651,11 +1656,15 @@ TEST(BatchTranslatorLive, PropagatesSlidingPreviousContextAndLookaheadAcrossBatc
     EXPECT_NE(first_prompt.find("三番目の地の文。"), std::string::npos);
     EXPECT_NE(first_prompt.find("「四番目の先輩です」"), std::string::npos);
 
-    // Call 1 (batch 2): carries <previous_context> with batch 1's English translations.
+    // Call 1 (batch 2): carries bilingual <previous_context> with batch 1's JP | EN pairs
+    // and requests 65536 maxOutputTokens at MEDIUM thinking level.
+    EXPECT_EQ(transport.requests()[0].max_output_tokens, kExpectedMaxOutputTokensCeiling);
     const std::string& second_prompt = transport.requests()[1].user_prompt;
     EXPECT_NE(second_prompt.find("<previous_context>"), std::string::npos);
-    EXPECT_NE(second_prompt.find("\"First spoken line.\""), std::string::npos);
-    EXPECT_NE(second_prompt.find("\"Second spoken line.\""), std::string::npos);
+    EXPECT_NE(second_prompt.find("[Taichi] JP: 「一発目の台詞だ」 | EN: \"First spoken line.\""),
+              std::string::npos);
+    EXPECT_NE(second_prompt.find("[Miki] JP: 「二発目の台詞よ」 | EN: \"Second spoken line.\""),
+              std::string::npos);
 
     // Final call (line 5): sliding context_window=2 keeps lines 3 & 4, dropping line 1.
     const std::string& final_prompt = transport.requests().back().user_prompt;
@@ -1720,32 +1729,41 @@ TEST(BatchTranslatorLive, FourStageContentBlockedCascadeIsolatesSingleBadLineWit
     EXPECT_EQ(report.translated_new, 8u);
     EXPECT_EQ(report.remaining_uncached, kSingleElementCount);
 
-    // Verify all 4 cascade stages fired in order on Batch 2:
-    // (1) full context + system_prompt -> (2) empty context + system_prompt ->
-    // (3) empty context + neutral_system_prompt -> (4) bisection down to size-1 leaf.
+    // Verify Two-Track Track B refusal bisection on Batch 2:
+    // - NO 4-line context-free or 4-line neutral retry!
+    // - Multi-line bisection slices (4 -> 2 + 2) retain system_prompt() + <previous_context>.
+    // - ONLY the confirmed size == 1 refused leaf (`kBlockedJp`) switches to
+    //   neutral_system_prompt() (retaining SFW <name_reference>) with empty context.
     const auto& reqs = transport.requests();
     ASSERT_GE(reqs.size(), 7u);
     EXPECT_EQ(reqs[1].system_prompt, tr::system_prompt());
     EXPECT_NE(reqs[1].user_prompt.find("<previous_context>"), std::string::npos);
     EXPECT_NE(reqs[1].user_prompt.find("<context_after>"), std::string::npos);
 
-    EXPECT_EQ(reqs[2].system_prompt, tr::system_prompt());
-    EXPECT_EQ(reqs[2].user_prompt.find("<previous_context>"), std::string::npos);
-    EXPECT_EQ(reqs[2].user_prompt.find("<context_after>"), std::string::npos);
-
-    EXPECT_EQ(reqs[3].system_prompt, tr::neutral_system_prompt());
-    EXPECT_EQ(reqs[3].user_prompt.find("<previous_context>"), std::string::npos);
-    EXPECT_EQ(reqs[3].user_prompt.find("<context_after>"), std::string::npos);
-
-    bool saw_size_one_blocked_leaf = false;
-    for (std::size_t i = 4u; i < reqs.size(); ++i) {
-        if (reqs[i].user_prompt.find(kBlockedJp) != std::string::npos &&
-            reqs[i].user_prompt.find("2.") == std::string::npos) {
-            saw_size_one_blocked_leaf = true;
-            EXPECT_EQ(reqs[i].system_prompt, tr::neutral_system_prompt());
+    std::size_t neutral_leaf_calls = 0u;
+    std::size_t contextual_subslice_calls = 0u;
+    for (std::size_t i = 2u; i < reqs.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(reqs[i].max_output_tokens, kExpectedMaxOutputTokensCeiling);
+        const bool is_multi_line =
+            reqs[i].user_prompt.find("\n2. ") != std::string::npos;
+        if (reqs[i].system_prompt == tr::neutral_system_prompt()) {
+            ++neutral_leaf_calls;
+            EXPECT_FALSE(is_multi_line);
+            EXPECT_NE(reqs[i].user_prompt.find(kBlockedJp), std::string::npos);
+            EXPECT_EQ(reqs[i].user_prompt.find("<previous_context>"), std::string::npos);
+            EXPECT_EQ(reqs[i].user_prompt.find("<context_after>"), std::string::npos);
+            EXPECT_NE(reqs[i].system_prompt.find("<name_reference>"), std::string::npos);
+        } else {
+            EXPECT_EQ(reqs[i].system_prompt, tr::system_prompt());
+            EXPECT_NE(reqs[i].user_prompt.find("<previous_context>"), std::string::npos);
+            if (is_multi_line) {
+                ++contextual_subslice_calls;
+            }
         }
     }
-    EXPECT_TRUE(saw_size_one_blocked_leaf);
+    EXPECT_EQ(neutral_leaf_calls, 1u);
+    EXPECT_GE(contextual_subslice_calls, 2u);
 
     // Innocent neighbors are translated and persisted; blocked line NEVER poisons cache.
     const tr::Cache saved_cache = tr::load_cache(opt.cache_file);
@@ -1793,14 +1811,19 @@ TEST(BatchTranslatorLive, SecondRunResumesIdempotentlyWithZeroDuplicateTransport
     const bj::object extracted = make_corpus_with_all_speakers({
         make_entry(0, "dialogue", "太一", "「再開テスト一行目」"),
         make_entry(0, "dialogue", "美希", "「再開テスト二行目」"),
+        make_entry(0, "dialogue", "見里", "「再開テスト三行目」"),
     });
     crc::write_file_text(opt.input_file,
                          crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
 
+    tr::Cache seed;
+    seed_glossary_and_coverage_line(seed);
+    tr::save_cache(seed, opt.cache_file);
+
     FakeTranslationTransport transport;
-    transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
     transport.register_translation("「再開テスト一行目」", "\"Resume test line one.\"");
     transport.register_translation("「再開テスト二行目」", "\"Resume test line two.\"");
+    transport.register_translation("「再開テスト三行目」", "\"Resume test line three.\"");
 
     tr::BatchTranslator translator(&transport);
     const tr::TranslateReport first_run = translator.run(opt);
@@ -1857,7 +1880,9 @@ TEST(BatchTranslatorLive, MaxBatchesAndMaxBudgetEurCircuitBreakersPersistCheckpo
         EXPECT_EQ(report.remaining_uncached, kTwoElements);
 
         const tr::Cache saved = tr::load_cache(opt.cache_file);
-        EXPECT_EQ(saved.size(), glossary_size() + 1u + kTwoElements);
+        EXPECT_EQ(saved.size(), 1u + kTwoElements);
+        EXPECT_FALSE(saved.contains("霧"));
+        EXPECT_FALSE(saved.contains("サメ"));
         EXPECT_TRUE(saved.contains("「バッチ上限一」"));
         EXPECT_TRUE(saved.contains("「バッチ上限二」"));
         EXPECT_FALSE(saved.contains("「バッチ上限三」"));
@@ -1992,15 +2017,20 @@ TEST(BatchTranslatorLive, ZeroThoughtCircuitBreakerAbortsCarbonMediumBatchBefore
         const bj::object extracted = make_corpus_with_all_speakers({
             make_entry(0, "dialogue", "太一", "「境界三行目一」"),
             make_entry(0, "dialogue", "美希", "「境界三行目二」"),
+            make_entry(0, "dialogue", "見里", "「境界三行目三」"),
         });
         crc::write_file_text(opt.input_file,
                              crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
 
+        tr::Cache seed;
+        seed_glossary_and_coverage_line(seed);
+        tr::save_cache(seed, opt.cache_file);
+
         FakeTranslationTransport transport;
         transport.set_thought_tokens_per_call(kZeroThoughtTokens);
-        transport.register_translation(kSharedCoverageJp, kSharedCoverageEn);
         transport.register_translation("「境界三行目一」", "\"Short slice one.\"");
         transport.register_translation("「境界三行目二」", "\"Short slice two.\"");
+        transport.register_translation("「境界三行目三」", "\"Short slice three.\"");
 
         tr::BatchTranslator translator(&transport);
         const tr::TranslateReport report = translator.run(opt);
@@ -2257,7 +2287,7 @@ TEST(BatchTranslatorLive, ZeroThoughtCircuitBreakerAbortsCarbonMediumBatchBefore
         // Only thinking-verified Batch 1 (1..16) is persisted; 0-thought Batch 2
         // (17..32) and aborted Batch 3 (33..48) NEVER enter the cache.
         const tr::Cache saved = tr::load_cache(opt.cache_file);
-        EXPECT_EQ(saved.size(), glossary_size() + 1u + kExpectedSavedNewLines);
+        EXPECT_EQ(saved.size(), 1u + kExpectedSavedNewLines);
         EXPECT_TRUE(saved.contains("「連続検証行1」"));
         EXPECT_TRUE(saved.contains("「連続検証行16」"));
         EXPECT_FALSE(saved.contains("「連続検証行17」"));
@@ -2323,20 +2353,18 @@ TEST(LiveBatchTranslator, NormalizeCacheRewritesLfToCanonicalCrlfWithoutApiCalls
         EXPECT_EQ(report.exit_code, tr::kExitOk);
         EXPECT_EQ(transport.call_count(), 0u);
         EXPECT_EQ(report.usage.api_calls, 0);
-        EXPECT_EQ(report.cached_total, glossary_size() + kTwoElements);
+        EXPECT_EQ(report.cached_total, kTwoElements);
         EXPECT_FALSE(fs::exists(fs::u8path(opt.output_file)));
         EXPECT_FALSE(fs::exists(fs::u8path(opt.tsv_file)));
 
         const crc::Bytes raw = crc::read_file(opt.cache_file);
         const std::string text(reinterpret_cast<const char*>(raw.data()), raw.size());
-        const std::string expected_prefix =
+        const std::string expected_exact =
             "{\r\n"
             " \"「最初」\": \"\\\"First.\\\"\",\r\n"
-            " \"「二番目」\": \"\\\"Second.\\\"\",\r\n";
-        ASSERT_GE(text.size(), expected_prefix.size());
-        EXPECT_EQ(text.substr(0u, expected_prefix.size()), expected_prefix);
-        ASSERT_GE(text.size(), 3u);
-        EXPECT_EQ(text.substr(text.size() - 3u), "\r\n}");
+            " \"「二番目」\": \"\\\"Second.\\\"\"\r\n"
+            "}";
+        EXPECT_EQ(text, expected_exact);
 
         std::size_t bare_lf_count = 0u;
         for (std::size_t i = 0u; i < text.size(); ++i) {
@@ -2350,4 +2378,173 @@ TEST(LiveBatchTranslator, NormalizeCacheRewritesLfToCanonicalCrlfWithoutApiCalls
         tr::save_cache(tr::load_cache(opt.cache_file), roundtrip.u8string());
         EXPECT_EQ(crc::read_file(roundtrip.u8string()), raw);
     }
+}
+
+TEST(TranslateCoreHelpers, PreCacheTextGuardAndBareNumericContinuationInvariants) {
+    // Bare numeric continuation ("12") and truncated ``` fence on MAX_TOKENS.
+    const tr::ParsedNumberedAnswer bare_num = tr::parse_numbered_response_strict(
+        "1. \"He counted up to\n12\non the rooftop.\"\n2. \"Done.\"\n",
+        /*expected=*/2);
+    EXPECT_EQ(bare_num.rejected, 0);
+    ASSERT_EQ(bare_num.entries.size(), kTwoElements);
+    EXPECT_EQ(bare_num.entries.at(1), "\"He counted up to 12 on the rooftop.\"");
+
+    tr::GeminiResponse fenced_trunc;
+    fenced_trunc.finish_reason = "MAX_TOKENS";
+    fenced_trunc.text = "```text\n1. \"Complete one.\"\n2. \"Complete two.\"\n3. \"Cut";
+    const auto salvaged = tr::extract_usable_translations(fenced_trunc, kFourElements);
+    ASSERT_EQ(salvaged.size(), kTwoElements);
+    EXPECT_EQ(salvaged.at(1), "\"Complete one.\"");
+    EXPECT_EQ(salvaged.at(2), "\"Complete two.\"");
+
+    // Bare "[Taichi]" with no spoken text must reject.
+    const tr::ParsedNumberedAnswer bare_tag = tr::parse_numbered_response_strict(
+        "1. [Taichi]\n2. \"Second.\"\n", /*expected=*/2);
+    EXPECT_GT(bare_tag.rejected, 0);
+    EXPECT_TRUE(bare_tag.entries.empty());
+
+    constexpr ValidationCase kGuardCases[] = {
+        {"valid_kurosu_taichi", "「黒須太一だ」", "\"I'm Taichi Kurosu.\"", true},
+        {"valid_mineral_ore", "「鉄鉱石を掘る」", "\"Digging up iron ore.\"", true},
+        {"reject_romaji_boku", "「僕は知らない」", "\"Boku has no idea.\"", false},
+        {"reject_romaji_ore_pronoun", "「俺はお金がない」", "\"Ore has no money.\"", false},
+        {"reject_translator_note", "「先輩」", "\"Senpai (TL: upperclassman)\"", false},
+        {"reject_kurosawa_drift", "「黒須太一だ」", "\"I'm Kurosawa Taichi.\"", false},
+        {"reject_kirishima_drift", "「桐原冬子よ」", "\"I'm Kirishima Fuyuko.\"", false},
+        {"reject_leaked_kanji_name", "「こんにちは、人見」", "\"Hello, 人見.\"", false},
+        {"reject_leaked_hiragana", "「……どうして？」", "\"...どうして?\"", false},
+        {"reject_halfwidth_katakana", "「ノイズ」", "\"Static ｱ\"", false},
+        {"reject_fullwidth_ascii", "「テスト」", "\"Test Ａ\"", false},
+        {"reject_unbalanced_quotes", "「おはよう」", "\"Good \"morning.\"", false},
+        {"reject_missing_outer_quotes", "「おはよう」", "Good morning.", false},
+    };
+    for (const ValidationCase& tc : kGuardCases) {
+        SCOPED_TRACE(tc.label);
+        std::string reason;
+        EXPECT_EQ(tr::validate_line_translation(
+                      std::string(tc.jp), std::string(tc.en), &reason),
+                  tc.expected_valid)
+            << reason;
+        EXPECT_EQ(tr::is_failed_entry(std::string(tc.jp), std::string(tc.en)),
+                  !tc.expected_valid);
+    }
+}
+
+TEST(BatchTranslatorLive, ContiguousReadOnlyContextAndTrackAThoughtSpiralPreserveContextAndDossier) {
+    ScopedTempDir scratch;
+    tr::GeminiTranslateOptions opt = make_live_options(scratch);
+    opt.batch_size = 4;
+    opt.context_window = 4;
+    opt.context_after_window = 4;
+    fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+    const bj::object extracted = make_corpus_with_all_speakers({
+        make_entry(0, "dialogue", "太一", "「未キャッシュ一」"),
+        make_entry(0, "dialogue", "美希", "「中間キャッシュ済み」"),
+        make_entry(0, "dialogue", "見里", "「未キャッシュ二」"),
+        make_entry(0, "dialogue", "曜子", "「未キャッシュ三」"),
+        make_entry(0, "dialogue", "冬子", "「未キャッシュ四」"),
+        make_entry(0, "narration", "", "後続ルックアヘッド行。"),
+    });
+    crc::write_file_text(opt.input_file,
+                         crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+    tr::Cache seed;
+    seed_glossary_and_coverage_line(seed);
+    seed.set("「中間キャッシュ済み」", "\"Mid-window cached turn.\"");
+    tr::save_cache(seed, opt.cache_file);
+
+    FakeTranslationTransport transport;
+    transport.register_translation("「未キャッシュ一」", "\"Uncached one.\"");
+    transport.register_translation("「未キャッシュ二」", "\"Uncached two.\"");
+    transport.register_translation("「未キャッシュ三」", "\"Uncached three.\"");
+    transport.register_translation("「未キャッシュ四」", "\"Uncached four.\"");
+    transport.register_translation("後続ルックアヘッド行。", "Lookahead narration.");
+
+    // Inject a thought-spiral ApiError ("no non-thought text output") on the first 4-target
+    // batch so Track A splits into 2 + 2 WITHOUT stripping context or system_prompt()!
+    bool injected_thought_spiral = false;
+    transport.set_custom_hook(
+        [&](std::size_t, const tr::GeminiRequest&,
+            const std::vector<std::string>& jps) -> std::optional<tr::GeminiResponse> {
+            if (!injected_thought_spiral && jps.size() == kFourElements) {
+                injected_thought_spiral = true;
+                throw tr::ApiError("response candidate contains no non-thought text output", kHttpOk);
+            }
+            return std::nullopt;
+        });
+
+    tr::BatchTranslator translator(&transport);
+    const tr::TranslateReport report = translator.run(opt);
+    EXPECT_EQ(report.exit_code, tr::kExitOk);
+    EXPECT_TRUE(injected_thought_spiral);
+    EXPECT_EQ(report.translated_new, 5u);
+    EXPECT_EQ(report.remaining_uncached, 0u);
+
+    const auto& reqs = transport.requests();
+    ASSERT_GE(reqs.size(), 4u);
+    // Call 0 (4 targets) and Call 1 (left 2 targets) both contain the inline [READ-ONLY CONTEXT]
+    // turn between target 1 ("「未キャッシュ一」") and target 2 ("「未キャッシュ二」")!
+    EXPECT_NE(
+        reqs[0].user_prompt.find(
+            "   [READ-ONLY CONTEXT] [Miki] JP: 「中間キャッシュ済み」 | EN: \"Mid-window cached turn.\""),
+        std::string::npos);
+    EXPECT_NE(
+        reqs[1].user_prompt.find(
+            "   [READ-ONLY CONTEXT] [Miki] JP: 「中間キャッシュ済み」 | EN: \"Mid-window cached turn.\""),
+        std::string::npos);
+    for (const tr::GeminiRequest& r : reqs) {
+        EXPECT_EQ(r.system_prompt, tr::system_prompt());
+        EXPECT_NE(r.user_prompt.find("<previous_context>"), std::string::npos);
+        EXPECT_EQ(r.max_output_tokens, kExpectedMaxOutputTokensCeiling);
+    }
+}
+
+TEST(BatchTranslatorLive,
+     RepeatedUncachedUtteranceInSameWindowKeepsBothNumberedTurnsWithoutSwissCheeseGap) {
+    ScopedTempDir scratch;
+    tr::GeminiTranslateOptions opt = make_live_options(scratch);
+    opt.batch_size = 5;
+    opt.context_window = 4;
+    opt.context_after_window = 2;
+    fs::create_directories(fs::u8path(opt.input_file).parent_path());
+
+    // "「……え？」" repeats uncached at turn 1 (Taichi) and turn 3 (Misato) inside
+    // the same batch window; BOTH turns must appear in <lines_to_translate> in
+    // true chronological order with zero mid-window Swiss-cheese omissions.
+    const bj::object extracted = make_corpus_with_all_speakers({
+        make_entry(0, "dialogue", "太一", "「……え？」"),
+        make_entry(0, "dialogue", "美希", "「どうしたの？」"),
+        make_entry(0, "dialogue", "見里", "「……え？」"),
+        make_entry(0, "dialogue", "曜子", "「屋上へ行こう」"),
+    });
+    crc::write_file_text(opt.input_file,
+                         crc::json_pretty(bj::value(extracted), kExtractedJsonIndent));
+
+    tr::Cache seed;
+    seed_glossary_and_coverage_line(seed);
+    tr::save_cache(seed, opt.cache_file);
+
+    FakeTranslationTransport transport;
+    transport.register_translation("「……え？」", "\"...Huh?\"");
+    transport.register_translation("「どうしたの？」", "\"What's wrong?\"");
+    transport.register_translation("「屋上へ行こう」", "\"Let's head to the roof.\"");
+
+    tr::BatchTranslator translator(&transport);
+    const tr::TranslateReport report = translator.run(opt);
+    EXPECT_EQ(report.exit_code, tr::kExitOk);
+    EXPECT_EQ(report.remaining_uncached, 0u);
+    ASSERT_EQ(transport.call_count(), 1u);
+
+    const std::string& prompt = transport.requests()[0].user_prompt;
+    const std::size_t lt_open = prompt.find("<lines_to_translate>");
+    const std::size_t lt_close = prompt.find("</lines_to_translate>");
+    ASSERT_NE(lt_open, std::string::npos);
+    ASSERT_NE(lt_close, std::string::npos);
+    const std::string lt_sec = prompt.substr(lt_open, lt_close - lt_open);
+
+    EXPECT_NE(lt_sec.find("1. [Taichi] 「……え？」\n"), std::string::npos) << lt_sec;
+    EXPECT_NE(lt_sec.find("2. [Miki] 「どうしたの？」\n"), std::string::npos) << lt_sec;
+    EXPECT_NE(lt_sec.find("3. [Misato] 「……え？」\n"), std::string::npos) << lt_sec;
+    EXPECT_NE(lt_sec.find("4. [Youko] 「屋上へ行こう」\n"), std::string::npos) << lt_sec;
 }

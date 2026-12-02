@@ -215,6 +215,9 @@ public:
 
     tr::GeminiResponse generate(const tr::GeminiRequest& request) override {
         ++calls_;
+        requests_.push_back(request);
+        wire_jsons_.push_back(
+            bj::parse(tr::build_gemini_request_json(request)).as_object());
         const std::vector<std::string> jps =
             parse_requested_escaped_jps(request.user_prompt, escaped_jp_to_en_);
         last_requested_count_ = jps.size();
@@ -248,10 +251,14 @@ public:
 
     std::size_t calls() const noexcept { return calls_; }
     std::size_t last_requested_count() const noexcept { return last_requested_count_; }
+    const std::vector<tr::GeminiRequest>& requests() const noexcept { return requests_; }
+    const std::vector<bj::object>& wire_jsons() const noexcept { return wire_jsons_; }
 
 private:
     std::unordered_map<std::string, std::string> escaped_jp_to_en_;
     std::unordered_set<std::string> blocked_escaped_jps_;
+    std::vector<tr::GeminiRequest> requests_;
+    std::vector<bj::object> wire_jsons_;
     std::size_t calls_ = 0;
     std::size_t last_requested_count_ = 0;
 };
@@ -343,6 +350,12 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
                          crc::json_pretty(bj::value(extracted_root), kExtractedJsonIndent));
     const crc::Bytes extracted_bytes_initial = crc::read_file(extracted_path.u8string());
 
+    // Pre-seed 1 mid-window line ("校舎の廊下に人影はない。") so Pass 1 Batch 1 exercises
+    // sparse [Uncached, Cached, Uncached] inline [READ-ONLY CONTEXT] wire framing!
+    tr::Cache pre_seed;
+    pre_seed.set("校舎の廊下に人影はない。", "No one in\\the\thallway.");
+    tr::save_cache(pre_seed, cache_path.u8string());
+
     FakeHttpsTransport transport;
     transport.set_mapping(kSharedCoverageJp, kSharedCoverageEn);
     transport.set_mapping("「今、何時だ？」", "“What time—is it?…”");
@@ -370,13 +383,61 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
     live_opt.context_after_window = 2;
     live_opt.max_budget_eur = kBudgetCeilingEur;
 
-    // Pass 1: 7 innocent unique strings succeed across batches + bisection;
-    // the 1 blocked H-line is isolated in blocked_lines.json and omitted from cache.
+    // Pass 1: 1 pre-seeded + 6 newly translated innocent unique strings succeed across
+    // batches + Two-Track bisection; the 1 blocked H-line is isolated in blocked_lines.json.
     tr::BatchTranslator translator(&transport);
     const tr::TranslateReport pass1 = translator.run(live_opt);
     EXPECT_EQ(pass1.blocked_count, kSingleBlockedCount);
-    EXPECT_EQ(pass1.translated_new, 7u);
+    EXPECT_EQ(pass1.translated_new, 6u);
     EXPECT_EQ(pass1.remaining_uncached, kSingleBlockedCount);
+
+    // Inspect EVERY outbound wire_request JSON emitted during Pass 1:
+    ASSERT_GE(transport.wire_jsons().size(), 5u);
+    bool saw_inline_read_only_ctx = false;
+    bool saw_bilingual_prev_ctx = false;
+    std::size_t pass1_neutral_calls = 0u;
+    for (std::size_t idx = 0u; idx < transport.wire_jsons().size(); ++idx) {
+        SCOPED_TRACE(idx);
+        const bj::object& wire = transport.wire_jsons()[idx];
+        const bj::object& gen_cfg = wire.at("generationConfig").as_object();
+        EXPECT_EQ(json_i64(gen_cfg.at("maxOutputTokens")), tr::kGeminiMaxOutputTokens);
+        EXPECT_EQ(json_sv(gen_cfg.at("thinkingConfig").as_object().at("thinkingLevel")),
+                  "MEDIUM");
+        EXPECT_EQ(wire.at("safetySettings").as_array().size(), 5u);
+
+        const std::string_view sys_txt = json_sv(
+            wire.at("systemInstruction").as_object().at("parts").as_array()[0]
+                .as_object().at("text"));
+        const std::string_view usr_txt = json_sv(
+            wire.at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                .as_object().at("text"));
+
+        if (usr_txt.find("   [READ-ONLY CONTEXT] [NARRATION] JP: 校舎の廊下に人影はない。 | EN: No one in\\the\thallway.") !=
+            std::string_view::npos) {
+            saw_inline_read_only_ctx = true;
+        }
+        if (usr_txt.find("JP: 「ここは一階よ。%N屋上に行きましょう%N先輩」 | EN: \"This is the first floor.%NLet's head to the roof,%Nsenpai.\"") !=
+            std::string_view::npos) {
+            saw_bilingual_prev_ctx = true;
+        }
+        if (sys_txt == tr::neutral_system_prompt()) {
+            ++pass1_neutral_calls;
+            // Neutral prompt is strictly last-resort on size == 1 leaf with empty context
+            // while still retaining SFW <name_reference>!
+            EXPECT_NE(sys_txt.find("<name_reference>"), std::string_view::npos);
+            EXPECT_EQ(usr_txt.find("\n2. "), std::string_view::npos);
+            EXPECT_EQ(usr_txt.find("<previous_context>"), std::string_view::npos);
+            EXPECT_EQ(usr_txt.find("<context_after>"), std::string_view::npos);
+        } else {
+            EXPECT_EQ(sys_txt, tr::system_prompt());
+            if (idx > 0u) {
+                EXPECT_NE(usr_txt.find("<previous_context>"), std::string_view::npos);
+            }
+        }
+    }
+    EXPECT_TRUE(saw_inline_read_only_ctx);
+    EXPECT_TRUE(saw_bilingual_prev_ctx);
+    EXPECT_EQ(pass1_neutral_calls, 1u);
 
     // Side-effect hygiene: input corpus untouched and zero leftover .tmp files.
     EXPECT_EQ(crc::read_file(extracted_path.u8string()), extracted_bytes_initial);
@@ -387,7 +448,12 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
 
     const tr::Cache cache_after_pass1 = tr::load_cache(cache_path.u8string());
     EXPECT_FALSE(cache_after_pass1.contains(kBlockedHLineJp));
-    EXPECT_EQ(cache_after_pass1.size(), glossary_size + 7u);
+    // Zero speaker/homograph glossary entries seeded into dialogue cache!
+    EXPECT_EQ(cache_after_pass1.size(), 7u);
+    EXPECT_FALSE(cache_after_pass1.contains("霧"));
+    EXPECT_FALSE(cache_after_pass1.contains("サメ"));
+    EXPECT_FALSE(cache_after_pass1.contains("みんな"));
+    EXPECT_FALSE(cache_after_pass1.contains("二人"));
 
     ASSERT_TRUE(fs::exists(blocked_path));
     const bj::value blocked_json = crc::json_parse_file(blocked_path.u8string());
@@ -565,4 +631,75 @@ TEST(TranslatePipelineCt, EndToEndBatchTranslateBisectionRecoveryOfflineBuildAnd
     EXPECT_EQ(lookup_utf8_in_consumer(shrunk_consumer_map, "追う"), nullptr);
 
     EXPECT_FALSE(has_any_tmp_files(sandbox.path()));
+}
+
+TEST(TranslatePipelineCt, RejectsRomajiAndSurnameDriftPoisonLinesAtPreCacheBoundary) {
+    ScopedTempDir sandbox;
+    const fs::path project_dir = sandbox.path() / "project";
+    const fs::path script_out = project_dir / "script_output";
+    fs::create_directories(script_out);
+
+    const fs::path extracted_path = script_out / "extracted_text.json";
+    const fs::path cache_path = script_out / "translation_cache_gemini.json";
+
+    bj::array strings;
+    std::int64_t next_offset = static_cast<std::int64_t>(crc::extract::GAME_START_OFFSET);
+    for (const auto& [jp_speaker, en_speaker] : tr::name_translations_ordered()) {
+        (void)en_speaker;
+        strings.push_back(make_entry(next_offset, "dialogue", jp_speaker, kSharedCoverageJp));
+        next_offset += kOffsetStride;
+    }
+    strings.push_back(make_entry(next_offset, "dialogue", "太一", "「俺はお金がない」"));
+    next_offset += kOffsetStride;
+    strings.push_back(make_entry(next_offset, "dialogue", "冬子", "「黒須太一は遅刻よ」"));
+    next_offset += kOffsetStride;
+    strings.push_back(make_entry(next_offset, "dialogue", "美希", "「鉄鉱石を見つけたよ」"));
+
+    bj::object extracted_root;
+    extracted_root["sn.bin"] = bj::object{{"strings", std::move(strings)}};
+    crc::write_file_text(extracted_path.u8string(),
+                         crc::json_pretty(bj::value(extracted_root), kExtractedJsonIndent));
+
+    FakeHttpsTransport transport;
+    transport.set_mapping(kSharedCoverageJp, kSharedCoverageEn);
+    transport.set_mapping("「俺はお金がない」", "\"Ore has no money.\"");
+    transport.set_mapping("「黒須太一は遅刻よ」", "\"Kurosawa Taichi is late.\"");
+    transport.set_mapping("「鉄鉱石を見つけたよ」", "\"I found some iron ore!\"");
+
+    tr::GeminiTranslateOptions opt;
+    opt.input_file = extracted_path.u8string();
+    opt.cache_file = cache_path.u8string();
+    opt.batch_size = 8;
+    opt.max_budget_eur = kBudgetCeilingEur;
+
+    tr::BatchTranslator translator(&transport);
+    const tr::TranslateReport report = translator.run(opt);
+    ASSERT_FALSE(transport.wire_jsons().empty());
+    bool saw_poison_targets_on_wire = false;
+    for (const bj::object& wire : transport.wire_jsons()) {
+        const bj::object& gen_cfg = wire.at("generationConfig").as_object();
+        EXPECT_EQ(json_i64(gen_cfg.at("maxOutputTokens")), tr::kGeminiMaxOutputTokens);
+        EXPECT_EQ(json_sv(gen_cfg.at("thinkingConfig").as_object().at("thinkingLevel")),
+                  "MEDIUM");
+        const std::string_view sys_txt = json_sv(
+            wire.at("systemInstruction").as_object().at("parts").as_array()[0]
+                .as_object().at("text"));
+        EXPECT_EQ(sys_txt, tr::system_prompt());
+        const std::string_view usr_txt = json_sv(
+            wire.at("contents").as_array()[0].as_object().at("parts").as_array()[0]
+                .as_object().at("text"));
+        if (usr_txt.find("「俺はお金がない」") != std::string_view::npos &&
+            usr_txt.find("「黒須太一は遅刻よ」") != std::string_view::npos) {
+            saw_poison_targets_on_wire = true;
+        }
+    }
+    EXPECT_TRUE(saw_poison_targets_on_wire);
+    EXPECT_EQ(report.translated_new, 2u);
+    EXPECT_EQ(report.remaining_uncached, 2u);
+
+    const tr::Cache saved = tr::load_cache(cache_path.u8string());
+    EXPECT_TRUE(saved.contains(kSharedCoverageJp));
+    EXPECT_TRUE(saved.contains("「鉄鉱石を見つけたよ」"));
+    EXPECT_FALSE(saved.contains("「俺はお金がない」"));
+    EXPECT_FALSE(saved.contains("「黒須太一は遅刻よ」"));
 }
