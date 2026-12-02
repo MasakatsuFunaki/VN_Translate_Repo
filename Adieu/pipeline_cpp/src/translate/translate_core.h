@@ -77,8 +77,9 @@ std::string flatten_for_log(const std::string& txt, std::size_t limit);
 Cache load_cache(const std::string& cache_file);
 void save_cache(const Cache& cache, const std::string& cache_file);
 
-// Seeds `cache` with `name_translations_ordered()` and `default_seed_translations()`
-// for any key not already present.
+// Seeds `cache` with proper-name entries from `name_translations_ordered()` and
+// `default_seed_translations()` for any key not already present, excluding
+// common nouns ("少女達", "天使", "引用") so prose lines are never poisoned.
 void seed_default_glossary(Cache& cache);
 
 std::size_t cache_entry_count(const std::string& cache_file);
@@ -98,7 +99,9 @@ std::string build_user_prompt(
     const std::vector<std::pair<std::string, std::string>>& previous_context,
     const std::vector<std::pair<std::string, std::string>>& context_after = {});
 
-std::map<int, std::string> parse_numbered_response(const std::string& response_text);
+std::map<int, std::string> parse_numbered_response(const std::string& response_text,
+                                                   int expected = 0,
+                                                   int* rejected_lines = nullptr);
 
 std::map<int, std::string> call_gemini(
     gemini::IMessageClient& client,

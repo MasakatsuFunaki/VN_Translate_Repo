@@ -44,7 +44,8 @@ adi_ct_test(ct_menu_patcher)
 target_compile_definitions(ct_menu_patcher PRIVATE
     ADIEU_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../.."
 )
-add_executable(ct_translate ct_translate.cpp ../src/apps/paths.cpp)
+add_executable(ct_translate ct_translate.cpp ../src/apps/paths.cpp ../../proxy_dll/src/translator_logic.cpp)
+target_include_directories(ct_translate PRIVATE ../../proxy_dll/src)
 target_link_libraries(ct_translate PRIVATE adi_core Boost::program_options shell32 GTest::gtest GTest::gtest_main)
 gtest_discover_tests(ct_translate PROPERTIES LABELS "CT")
 add_dependencies(ct_translate 02_translate)

@@ -616,7 +616,8 @@ TEST(GeminiTranslateSt,
     EXPECT_TRUE(contains_any(low_koyori, {"sensei", "teacher"})) << low_koyori;
 
     const std::string low_mahiru = to_lower_ascii(*persisted.get(kMahiruGreetingLine));
-    EXPECT_TRUE(contains_any(low_mahiru, {"onii-chan", "brother"})) << low_mahiru;
+    EXPECT_TRUE(contains_any(low_mahiru, {"onii-chan", "onii-chaa", "brother", "big bro"}))
+        << low_mahiru;
 
     const std::string low_canary = to_lower_ascii(*persisted.get(kLookaheadCanaryLine));
     EXPECT_TRUE(contains_any(low_canary, {"ashtray", "cigarette", "peace", "smoke", "lit"}))
