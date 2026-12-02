@@ -26,6 +26,22 @@ struct LoadedCorpus {
     std::vector<ScriptEntry> entries;
     ToneGlossary glossary;
     JsonFormatStyle translated_json_style;
+    std::string source_path;
+};
+
+struct CorpusLoadOptions {
+    // When true, retains Japanese entries even when no English translation
+    // (`translated`/`translation`/`en`) is present, while still filtering
+    // non-JP tokens, binary/PUA noise, excluded entry types, blank entries,
+    // and untranslated engine asset tokens (`_...`, `a/b`, `@+_`).
+    bool allow_untranslated = false;
+    // When true, prefers `<game_root>/script_output/extracted_text.json`
+    // directly without invoking `.json.enc` decryption, falling back to
+    // `translated_text.json` (decrypting if needed) when absent.
+    // When false, loads `translated_text.json` first (existing behavior),
+    // falling back to `extracted_text.json` only when `allow_untranslated`
+    // is also true.
+    bool prefer_extracted_json = false;
 };
 
 struct SyncCounts {
@@ -55,10 +71,16 @@ public:
     ScriptRepository(IFileStore& store, ICryptSync& crypt) noexcept;
 
     // Pure in-memory corpus parser for hermetic unit testing and disk loading.
+    // When `allow_untranslated == false` (default), requires non-empty English
+    // translations (`translated`/`translation`/`en`). When `true`, also loads
+    // untranslated Japanese entries (e.g. `extracted_text.json`) while still
+    // skipping non-JP tokens, binary/PUA noise, excluded types, whitespace-only
+    // entries, and engine asset tokens (`_...`, `a/b`, `@+_`).
     // Returns `ErrorCode::CorruptJson` on invalid JSON or non-object root.
     static Result<LoadedCorpus> parse_corpus_memory(
-        std::string_view translated_json_utf8,
-        std::string_view tone_markdown_utf8 = {});
+        std::string_view corpus_json_utf8,
+        std::string_view tone_markdown_utf8 = {},
+        bool allow_untranslated = false);
 
     // Pure in-memory updater applying `improvements` to `translated_json_utf8`:
     // - Updates `(script_name, entry_index)` target rows AND cross-script
@@ -75,12 +97,21 @@ public:
         const std::vector<Improvement>& improvements,
         std::size_t* out_script_entries_updated = nullptr);
 
-    // Decrypts if needed, verifies `<game_root>/script_output/translated_text.json`
-    // exists (returning `ErrorCode::IoError` / `ErrorCode::CryptSyncFailed` /
-    // `ErrorCode::CorruptJson` on failure), loads optional `TONE_OF_NOVEL.md` /
-    // `TONE.md`, and parses `LoadedCorpus`.
+    // Resolves and loads the game's script corpus plus optional
+    // `TONE_OF_NOVEL.md` / `TONE.md` according to `options`:
+    // - Default (`options.allow_untranslated == false`,
+    //   `options.prefer_extracted_json == false`): decrypts if needed, loads
+    //   `<game_root>/script_output/translated_text.json`, and requires
+    //   non-empty English translations.
+    // - `options.prefer_extracted_json == true`: loads
+    //   `<game_root>/script_output/extracted_text.json` directly when present
+    //   (zero decryption calls), falling back to `translated_text.json`
+    //   (decrypting if needed) when `extracted_text.json` is absent.
+    // Returns `ErrorCode::InvalidArgument`, `ErrorCode::IoError`,
+    // `ErrorCode::CryptSyncFailed`, or `ErrorCode::CorruptJson` on failure.
     Result<LoadedCorpus> load_from_game_dir(
-        const std::filesystem::path& game_root) const;
+        const std::filesystem::path& game_root,
+        const CorpusLoadOptions& options = {}) const;
 
     // Applies `improvements` atomically to `translated_text.json` and every
     // `translation_cache_*.json` discovered in `<game_root>/script_output/`

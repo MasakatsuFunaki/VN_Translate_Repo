@@ -46,6 +46,11 @@ public:
     virtual Status write_text_atomic(const std::filesystem::path& path,
                                      std::string_view content) = 0;
 
+    // Removes a regular file at `path`. Returns `Status::ok()` when `path`
+    // does not exist, `ErrorCode::InvalidArgument` when `path` is empty, and
+    // `ErrorCode::IoError` if `path` is a directory or removal fails.
+    virtual Status remove_file(const std::filesystem::path& path) = 0;
+
 protected:
     IFileStore() = default;
     IFileStore(IFileStore&&) noexcept = default;
@@ -65,6 +70,7 @@ public:
         const std::filesystem::path& path) const override;
     Status write_text_atomic(const std::filesystem::path& path,
                              std::string_view content) override;
+    Status remove_file(const std::filesystem::path& path) override;
 };
 
 }  // namespace spot_checker

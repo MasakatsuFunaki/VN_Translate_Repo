@@ -184,6 +184,10 @@ public:
         return st;
     }
 
+    Status remove_file(const std::filesystem::path& path) override {
+        return inner_.remove_file(path);
+    }
+
 private:
     DiskFileStore inner_;
     std::size_t write_attempts_ = 0;

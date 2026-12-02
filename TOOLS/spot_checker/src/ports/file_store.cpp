@@ -154,4 +154,27 @@ Status DiskFileStore::write_text_atomic(const std::filesystem::path& path,
     return Status::ok();
 }
 
+Status DiskFileStore::remove_file(const std::filesystem::path& path) {
+    if (path.empty()) {
+        return Status::error(ErrorCode::InvalidArgument,
+                             "cannot remove empty file path");
+    }
+
+    std::error_code ec;
+    if (fs::is_directory(path, ec) && !ec) {
+        return Status::error(ErrorCode::IoError,
+                             "cannot remove directory via remove_file: " +
+                                 path_display_utf8(path));
+    }
+
+    ec.clear();
+    fs::remove(path, ec);
+    if (ec) {
+        return Status::error(ErrorCode::IoError,
+                             "failed removing file " + path_display_utf8(path) +
+                                 ": " + ec.message());
+    }
+    return Status::ok();
+}
+
 }  // namespace spot_checker

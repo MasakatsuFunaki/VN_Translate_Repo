@@ -7,11 +7,37 @@
 
 #include "domain/spot_check_types.h"
 
+#include "common/utf8_text.h"
+
 #include <array>
+#include <cmath>
+#include <cstddef>
 
 namespace spot_checker {
 
 namespace {
+
+constexpr std::string_view kHighThinkingLevel = "HIGH";
+constexpr std::string_view kMediumThinkingLevel = "MEDIUM";
+constexpr std::int64_t kZeroCachedTokens = 0;
+constexpr double kBudgetRelativeTolerance = 1e-12;
+constexpr double kBudgetScaleUnity = 1.0;
+
+bool ascii_iequals_upper(std::string_view text,
+                         std::string_view expected_upper) noexcept {
+    if (text.size() != expected_upper.size()) {
+        return false;
+    }
+    for (std::size_t i = 0U; i < expected_upper.size(); ++i) {
+        const char ch = text[i];
+        const char upper =
+            (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
+        if (upper != expected_upper[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 
 constexpr std::array<std::string_view, 6> kAllowedDefectCategories = {
     "mistranslation",
@@ -90,6 +116,38 @@ std::string normalize_thinking_level(std::string_view level) {
 
 bool is_valid_thinking_level(std::string_view level) noexcept {
     return vn::llm::is_valid_thinking_level(level);
+}
+
+std::int64_t select_spot_check_max_output_tokens(
+    std::string_view thinking_level) noexcept {
+    const std::string_view trimmed = trim_ascii_view(thinking_level);
+    if (ascii_iequals_upper(trimmed, kHighThinkingLevel) ||
+        ascii_iequals_upper(trimmed, kMediumThinkingLevel)) {
+        return vn::llm::kMaxOutputTokensCeiling;
+    }
+    return vn::llm::kMinOutputTokensFloor;
+}
+
+double estimate_spot_check_cost_eur(const TokenUsageSummary& usage,
+                                    std::string_view model) noexcept {
+    vn::llm::LlmTokenUsage llm_usage;
+    llm_usage.prompt_tokens = usage.prompt_tokens;
+    llm_usage.cached_tokens = kZeroCachedTokens;
+    llm_usage.candidate_tokens = usage.output_tokens;
+    llm_usage.thought_tokens = usage.thought_tokens;
+    return vn::llm::estimate_cost_eur(llm_usage, model);
+}
+
+bool budget_cap_reached(const TokenUsageSummary& run_usage,
+                        const SpotCheckConfig& config) noexcept {
+    if (!std::isfinite(config.max_budget_eur) ||
+        config.max_budget_eur <= kDefaultMaxBudgetEur) {
+        return false;
+    }
+    const double cost_eur =
+        estimate_spot_check_cost_eur(run_usage, config.model);
+    return cost_eur >=
+           config.max_budget_eur * (kBudgetScaleUnity - kBudgetRelativeTolerance);
 }
 
 }  // namespace spot_checker

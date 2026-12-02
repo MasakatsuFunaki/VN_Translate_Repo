@@ -78,6 +78,14 @@ public:
         return Status::ok();
     }
 
+    Status remove_file(const std::filesystem::path& path) override {
+        if (path.empty()) {
+            return Status::error(ErrorCode::InvalidArgument, "empty path");
+        }
+        files_.erase(normalize(path));
+        return Status::ok();
+    }
+
     void put_raw(const std::filesystem::path& path, std::string_view raw) {
         files_[normalize(path)] = std::string(raw);
     }

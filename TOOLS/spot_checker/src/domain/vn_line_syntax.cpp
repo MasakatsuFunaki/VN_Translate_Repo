@@ -893,6 +893,20 @@ JpVocalScan scan_jp_vocalizations(std::string_view jp_body) {
 
 }  // namespace
 
+std::string_view to_string(HSceneCueTier tier) noexcept {
+    switch (tier) {
+    case HSceneCueTier::None:
+        return "none";
+    case HSceneCueTier::AmbiguousBreath:
+        return "ambiguous_breath";
+    case HSceneCueTier::EroticVocalOrSfx:
+        return "erotic_vocal_or_sfx";
+    case HSceneCueTier::ExplicitOrTagged:
+        return "explicit_or_tagged";
+    }
+    return "none";
+}
+
 SpeakerSplit split_speaker_prefix(std::string_view text) {
     const std::size_t nl = text.find('\n');
     if (nl == std::string_view::npos) {

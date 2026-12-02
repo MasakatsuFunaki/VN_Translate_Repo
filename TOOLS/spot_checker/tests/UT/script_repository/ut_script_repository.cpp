@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -125,6 +126,18 @@ public:
             return Status::error(ErrorCode::IoError, "injected atomic write fault");
         }
         put_file(path, std::string(content));
+        return Status::ok();
+    }
+
+    Status remove_file(const std::filesystem::path& path) override {
+        if (path.empty()) {
+            return Status::error(ErrorCode::InvalidArgument, "empty path");
+        }
+        const std::string key = normalize_key(path);
+        if (dirs_.find(key) != dirs_.end()) {
+            return Status::error(ErrorCode::IoError, "cannot remove directory");
+        }
+        files_.erase(key);
         return Status::ok();
     }
 
@@ -518,6 +531,252 @@ TEST(ScriptRepository, DiscoversMultipleCachesAndRollsBackPreImagesOnWriteOrCryp
     EXPECT_EQ(*parsed_b.value().find("「待って！」"), "\"Hold on!\"");
     ASSERT_NE(parsed_b.value().find("別キー"), nullptr);
     EXPECT_EQ(*parsed_b.value().find("別キー"), "\"Wait up!\"");
+}
+
+TEST(ScriptRepository, LoadsUntranslatedEntriesAcrossAllSchemasWhileFilteringNoiseAndAssets) {
+    constexpr std::string_view kMultiSchemaUntranslated = R"({
+  "01_lines_schema.hcb": {
+    "lines": [
+      {"idx": 0, "type": "STRING", "content": "KURO_h01a1"},
+      {"idx": 1, "type": "STRING", "content": "　　"},
+      {"idx": 2, "type": "STRING", "content": "_ev_01_桜"},
+      {"idx": 3, "type": "STRING", "content": "bg/教室_朝"},
+      {"idx": 4, "type": "STRING", "content": "se@足音_01"},
+      {"idx": 5, "type": "STRING", "content": "ﾀ\u0002"},
+      {"idx": 6, "type": "STRING", "content": "秘密\uE001文字"},
+      {"idx": 7, "type": "COMMAND", "content": "fw 0"},
+      {"idx": 8, "type": "INPUT", "content": "入力待ち"},
+      {"idx": 9, "type": "NAME", "content": "美咲"},
+      {"idx": 10, "type": "MESSAGE", "content": "「おはよう、みんな」"},
+      {"idx": 11, "type": "MESSAGE", "content": "「……♡」"},
+      {"idx": 12, "type": "MESSAGE", "content": "「<b>あぁっ……♡</b>」"},
+      {"idx": 13, "type": "MESSAGE", "content": "「<ruby>秘裂</ruby>」"},
+      {"idx": 14, "type": "MESSAGE", "content": "あぁ<br/>っ"},
+      {"idx": 15, "type": "MESSAGE", "content": "「1/2の確率だ」"},
+      {"idx": 16, "type": "MESSAGE", "content": "「4/12の夜」"}
+    ]
+  },
+  "02_strings_schema.ks": {
+    "strings": [
+      {"type": "other", "text": "無視される文", "has_jp": true},
+      {"type": "label", "text": "ラベル", "has_jp": true},
+      {"type": "dialogue", "text": "フラグ偽", "has_jp": false},
+      {"type": "name", "text": "直哉", "has_jp": true},
+      {"type": "dialogue", "text": "「桜が綺麗だ……」", "has_jp": true},
+      {"type": "dialogue", "text": "／美咲「ここよ！」", "has_jp": true},
+      {"type": "dialogue", "text": "和倉 賢一\r\n「待ってくれ」", "has_jp": true},
+      {"type": "dialogue", "speaker": "高瀬 瑞希", "text": "「行きましょう」", "translated": "\"Let's go.\""}
+    ]
+  },
+  "03_direct_array": [
+    {"jp": "夜が明けた。"}
+  ]
+})";
+
+    constexpr std::string_view kTone =
+        "<name_reference>\n| 美咲 | Misaki |\n| 直哉 | Naoya |\n"
+        "| 和倉 賢一 | Kenichi Wakura |\n| 高瀬 瑞希 | Mizuki Takase |\n"
+        "</name_reference>\n";
+
+    // Default `allow_untranslated == false` must retain ONLY the 1 translated row.
+    const Result<LoadedCorpus> translated_only =
+        ScriptRepository::parse_corpus_memory(kMultiSchemaUntranslated, kTone, false);
+    ASSERT_TRUE(translated_only.is_ok()) << translated_only.error_message();
+    ASSERT_EQ(translated_only.value().entries.size(), 1U);
+    EXPECT_EQ(translated_only.value().entries[0].jp_text, "「行きましょう」");
+    EXPECT_EQ(translated_only.value().entries[0].current_en, "\"Let's go.\"");
+
+    // `allow_untranslated == true` loads untranslated JP rows across every schema
+    // while preserving translated EN when present and dropping all noise/assets.
+    const Result<LoadedCorpus> allow_raw =
+        ScriptRepository::parse_corpus_memory(kMultiSchemaUntranslated, kTone, true);
+    ASSERT_TRUE(allow_raw.is_ok()) << allow_raw.error_message();
+    const auto& rows = allow_raw.value().entries;
+    ASSERT_EQ(rows.size(), 12U);
+
+    EXPECT_EQ(rows[0].script_name, "01_lines_schema.hcb");
+    EXPECT_EQ(rows[0].entry_index, 10U);
+    EXPECT_EQ(rows[0].speaker, "Misaki");
+    EXPECT_EQ(rows[0].jp_text, "「おはよう、みんな」");
+    EXPECT_EQ(rows[0].current_en, "");
+
+    EXPECT_EQ(rows[1].script_name, "01_lines_schema.hcb");
+    EXPECT_EQ(rows[1].entry_index, 11U);
+    EXPECT_EQ(rows[1].jp_text, "「……♡」");
+
+    // Markup closing tags (`</b>`, `</ruby>`, `<br/>`) and dialogue fractions/dates
+    // containing `/` must NOT be misclassified as asset paths.
+    EXPECT_EQ(rows[2].jp_text, "「<b>あぁっ……♡</b>」");
+    EXPECT_EQ(rows[3].jp_text, "「<ruby>秘裂</ruby>」");
+    EXPECT_EQ(rows[4].jp_text, "あぁ<br/>っ");
+    EXPECT_EQ(rows[5].jp_text, "「1/2の確率だ」");
+    EXPECT_EQ(rows[6].jp_text, "「4/12の夜」");
+
+    EXPECT_EQ(rows[7].script_name, "02_strings_schema.ks");
+    EXPECT_EQ(rows[7].speaker, "Naoya");
+    EXPECT_EQ(rows[7].jp_text, "「桜が綺麗だ……」");
+
+    EXPECT_EQ(rows[8].speaker, "Misaki");
+    EXPECT_EQ(rows[8].jp_text, "／美咲「ここよ！」");
+
+    EXPECT_EQ(rows[9].speaker, "Kenichi Wakura");
+    EXPECT_EQ(rows[9].jp_text, "和倉 賢一\r\n「待ってくれ」");
+
+    EXPECT_EQ(rows[10].speaker, "Mizuki Takase");
+    EXPECT_EQ(rows[10].jp_text, "「行きましょう」");
+    EXPECT_EQ(rows[10].current_en, "\"Let's go.\"");
+
+    EXPECT_EQ(rows[11].script_name, "03_direct_array");
+    EXPECT_EQ(rows[11].speaker, "NARRATION");
+    EXPECT_EQ(rows[11].jp_text, "夜が明けた。");
+    EXPECT_EQ(rows[11].current_en, "");
+
+    // Wrapped `{"scripts": {...}}` schema also works untranslated.
+    constexpr std::string_view kWrappedUntranslated = R"({
+  "scripts": {
+    "wrapped_01": [
+      {"jp": "「行くぞ」"},
+      {"jp": "ASSET_TOKEN_ONLY"}
+    ]
+  }
+})";
+    const Result<LoadedCorpus> wrapped =
+        ScriptRepository::parse_corpus_memory(kWrappedUntranslated, {}, true);
+    ASSERT_TRUE(wrapped.is_ok()) << wrapped.error_message();
+    ASSERT_EQ(wrapped.value().entries.size(), 1U);
+    EXPECT_EQ(wrapped.value().entries[0].script_name, "wrapped_01");
+    EXPECT_EQ(wrapped.value().entries[0].jp_text, "「行くぞ」");
+}
+
+TEST(ScriptRepository, ResolvesExtractedPreferredAndTranslatedFallbackInGameDir) {
+    const std::filesystem::path game_root("/virtual/MultiSourceGame");
+    const std::filesystem::path extracted_path =
+        game_root / "script_output" / "extracted_text.json";
+    const std::filesystem::path translated_path =
+        game_root / "script_output" / "translated_text.json";
+
+    const std::string extracted_json =
+        "{\"scene_raw\": {\"lines\": [{\"content\": \"「生テキスト」\"}]}}\n";
+    const std::string translated_json =
+        "{\"scene_tr\": {\"strings\": [{\"text\": \"「翻訳済み」\", "
+        "\"translated\": \"\\\"Translated.\\\"\"}]}}\n";
+
+    // 1. When both exist, `prefer_extracted_json == true` picks `extracted_text.json`
+    // directly with 0 `decrypt_if_needed` calls.
+    {
+        InMemoryFileStore store;
+        ProgrammableCryptSync crypt;
+        store.put_file(extracted_path, extracted_json);
+        store.put_file(translated_path, translated_json);
+
+        ScriptRepository repo(store, crypt);
+        CorpusLoadOptions opts;
+        opts.allow_untranslated = true;
+        opts.prefer_extracted_json = true;
+
+        const Result<LoadedCorpus> res = repo.load_from_game_dir(game_root, opts);
+        ASSERT_TRUE(res.is_ok()) << res.error_message();
+        EXPECT_EQ(crypt.decrypt_calls, 0U);
+        EXPECT_EQ(res.value().source_path, wide_to_utf8(extracted_path.wstring()));
+        ASSERT_EQ(res.value().entries.size(), 1U);
+        EXPECT_EQ(res.value().entries[0].jp_text, "「生テキスト」");
+        EXPECT_EQ(res.value().entries[0].current_en, "");
+    }
+
+    // 2. When `extracted_text.json` is absent, `prefer_extracted_json == true`
+    // decrypts if needed and falls back to `translated_text.json`.
+    {
+        InMemoryFileStore store;
+        ProgrammableCryptSync crypt;
+        crypt.on_decrypt = [&](const std::filesystem::path&) -> Status {
+            store.put_file(translated_path, translated_json);
+            return Status::ok();
+        };
+
+        ScriptRepository repo(store, crypt);
+        CorpusLoadOptions opts;
+        opts.allow_untranslated = true;
+        opts.prefer_extracted_json = true;
+
+        const Result<LoadedCorpus> res = repo.load_from_game_dir(game_root, opts);
+        ASSERT_TRUE(res.is_ok()) << res.error_message();
+        EXPECT_EQ(crypt.decrypt_calls, 1U);
+        EXPECT_EQ(res.value().source_path, wide_to_utf8(translated_path.wstring()));
+        ASSERT_EQ(res.value().entries.size(), 1U);
+        EXPECT_EQ(res.value().entries[0].jp_text, "「翻訳済み」");
+        EXPECT_EQ(res.value().entries[0].current_en, "\"Translated.\"");
+    }
+
+    // 3. When neither exists, returns ErrorCode::IoError.
+    {
+        InMemoryFileStore store;
+        ProgrammableCryptSync crypt;
+        ScriptRepository repo(store, crypt);
+        CorpusLoadOptions opts;
+        opts.allow_untranslated = true;
+        opts.prefer_extracted_json = true;
+
+        const Result<LoadedCorpus> res = repo.load_from_game_dir(game_root, opts);
+        ASSERT_FALSE(res.is_ok());
+        EXPECT_EQ(res.error_code(), ErrorCode::IoError);
+    }
+
+    // 4. Default options (`allow_untranslated == false`, `prefer_extracted_json == false`)
+    // never fall back to `extracted_text.json`.
+    {
+        InMemoryFileStore store;
+        ProgrammableCryptSync crypt;
+        store.put_file(extracted_path, extracted_json);
+        ScriptRepository repo(store, crypt);
+
+        const Result<LoadedCorpus> res = repo.load_from_game_dir(game_root);
+        ASSERT_FALSE(res.is_ok());
+        EXPECT_EQ(res.error_code(), ErrorCode::IoError);
+    }
+}
+
+TEST(DiskFileStoreTest, RemoveFileEnforcesEmptyDirectoryMissingAndRegularFileContracts) {
+    struct ScopedTempDir {
+        std::filesystem::path root;
+        ScopedTempDir() {
+            const auto tick = static_cast<unsigned long long>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            root = std::filesystem::temp_directory_path() /
+                   ("spot_checker_disk_remove_ut_" + std::to_string(tick));
+            std::filesystem::create_directories(root);
+        }
+        ~ScopedTempDir() noexcept {
+            std::error_code ec;
+            std::filesystem::remove_all(root, ec);
+        }
+    };
+
+    ScopedTempDir tmp;
+    DiskFileStore store;
+
+    // 1. Empty path -> InvalidArgument.
+    const Status empty_st = store.remove_file({});
+    EXPECT_FALSE(empty_st.is_ok());
+    EXPECT_EQ(empty_st.code, ErrorCode::InvalidArgument);
+
+    // 2. Existing directory -> IoError and directory survives untouched.
+    const std::filesystem::path sub_dir = tmp.root / "subdir";
+    std::filesystem::create_directories(sub_dir);
+    const Status dir_st = store.remove_file(sub_dir);
+    EXPECT_FALSE(dir_st.is_ok());
+    EXPECT_EQ(dir_st.code, ErrorCode::IoError);
+    EXPECT_TRUE(store.is_directory(sub_dir));
+
+    // 3. Missing file -> Status::ok() (idempotent).
+    const std::filesystem::path target_file = tmp.root / "sample.json";
+    EXPECT_TRUE(store.remove_file(target_file).is_ok());
+
+    // 4. Regular file -> deleted cleanly; repeat call remains Status::ok().
+    ASSERT_TRUE(store.write_text_atomic(target_file, "{\"ok\":true}\n").is_ok());
+    ASSERT_TRUE(store.exists(target_file));
+    EXPECT_TRUE(store.remove_file(target_file).is_ok());
+    EXPECT_FALSE(store.exists(target_file));
+    EXPECT_TRUE(store.remove_file(target_file).is_ok());
 }
 
 }  // namespace

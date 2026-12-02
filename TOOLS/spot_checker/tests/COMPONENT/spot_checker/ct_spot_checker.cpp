@@ -2752,5 +2752,964 @@ TEST(SpotCheckerComponentTest,
     EXPECT_FALSE(has_any_tmp_files(game_dir));
 }
 
+TEST(SpotCheckerComponentTest,
+     DumpHScenesPrefersUntranslatedExtractedFallbackCleansStaleAndMakesZeroApiCalls) {
+    TempSandbox sandbox("ct_dump_h_scenes");
+    const auto game_dir = sandbox.path() / "UntranslatedDumpNovel";
+    const auto extracted_path =
+        game_dir / "script_output" / "extracted_text.json";
+    const auto translated_path =
+        game_dir / "script_output" / "translated_text.json";
+    const auto default_dump_dir = game_dir / "script_output" / "h_scenes";
+
+    sandbox.write_bytes(
+        "UntranslatedDumpNovel/TONE_OF_NOVEL.md",
+        "# Tone\n<name_reference>\n| 美咲 | Misaki |\n</name_reference>\n");
+
+    auto build_two_interval_extracted = []() {
+        std::ostringstream oss;
+        oss << "{\n"
+            << "  \"01/lines_script.hcb\": {\n"
+            << "    \"lines\": [\n"
+            << "      {\"idx\": 0, \"type\": \"STRING\", \"content\": \"KURO_h01a1\"},\n"
+            << "      {\"idx\": 1, \"type\": \"STRING\", \"content\": \"_bg_桜\"},\n"
+            << "      {\"idx\": 2, \"type\": \"NAME\", \"content\": \"美咲\"},\n";
+        // 3 leading normal lines
+        for (std::size_t i = 0; i < 3U; ++i) {
+            oss << "      {\"idx\": " << (3U + i)
+                << ", \"type\": \"MESSAGE\", \"content\": \"放課後の教室で宿題を片付けた。\"},\n";
+        }
+        // 18-line untranslated H-scene
+        for (std::size_t i = 0; i < 18U; ++i) {
+            const char* jp = (i % 3U == 0U)
+                                 ? "秘裂から愛液が溢れ、蜜壺が震えた。"
+                                 : "「んちゅ……じゅるっ……♡」";
+            oss << "      {\"idx\": " << (6U + i)
+                << ", \"type\": \"MESSAGE\", \"content\": \"" << jp << "\"},\n";
+        }
+        // 2 trailing normal lines
+        for (std::size_t i = 0; i < 2U; ++i) {
+            oss << "      {\"idx\": " << (24U + i)
+                << ", \"type\": \"MESSAGE\", \"content\": \"朝の風が窓から流れ込んだ。\"}"
+                << (i + 1U < 2U ? "," : "") << "\n";
+        }
+        oss << "    ]\n  },\n"
+            << "  \"02_strings_script.ks\": {\n"
+            << "    \"strings\": [\n"
+            << "      {\"type\": \"other\", \"text\": \"無視ライン\", \"has_jp\": true},\n"
+            << "      {\"type\": \"dialogue\", \"text\": \"フラグ偽\", \"has_jp\": false},\n";
+        for (std::size_t i = 0; i < 16U; ++i) {
+            oss << "      {\"type\": \"dialogue\", \"speaker\": \"美咲\", \"text\": \"「んっ……あんっ……♡」\"}"
+                << (i + 1U < 16U ? "," : "") << "\n";
+        }
+        oss << "    ]\n  },\n"
+            << "  \"03_clean_direct\": [\n"
+            << "    {\"jp\": \"図書室で本を借りた。\"},\n"
+            << "    {\"jp\": \"夕焼けが廊下を染めた。\"}\n"
+            << "  ]\n}\n";
+        return oss.str();
+    };
+
+    const std::string extracted_raw = build_two_interval_extracted();
+    sandbox.write_bytes("UntranslatedDumpNovel/script_output/extracted_text.json",
+                        extracted_raw);
+    // Also place a translated_text.json with 0 H-scenes to prove extracted_text.json
+    // takes precedence in `--dump-h-scenes` mode!
+    const std::string clean_translated =
+        "{\"tr_only.ks\": {\"strings\": [{\"text\": \"「おはよう」\", "
+        "\"translated\": \"\\\"Good morning.\\\"\"}]}}\n";
+    sandbox.write_bytes("UntranslatedDumpNovel/script_output/translated_text.json",
+                        clean_translated);
+    // Pre-existing unrelated file inside h_scenes/ must survive cleanup.
+    const auto unrelated_keep = sandbox.write_bytes(
+        "UntranslatedDumpNovel/script_output/h_scenes/notes.json",
+        "{\"keep\":true}\n");
+
+    FaultInjectingFileStore file_store;
+    RecordingCryptSync crypt_sync;
+    FakeClock clock;
+    CapturingLogSink log_sink;
+    ScriptedLlmTransport tripwire_transport;  // Unscripted: any call fails loudly!
+
+    SpotCheckerDependencies deps;
+    deps.transport = &tripwire_transport;
+    deps.file_store = &file_store;
+    deps.crypt_sync = &crypt_sync;
+    deps.clock = &clock;
+    deps.log_sink = &log_sink;
+
+    // Mutual-exclusivity guard in SpotChecker::create.
+    SpotCheckConfig invalid_cfg;
+    invalid_cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    invalid_cfg.dump_h_scenes = true;
+    invalid_cfg.scan_only = true;
+    const auto bad_create = SpotChecker::create(invalid_cfg, deps);
+    ASSERT_FALSE(bad_create.is_ok());
+    EXPECT_EQ(bad_create.error_code(), ErrorCode::InvalidArgument);
+
+    // Pass 1: `--dump-h-scenes` prefers `extracted_text.json` with 0 decrypt/API calls.
+    SpotCheckConfig dump_cfg;
+    dump_cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    dump_cfg.dump_h_scenes = true;
+
+    auto checker1_res = SpotChecker::create(dump_cfg, deps);
+    ASSERT_TRUE(checker1_res.is_ok()) << checker1_res.error_message();
+    SpotChecker& checker1 = checker1_res.value();
+    EXPECT_EQ(checker1.corpus_source_path(), wide_to_utf8(extracted_path.wstring()));
+    EXPECT_EQ(checker1.output_json_path(), wide_to_utf8(default_dump_dir.wstring()));
+    EXPECT_TRUE(crypt_sync.decrypt_calls().empty());
+    EXPECT_TRUE(crypt_sync.encrypt_calls().empty());
+
+    // Calling run() or apply_improvements() on a dump_h_scenes-configured checker
+    // is rejected with InvalidArgument and 0 API calls; calling dump_h_scenes()
+    // when dump_h_scenes == false is likewise rejected with InvalidArgument.
+    const auto wrong_run = checker1.run();
+    ASSERT_FALSE(wrong_run.is_ok());
+    EXPECT_EQ(wrong_run.error_code(), ErrorCode::InvalidArgument);
+    const auto wrong_apply = checker1.apply_improvements();
+    ASSERT_FALSE(wrong_apply.is_ok());
+    EXPECT_EQ(wrong_apply.error_code(), ErrorCode::InvalidArgument);
+
+    SpotCheckConfig non_dump_cfg;
+    non_dump_cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    non_dump_cfg.scan_only = true;
+    auto non_dump_checker = SpotChecker::create(non_dump_cfg, deps);
+    ASSERT_TRUE(non_dump_checker.is_ok()) << non_dump_checker.error_message();
+    const auto wrong_dump = non_dump_checker.value().dump_h_scenes();
+    ASSERT_FALSE(wrong_dump.is_ok());
+    EXPECT_EQ(wrong_dump.error_code(), ErrorCode::InvalidArgument);
+    EXPECT_FALSE(std::filesystem::exists(
+        game_dir / "script_output" / "argon_spot_check.json"));
+    EXPECT_TRUE(tripwire_transport.requests().empty());
+
+    // Non-directory `--out` path (existing regular file) is rejected with IoError.
+    SpotCheckConfig file_out_cfg = dump_cfg;
+    file_out_cfg.out_path = wide_to_utf8(unrelated_keep.wstring());
+    auto file_out_checker = SpotChecker::create(file_out_cfg, deps);
+    ASSERT_TRUE(file_out_checker.is_ok()) << file_out_checker.error_message();
+    const auto non_dir_dump = file_out_checker.value().dump_h_scenes();
+    ASSERT_FALSE(non_dir_dump.is_ok());
+    EXPECT_EQ(non_dir_dump.error_code(), ErrorCode::IoError);
+    EXPECT_EQ(TempSandbox::read_bytes(unrelated_keep), "{\"keep\":true}\n");
+
+    const auto dump1_res = checker1.dump_h_scenes();
+    ASSERT_TRUE(dump1_res.is_ok()) << dump1_res.error_message();
+    const HSceneDumpReport& dump1 = dump1_res.value();
+    EXPECT_TRUE(tripwire_transport.requests().empty());
+    EXPECT_TRUE(crypt_sync.encrypt_calls().empty());
+    ASSERT_EQ(dump1.intervals.size(), 2U);
+    EXPECT_EQ(dump1.h_scene_total_lines, 34U);
+    EXPECT_EQ(dump1.intervals[0].filename, "h_scene_001_01_lines_script_hcb_6-23.json");
+    EXPECT_EQ(dump1.intervals[1].filename, "h_scene_002_02_strings_script_ks_2-17.json");
+
+    const auto index1_obj =
+        boost::json::parse(TempSandbox::read_bytes(default_dump_dir / "index.json"))
+            .as_object();
+    EXPECT_EQ(index1_obj.at("h_scene_interval_count").to_number<std::size_t>(), 2U);
+    EXPECT_EQ(index1_obj.at("h_scene_total_lines").to_number<std::size_t>(), 34U);
+    const auto iv1_obj =
+        boost::json::parse(TempSandbox::read_bytes(
+                               default_dump_dir / dump1.intervals[0].filename))
+            .as_object();
+    ASSERT_EQ(iv1_obj.at("context_before").as_array().size(), 3U);
+    ASSERT_EQ(iv1_obj.at("context_after").as_array().size(), 2U);
+    ASSERT_EQ(iv1_obj.at("lines").as_array().size(), 18U);
+    EXPECT_EQ(iv1_obj.at("lines").as_array()[0].as_object().if_contains("en"),
+              nullptr);
+    EXPECT_EQ(TempSandbox::read_bytes(extracted_path), extracted_raw);
+    EXPECT_EQ(TempSandbox::read_bytes(translated_path), clean_translated);
+    EXPECT_EQ(TempSandbox::read_bytes(unrelated_keep), "{\"keep\":true}\n");
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+
+    // Pass 2 (mid-batch fault injection AFTER >=1 interval write succeeds):
+    // Build a 2-interval corpus that overwrites Pass 1's interval #1 AND creates
+    // a new interval #2 (`h_scene_002_new_midfault_ks_0-15.json`), then faults on
+    // `index.json`. Rollback must restore interval #1 byte-for-byte, delete the
+    // orphaned new interval #2, and keep Pass 1's interval #2 & index.json intact!
+    const std::string pass1_iv1_raw =
+        TempSandbox::read_bytes(default_dump_dir / dump1.intervals[0].filename);
+    const std::string pass1_iv2_raw =
+        TempSandbox::read_bytes(default_dump_dir / dump1.intervals[1].filename);
+    const std::string pass1_index_raw =
+        TempSandbox::read_bytes(default_dump_dir / "index.json");
+
+    std::ostringstream midfault_extracted;
+    midfault_extracted << "{\n"
+                       << "  \"01/lines_script.hcb\": {\n"
+                       << "    \"lines\": [\n";
+    for (std::size_t i = 0; i < 6U; ++i) {
+        midfault_extracted
+            << "      {\"idx\": " << i
+            << ", \"type\": \"MESSAGE\", \"content\": \"朝の風が窓から流れ込んだ。\"},\n";
+    }
+    for (std::size_t i = 0; i < 18U; ++i) {
+        midfault_extracted
+            << "      {\"idx\": " << (6U + i)
+            << ", \"type\": \"MESSAGE\", \"content\": \"秘裂から愛液が溢れ、蜜壺が震えた。\"}"
+            << (i + 1U < 18U ? "," : "") << "\n";
+    }
+    midfault_extracted << "    ]\n  },\n"
+                       << "  \"new_midfault.ks\": {\n"
+                       << "    \"strings\": [\n";
+    for (std::size_t i = 0; i < 16U; ++i) {
+        midfault_extracted
+            << "      {\"type\": \"dialogue\", \"speaker\": \"美咲\", \"text\": \"「んっ……あんっ……♡」\"}"
+            << (i + 1U < 16U ? "," : "") << "\n";
+    }
+    midfault_extracted << "    ]\n  }\n}\n";
+    sandbox.write_bytes("UntranslatedDumpNovel/script_output/extracted_text.json",
+                        midfault_extracted.str());
+
+    file_store.fail_writes_matching("index.json");
+    auto checker_fault = SpotChecker::create(dump_cfg, deps);
+    ASSERT_TRUE(checker_fault.is_ok()) << checker_fault.error_message();
+    const auto fault_dump = checker_fault.value().dump_h_scenes();
+    ASSERT_FALSE(fault_dump.is_ok());
+    EXPECT_EQ(fault_dump.error_code(), ErrorCode::IoError);
+    EXPECT_EQ(TempSandbox::read_bytes(default_dump_dir / dump1.intervals[0].filename),
+              pass1_iv1_raw);
+    EXPECT_EQ(TempSandbox::read_bytes(default_dump_dir / dump1.intervals[1].filename),
+              pass1_iv2_raw);
+    EXPECT_EQ(TempSandbox::read_bytes(default_dump_dir / "index.json"),
+              pass1_index_raw);
+    EXPECT_FALSE(std::filesystem::exists(
+        default_dump_dir / "h_scene_002_new_midfault_ks_0-15.json"));
+
+    // Pass 3 (clean shrinking re-dump to 0 intervals): removes both stale
+    // h_scene_*.json files, keeps unrelated notes.json untouched, writes 0-interval index.json.
+    sandbox.write_bytes(
+        "UntranslatedDumpNovel/script_output/extracted_text.json",
+        "{\"clean_only.ks\": {\"lines\": [{\"content\": \"静かな朝だった。\"}]}}\n");
+    file_store.clear_faults();
+    auto checker_shrink = SpotChecker::create(dump_cfg, deps);
+    ASSERT_TRUE(checker_shrink.is_ok()) << checker_shrink.error_message();
+    const auto shrink_dump = checker_shrink.value().dump_h_scenes();
+    ASSERT_TRUE(shrink_dump.is_ok()) << shrink_dump.error_message();
+    EXPECT_EQ(shrink_dump.value().intervals.size(), 0U);
+    EXPECT_EQ(shrink_dump.value().stale_files_removed, 2U);
+    EXPECT_FALSE(std::filesystem::exists(
+        default_dump_dir / dump1.intervals[0].filename));
+    EXPECT_FALSE(std::filesystem::exists(
+        default_dump_dir / dump1.intervals[1].filename));
+    EXPECT_EQ(TempSandbox::read_bytes(unrelated_keep), "{\"keep\":true}\n");
+
+    // Pass 4 (fallback to translated_text.json when extracted_text.json is absent):
+    std::error_code ec;
+    std::filesystem::remove(extracted_path, ec);
+    ASSERT_FALSE(std::filesystem::exists(extracted_path));
+    std::ostringstream tr_h_oss;
+    tr_h_oss << "{\"scripts\": {\"fallback_h.ks\": [\n";
+    for (std::size_t i = 0; i < 16U; ++i) {
+        tr_h_oss << "  {\"jp\": \"「んちゅ……じゅるっ……♡」\", "
+                    "\"en\": \"\\\"Mmph... *slurp*...\\\"\"}"
+                 << (i + 1U < 16U ? "," : "") << "\n";
+    }
+    tr_h_oss << "]}}\n";
+    sandbox.write_bytes("UntranslatedDumpNovel/script_output/translated_text.json",
+                        tr_h_oss.str());
+
+    const std::size_t decrypts_before_fallback =
+        crypt_sync.decrypt_calls().size();
+    auto fallback_checker_res = SpotChecker::create(dump_cfg, deps);
+    ASSERT_TRUE(fallback_checker_res.is_ok())
+        << fallback_checker_res.error_message();
+    EXPECT_EQ(crypt_sync.decrypt_calls().size(),
+              decrypts_before_fallback + 1U);
+    EXPECT_EQ(fallback_checker_res.value().corpus_source_path(),
+              wide_to_utf8(translated_path.wstring()));
+    const auto fb_dump = fallback_checker_res.value().dump_h_scenes();
+    ASSERT_TRUE(fb_dump.is_ok()) << fb_dump.error_message();
+    ASSERT_EQ(fb_dump.value().intervals.size(), 1U);
+    const auto fb_iv = boost::json::parse(
+                           TempSandbox::read_bytes(
+                               default_dump_dir / fb_dump.value().intervals[0].filename))
+                           .as_object();
+    ASSERT_EQ(fb_iv.at("lines").as_array().size(), 16U);
+    EXPECT_EQ(fb_iv.at("lines").as_array()[0].as_object().at("en").as_string(),
+              "\"Mmph... *slurp*...\"");
+    EXPECT_TRUE(tripwire_transport.requests().empty());
+    EXPECT_TRUE(crypt_sync.encrypt_calls().empty());
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+}
+
+TEST(SpotCheckerComponentTest,
+     HighAndMediumThinkingLevelsRaiseMaxOutputTokensToCeilingWhileLowUsesDefaultFloor) {
+    constexpr int kExpectedHeadroomMaxOutputTokens = 65536;
+    constexpr int kExpectedDefaultFloorMaxOutputTokens = 16384;
+    constexpr std::size_t kScene01Lines = 20;
+    constexpr std::size_t kScene02Lines = 10;
+    constexpr std::size_t kDefect0Idx = 2;
+    constexpr std::size_t kDefect1Idx = 12;
+    constexpr std::size_t kExpectedCallsPerPass = 3;
+
+    TempSandbox sandbox("ct_high_thinking_headroom");
+    FaultInjectingFileStore store;
+    RecordingCryptSync crypt;
+    FakeClock clock;
+    CapturingLogSink logs;
+
+    const auto game_dir = sandbox.path() / "ThinkingHeadroomNovel";
+    sandbox.write_bytes("ThinkingHeadroomNovel/TONE_OF_NOVEL.md",
+                        load_colocated_tone_guide());
+
+    constexpr std::string_view kDef0Jp =
+        "「星見学園の図書室にある鍵は机の上にありますよ」";
+    constexpr std::string_view kDef0OldEn =
+        "\"The Hoshimi Academy library 鍵 is under the chair.\"";
+    constexpr std::string_view kDef0NewEn =
+        "\"The Hoshimi Academy library key is on top of the desk.\"";
+
+    constexpr std::string_view kDef1Jp =
+        "「天文同好会の部室は三階の奥にあるんだ」";
+    constexpr std::string_view kDef1OldEn =
+        "\"The Astronomy Club room is in the basement 鍵.\"";
+    constexpr std::string_view kDef1NewEn =
+        "\"The Astronomy Club room is at the back of the third floor.\"";
+
+    std::vector<SyntheticRow> scene01;
+    for (std::size_t i = 0U; i < kScene01Lines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene01.push_back({std::string(base.speaker_jp),
+                           std::string(base.jp),
+                           std::string(base.en),
+                           false});
+    }
+    scene01[kDefect0Idx] = {
+        "蒼井 遥", std::string(kDef0Jp), std::string(kDef0OldEn), false};
+    scene01[kDefect1Idx] = {
+        "高瀬 蓮", std::string(kDef1Jp), std::string(kDef1OldEn), false};
+
+    std::vector<SyntheticRow> scene02;
+    for (std::size_t i = 0U; i < kScene02Lines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene02.push_back({"", std::string(base.jp), std::string(base.en), false});
+    }
+
+    sandbox.write_bytes("ThinkingHeadroomNovel/script_output/translated_text.json",
+                        serialize_crlf_indent1_corpus(scene01, scene02));
+
+    const auto run_pass = [&](std::string_view thinking_level,
+                              std::string_view ckpt_name,
+                              int expected_max_tokens,
+                              std::string_view expected_wire_level) {
+        SCOPED_TRACE(thinking_level);
+        ScriptedLlmTransport transport;
+        transport.set_default_handler(
+            [&](const LlmRequest& req, std::size_t call_idx)
+                -> Result<LlmResponse> {
+                LlmResponse resp;
+                resp.finish_reason = "STOP";
+                resp.prompt_tokens = kRadarPromptTokens;
+                resp.output_tokens = kRadarOutputTokens;
+                resp.thought_tokens = kRadarThoughtTokens;
+
+                if (call_idx == 0U) {
+                    const int pid0 =
+                        find_radar_passage_id_for_jp(req.user_prompt, kDef0Jp);
+                    const int pid1 =
+                        find_radar_passage_id_for_jp(req.user_prompt, kDef1Jp);
+                    boost::json::array radar_arr;
+                    if (pid0 > 0) {
+                        radar_arr.push_back(boost::json::object{
+                            {"passage_id", pid0},
+                            {"critical_count", 2},
+                            {"major_count", 0},
+                            {"minor_count", 0},
+                            {"suspect_ids", boost::json::array{3}}});
+                    }
+                    if (pid1 > 0) {
+                        radar_arr.push_back(boost::json::object{
+                            {"passage_id", pid1},
+                            {"critical_count", 1},
+                            {"major_count", 0},
+                            {"minor_count", 0},
+                            {"suspect_ids", boost::json::array{3}}});
+                    }
+                    resp.text = boost::json::serialize(radar_arr);
+                    return Result<LlmResponse>::success(resp);
+                }
+
+                const auto d0 =
+                    inspect_target_in_user_prompt(req.user_prompt, kDef0Jp);
+                if (d0.found) {
+                    resp.text = "[" +
+                                build_candidate_item_json(
+                                    d0.target_id,
+                                    kDef0NewEn,
+                                    "mistranslation",
+                                    "critical",
+                                    0.95,
+                                    "Fix leaked kanji and desk position",
+                                    "鍵 is under the chair",
+                                    "key is on top of the desk") +
+                                "]";
+                    return Result<LlmResponse>::success(resp);
+                }
+
+                const auto d1 =
+                    inspect_target_in_user_prompt(req.user_prompt, kDef1Jp);
+                if (d1.found) {
+                    resp.text = "[" +
+                                build_candidate_item_json(
+                                    d1.target_id,
+                                    kDef1NewEn,
+                                    "mistranslation",
+                                    "critical",
+                                    0.95,
+                                    "Fix third-floor location and leaked kanji",
+                                    "in the basement 鍵",
+                                    "at the back of the third floor") +
+                                "]";
+                    return Result<LlmResponse>::success(resp);
+                }
+
+                resp.text = "[]";
+                return Result<LlmResponse>::success(resp);
+            });
+
+        const auto deps = bind_deps(transport, store, crypt, clock, logs);
+        SpotCheckConfig cfg;
+        cfg.game_dir = wide_to_utf8(game_dir.wstring());
+        cfg.mode = SpotCheckMode::Linear;
+        cfg.offset = 0U;
+        cfg.window_size = kSmallWindowSize;
+        cfg.radar_calls = 1U;
+        cfg.radar_pack_size = 6U;
+        cfg.max_windows = 2U;
+        cfg.auto_apply = false;
+        cfg.thinking_level = std::string(thinking_level);
+        cfg.out_path = wide_to_utf8((sandbox.path() / ckpt_name).wstring());
+
+        auto checker_res = SpotChecker::create(cfg, deps);
+        ASSERT_TRUE(checker_res.is_ok()) << checker_res.error_message();
+        const auto run_res = checker_res.value().run();
+        ASSERT_TRUE(run_res.is_ok()) << run_res.error_message();
+
+        EXPECT_EQ(run_res.value().radar_calls_made, 1U);
+        EXPECT_EQ(run_res.value().windows_checked, 2U);
+        EXPECT_EQ(run_res.value().improvements_found, 2U);
+        ASSERT_EQ(transport.requests().size(), kExpectedCallsPerPass);
+
+        for (std::size_t i = 0U; i < transport.requests().size(); ++i) {
+            SCOPED_TRACE(i);
+            const LlmRequest& req = transport.requests()[i];
+            EXPECT_EQ(req.thinking_level, expected_wire_level);
+            EXPECT_EQ(req.max_output_tokens, expected_max_tokens);
+
+            const auto wire_obj =
+                boost::json::parse(build_argon_request_json(req)).as_object();
+            const auto& gen_cfg = wire_obj.at("generationConfig").as_object();
+            EXPECT_EQ(gen_cfg.at("maxOutputTokens").as_int64(),
+                      expected_max_tokens);
+            EXPECT_EQ(gen_cfg.at("thinkingConfig")
+                          .as_object()
+                          .at("thinkingLevel")
+                          .as_string(),
+                      expected_wire_level);
+        }
+    };
+
+    run_pass("HIGH", "ckpt_high.json", kExpectedHeadroomMaxOutputTokens, "HIGH");
+    run_pass("MEDIUM", "ckpt_medium.json", kExpectedHeadroomMaxOutputTokens, "MEDIUM");
+    run_pass("LOW", "ckpt_low.json", kExpectedDefaultFloorMaxOutputTokens, "LOW");
+    EXPECT_FALSE(has_any_tmp_files(sandbox.path()));
+}
+
+TEST(SpotCheckerComponentTest,
+     BudgetCapStopsCleanlyMidRadarAndMidStageTwoSyncsArtifactsAndResumesWithFreshRunBudget) {
+    // On `gemini-4-carbon` ($2/1M input, $10/1M output+thought, 0.95 EUR/USD):
+    // 100,000 prompt ($0.20) + 20,000 output + 80,000 thought ($1.00)
+    // = $1.20 * 0.95 = 1.14 EUR per call.
+    // With `max_budget_eur = 2.00`: call #1 -> 1.14 EUR (< 2.00, continues),
+    // call #2 -> 2.28 EUR (>= 2.00, stops cleanly before call #3).
+    constexpr std::int64_t kPerCallPromptTokens = 100'000;
+    constexpr std::int64_t kPerCallOutputTokens = 20'000;
+    constexpr std::int64_t kPerCallThoughtTokens = 80'000;
+    constexpr double kRunCapEur = 2.00;
+    constexpr double kResumeCompletionCapEur = 5.00;
+    constexpr std::size_t kScene01Lines = 30;
+    constexpr std::size_t kScene02Lines = 10;
+    constexpr std::size_t kWin0DefectIdx = 2;
+    constexpr std::size_t kWin1DefectIdx = 12;
+    constexpr std::size_t kWin2DefectIdx = 22;
+
+    TempSandbox sandbox("ct_budget_cap_resume");
+    ScriptedLlmTransport transport;
+    FaultInjectingFileStore store;
+    RecordingCryptSync crypt;
+    FakeClock clock;
+    CapturingLogSink logs;
+    const auto deps = bind_deps(transport, store, crypt, clock, logs);
+
+    const auto game_dir = sandbox.path() / "BudgetNovel";
+    sandbox.write_bytes("BudgetNovel/TONE_OF_NOVEL.md",
+                        load_colocated_tone_guide());
+
+    constexpr std::string_view kDef0Jp =
+        "「星見学園の図書室にある鍵は机の上にありますよ」";
+    constexpr std::string_view kDef0OldEn =
+        "\"The Hoshimi Academy library 鍵 is under the chair.\"";
+    constexpr std::string_view kDef0NewEn =
+        "\"The Hoshimi Academy library key is on top of the desk.\"";
+
+    constexpr std::string_view kDef1Jp =
+        "「天文同好会の部室は三階の奥にあるんだ」";
+    constexpr std::string_view kDef1OldEn =
+        "\"The Astronomy Club room is in the basement 鍵.\"";
+    constexpr std::string_view kDef1NewEn =
+        "\"The Astronomy Club room is at the back of the third floor.\"";
+
+    constexpr std::string_view kDef2Jp =
+        "「明日の部活は雨なら中止になるらしい」";
+    constexpr std::string_view kDef2OldEn =
+        "\"Tomorrow's club practice will be 鍵 canceled if it rains.\"";
+    constexpr std::string_view kDef2NewEn =
+        "\"Tomorrow's club practice will be canceled if it rains.\"";
+
+    std::vector<SyntheticRow> scene01;
+    for (std::size_t i = 0U; i < kScene01Lines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene01.push_back({std::string(base.speaker_jp),
+                           std::string(base.jp),
+                           std::string(base.en),
+                           false});
+    }
+    scene01[kWin0DefectIdx] = {
+        "蒼井 遥", std::string(kDef0Jp), std::string(kDef0OldEn), false};
+    scene01[kWin1DefectIdx] = {
+        "高瀬 蓮", std::string(kDef1Jp), std::string(kDef1OldEn), false};
+    scene01[kWin2DefectIdx] = {
+        "蒼井 遥", std::string(kDef2Jp), std::string(kDef2OldEn), false};
+
+    std::vector<SyntheticRow> scene02;
+    for (std::size_t i = 0U; i < kScene02Lines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene02.push_back({"", std::string(base.jp), std::string(base.en), false});
+    }
+
+    const std::string initial_tt = serialize_crlf_indent1_corpus(scene01, scene02);
+    const auto tt_path = sandbox.write_bytes(
+        "BudgetNovel/script_output/translated_text.json", initial_tt);
+
+    std::ostringstream cache_oss;
+    cache_oss << "{\n"
+              << "  \"zz_first\": \"Keep first\",\n"
+              << "  " << json_escape(kDef0Jp) << ": " << json_escape(kDef0OldEn)
+              << ",\n"
+              << "  " << json_escape(kDef1Jp) << ": " << json_escape(kDef1OldEn)
+              << ",\n"
+              << "  \"aa_last\": \"Keep last\"\n"
+              << "}\n";
+    const auto cache_path = sandbox.write_bytes(
+        "BudgetNovel/script_output/translation_cache_anthropic.json",
+        cache_oss.str());
+    const auto ckpt_path =
+        game_dir / "script_output" / "argon_spot_check.json";
+
+    transport.set_default_handler(
+        [&](const LlmRequest& req, std::size_t /*call_idx*/)
+            -> Result<LlmResponse> {
+            LlmResponse resp;
+            resp.finish_reason = "STOP";
+            resp.prompt_tokens = kPerCallPromptTokens;
+            resp.output_tokens = kPerCallOutputTokens;
+            resp.thought_tokens = kPerCallThoughtTokens;
+
+            // Distinguish Stage 1 Radar prompts from Stage 2 target-window prompts.
+            if (req.user_prompt.find("<target_window>") == std::string::npos) {
+                const int pid0 =
+                    find_radar_passage_id_for_jp(req.user_prompt, kDef0Jp);
+                const int pid1 =
+                    find_radar_passage_id_for_jp(req.user_prompt, kDef1Jp);
+                const int pid2 =
+                    find_radar_passage_id_for_jp(req.user_prompt, kDef2Jp);
+                boost::json::array arr;
+                if (pid0 > 0) {
+                    arr.push_back(boost::json::object{
+                        {"passage_id", pid0},
+                        {"critical_count", 3},
+                        {"major_count", 0},
+                        {"minor_count", 0},
+                        {"suspect_ids", boost::json::array{3}}});
+                }
+                if (pid1 > 0) {
+                    arr.push_back(boost::json::object{
+                        {"passage_id", pid1},
+                        {"critical_count", 2},
+                        {"major_count", 0},
+                        {"minor_count", 0},
+                        {"suspect_ids", boost::json::array{3}}});
+                }
+                if (pid2 > 0) {
+                    arr.push_back(boost::json::object{
+                        {"passage_id", pid2},
+                        {"critical_count", 1},
+                        {"major_count", 0},
+                        {"minor_count", 0},
+                        {"suspect_ids", boost::json::array{3}}});
+                }
+                resp.text = boost::json::serialize(arr);
+                return Result<LlmResponse>::success(resp);
+            }
+
+            const auto d0 =
+                inspect_target_in_user_prompt(req.user_prompt, kDef0Jp);
+            if (d0.found) {
+                resp.text = "[" +
+                            build_candidate_item_json(
+                                d0.target_id,
+                                kDef0NewEn,
+                                "mistranslation",
+                                "critical",
+                                0.96,
+                                "Fix desk location and leaked kanji",
+                                "鍵 is under the chair",
+                                "key is on top of the desk") +
+                            "]";
+                return Result<LlmResponse>::success(resp);
+            }
+
+            const auto d1 =
+                inspect_target_in_user_prompt(req.user_prompt, kDef1Jp);
+            if (d1.found) {
+                resp.text = "[" +
+                            build_candidate_item_json(
+                                d1.target_id,
+                                kDef1NewEn,
+                                "mistranslation",
+                                "critical",
+                                0.96,
+                                "Fix third floor location and leaked kanji",
+                                "in the basement 鍵",
+                                "at the back of the third floor") +
+                            "]";
+                return Result<LlmResponse>::success(resp);
+            }
+
+            const auto d2 =
+                inspect_target_in_user_prompt(req.user_prompt, kDef2Jp);
+            if (d2.found) {
+                resp.text = "[" +
+                            build_candidate_item_json(
+                                d2.target_id,
+                                kDef2NewEn,
+                                "mistranslation",
+                                "major",
+                                0.95,
+                                "Remove leaked kanji",
+                                "be 鍵 canceled",
+                                "be canceled") +
+                            "]";
+                return Result<LlmResponse>::success(resp);
+            }
+
+            resp.text = "[]";
+            return Result<LlmResponse>::success(resp);
+        });
+
+    SpotCheckConfig cfg;
+    cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    cfg.mode = SpotCheckMode::Linear;
+    cfg.offset = 0U;
+    cfg.window_size = kSmallWindowSize;
+    cfg.radar_calls = 3U;
+    cfg.radar_pack_size = 1U;
+    cfg.max_windows = 4U;
+    cfg.auto_apply = true;
+    cfg.model = "gemini-4-carbon";
+    cfg.max_budget_eur = kRunCapEur;
+
+    // Pass 1: Stops cleanly mid-Radar after Radar call #2 crosses 2.00 EUR.
+    auto checker1 = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker1.is_ok()) << checker1.error_message();
+    const auto res1 = checker1.value().run();
+    ASSERT_TRUE(res1.is_ok()) << res1.error_message();
+    const auto& rep1 = res1.value();
+
+    ASSERT_EQ(transport.requests().size(), 2U);
+    EXPECT_EQ(rep1.radar_calls_made, 2U);
+    EXPECT_EQ(rep1.windows_checked, 0U);
+    EXPECT_EQ(rep1.improvements_found, 0U);
+    EXPECT_EQ(rep1.run_token_usage.api_calls, 2U);
+    EXPECT_EQ(rep1.token_usage.api_calls, 2U);
+    EXPECT_TRUE(contains_log_substring(
+        logs.infos(),
+        "[BUDGET] Reached --max-budget-eur 2.0000 (run EUR 2.2800, total EUR 2.2800)"));
+    ASSERT_TRUE(std::filesystem::is_regular_file(ckpt_path));
+    EXPECT_EQ(TempSandbox::read_bytes(tt_path), initial_tt);
+    EXPECT_TRUE(crypt.encrypt_calls().empty());
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+
+    // Pass 2: Prior cumulative cost (2.28 EUR) ALREADY exceeds max_budget_eur
+    // (2.00 EUR), yet the resumed run gets its own fresh 2.00 EUR run budget:
+    // executes Radar #3 + Stage 2 Window 0 (1 fix), then stops cleanly before
+    // Window 1 and auto-applies Window 0's fix to script, cache, and `.enc`.
+    transport.clear_requests();
+    logs.clear();
+
+    auto checker2 = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker2.is_ok()) << checker2.error_message();
+    const auto res2 = checker2.value().run();
+    ASSERT_TRUE(res2.is_ok()) << res2.error_message();
+    const auto& rep2 = res2.value();
+
+    ASSERT_EQ(transport.requests().size(), 2U);
+    EXPECT_EQ(rep2.radar_calls_made, 3U);
+    EXPECT_EQ(rep2.windows_checked, 1U);
+    EXPECT_EQ(rep2.improvements_found, 1U);
+    EXPECT_EQ(rep2.run_token_usage.api_calls, 2U);
+    EXPECT_EQ(rep2.token_usage.api_calls, 4U);
+    EXPECT_EQ(rep2.script_entries_updated, 1U);
+    EXPECT_EQ(rep2.cache_entries_updated, 1U);
+    EXPECT_EQ(crypt.encrypt_calls().size(), 1U);
+    EXPECT_TRUE(contains_log_substring(
+        logs.infos(),
+        "[BUDGET] Reached --max-budget-eur 2.0000 (run EUR 2.2800, total EUR 4.5600)"));
+
+    const std::string tt_after_run2 = TempSandbox::read_bytes(tt_path);
+    EXPECT_NE(tt_after_run2.find("\r\n \"scene_01\":"), std::string::npos);
+    const auto parsed_tt2 = boost::json::parse(tt_after_run2).as_object();
+    const auto& s01_run2 =
+        parsed_tt2.at("scene_01").as_object().at("strings").as_array();
+    ASSERT_EQ(s01_run2.size(), kScene01Lines);
+    EXPECT_EQ(s01_run2[kWin0DefectIdx].as_object().at("translated").as_string(),
+              kDef0NewEn);
+    EXPECT_EQ(s01_run2[kWin1DefectIdx].as_object().at("translated").as_string(),
+              kDef1OldEn);
+
+    const std::string cache_after_run2 = TempSandbox::read_bytes(cache_path);
+    const auto parsed_cache2 = boost::json::parse(cache_after_run2).as_object();
+    EXPECT_EQ(parsed_cache2.at(kDef0Jp).as_string(), kDef0NewEn);
+    EXPECT_EQ(parsed_cache2.at(kDef1Jp).as_string(), kDef1OldEn);
+    EXPECT_LT(cache_after_run2.find("zz_first"),
+              cache_after_run2.find(std::string(kDef0Jp)));
+    EXPECT_LT(cache_after_run2.find(std::string(kDef0Jp)),
+              cache_after_run2.find(std::string(kDef1Jp)));
+    EXPECT_LT(cache_after_run2.find(std::string(kDef1Jp)),
+              cache_after_run2.find("aa_last"));
+
+    const auto ckpt2_obj =
+        boost::json::parse(TempSandbox::read_bytes(ckpt_path)).as_object();
+    EXPECT_EQ(ckpt2_obj.at("windows_checked").to_number<std::size_t>(), 1U);
+    ASSERT_EQ(ckpt2_obj.at("checked_spans").as_array().size(), 1U);
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+
+    // Pass 3: Resume with a 5.00 EUR run budget (cumulative will reach 7.98 EUR
+    // > 5.00 EUR, while this run's incremental spend is 3.42 EUR < 5.00 EUR).
+    // Must visit only the 3 remaining unvisited windows and sync remaining fixes.
+    transport.clear_requests();
+    logs.clear();
+    cfg.max_budget_eur = kResumeCompletionCapEur;
+
+    auto checker3 = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker3.is_ok()) << checker3.error_message();
+    const auto res3 = checker3.value().run();
+    ASSERT_TRUE(res3.is_ok()) << res3.error_message();
+    const auto& rep3 = res3.value();
+
+    ASSERT_EQ(transport.requests().size(), 3U);
+    EXPECT_EQ(rep3.radar_calls_made, 3U);
+    EXPECT_EQ(rep3.windows_checked, 4U);
+    EXPECT_EQ(rep3.improvements_found, 3U);
+    EXPECT_EQ(rep3.run_token_usage.api_calls, 3U);
+    EXPECT_EQ(rep3.token_usage.api_calls, 7U);
+    EXPECT_FALSE(contains_log_substring(logs.infos(), "[BUDGET]"));
+
+    const auto parsed_tt3 =
+        boost::json::parse(TempSandbox::read_bytes(tt_path)).as_object();
+    const auto& s01_run3 =
+        parsed_tt3.at("scene_01").as_object().at("strings").as_array();
+    ASSERT_EQ(s01_run3.size(), kScene01Lines);
+    EXPECT_EQ(s01_run3[kWin0DefectIdx].as_object().at("translated").as_string(),
+              kDef0NewEn);
+    EXPECT_EQ(s01_run3[kWin1DefectIdx].as_object().at("translated").as_string(),
+              kDef1NewEn);
+    EXPECT_EQ(s01_run3[kWin2DefectIdx].as_object().at("translated").as_string(),
+              kDef2NewEn);
+
+    const auto parsed_cache3 =
+        boost::json::parse(TempSandbox::read_bytes(cache_path)).as_object();
+    EXPECT_EQ(parsed_cache3.at(kDef1Jp).as_string(), kDef1NewEn);
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+}
+
+TEST(SpotCheckerComponentTest,
+     BudgetCapStopsBeforeContextStrippedRefusalRetryLeavingWindowUnvisited) {
+    // Pass 1: Blocked Stage 2 call with context costs 1.14 EUR >= 1.00 EUR cap.
+    // Must stop cleanly BEFORE issuing the context-stripped retry call and leave
+    // the window neither checked nor permanently blocked.
+    // Pass 2: Resuming against the persisted Pass 1 checkpoint re-queues offset 10
+    // with context first, retries without context after refusal, repairs the
+    // seeded defect, and syncs the fix to disk.
+    constexpr std::int64_t kBlockedPromptTokens = 100'000;
+    constexpr std::int64_t kBlockedThoughtTokens = 100'000;
+    constexpr std::int64_t kRetryOutputTokens = 20'000;
+    constexpr std::int64_t kRetryThoughtTokens = 80'000;
+    constexpr double kPass1CapEur = 1.00;
+    constexpr double kPass2CapEur = 3.00;
+    constexpr std::size_t kScene01Lines = 20;
+    constexpr std::size_t kLinearOffset = 10;
+    constexpr std::size_t kContextBefore = 5;
+    constexpr std::size_t kDefectIdx = 12;
+
+    constexpr std::string_view kDefJp =
+        "「星見学園の図書室にある鍵は机の上にありますよ」";
+    constexpr std::string_view kDefOldEn =
+        "\"The Hoshimi Academy library 鍵 is under the chair.\"";
+    constexpr std::string_view kDefNewEn =
+        "\"The Hoshimi Academy library key is on top of the desk.\"";
+
+    TempSandbox sandbox("ct_budget_cap_refusal_retry");
+    ScriptedLlmTransport transport;
+    FaultInjectingFileStore store;
+    RecordingCryptSync crypt;
+    FakeClock clock;
+    CapturingLogSink logs;
+    const auto deps = bind_deps(transport, store, crypt, clock, logs);
+
+    const auto game_dir = sandbox.path() / "RefusalBudgetNovel";
+    sandbox.write_bytes("RefusalBudgetNovel/TONE_OF_NOVEL.md",
+                        load_colocated_tone_guide());
+
+    std::vector<SyntheticRow> scene01;
+    for (std::size_t i = 0U; i < kScene01Lines; ++i) {
+        const auto& base = kCleanBaselinePool[i % kCleanBaselinePool.size()];
+        scene01.push_back({std::string(base.speaker_jp),
+                           std::string(base.jp),
+                           std::string(base.en),
+                           false});
+    }
+    scene01[kDefectIdx] = {
+        "蒼井 遥", std::string(kDefJp), std::string(kDefOldEn), false};
+    const std::string initial_tt = serialize_crlf_indent1_corpus(scene01, {});
+    const auto tt_path = sandbox.write_bytes(
+        "RefusalBudgetNovel/script_output/translated_text.json", initial_tt);
+
+    transport.enqueue_blocked(
+        "PROHIBITED_CONTENT", kBlockedPromptTokens, 0, kBlockedThoughtTokens);
+
+    SpotCheckConfig cfg;
+    cfg.game_dir = wide_to_utf8(game_dir.wstring());
+    cfg.mode = SpotCheckMode::Linear;
+    cfg.offset = kLinearOffset;
+    cfg.window_size = kSmallWindowSize;
+    cfg.context_before = kContextBefore;
+    cfg.context_after = 0U;
+    cfg.radar_calls = 0U;
+    cfg.max_windows = 1U;
+    cfg.auto_apply = true;
+    cfg.model = "gemini-4-carbon";
+    cfg.max_budget_eur = kPass1CapEur;
+
+    auto checker1_res = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker1_res.is_ok()) << checker1_res.error_message();
+    const auto run1_res = checker1_res.value().run();
+    ASSERT_TRUE(run1_res.is_ok()) << run1_res.error_message();
+    const auto& rep1 = run1_res.value();
+
+    ASSERT_EQ(transport.requests().size(), 1U);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find(scene01[kLinearOffset - 1U].jp),
+              std::string::npos);
+    EXPECT_EQ(rep1.windows_checked, 0U);
+    EXPECT_EQ(rep1.windows_blocked, 0U);
+    EXPECT_EQ(rep1.improvements_found, 0U);
+    EXPECT_TRUE(rep1.checked_spans.empty());
+    EXPECT_TRUE(rep1.blocked_spans.empty());
+    EXPECT_EQ(rep1.run_token_usage.api_calls, 1U);
+    EXPECT_EQ(rep1.token_usage.api_calls, 1U);
+    EXPECT_TRUE(contains_log_substring(
+        logs.infos(),
+        "[BUDGET] Reached --max-budget-eur 1.0000 (run EUR 1.1400, total EUR 1.1400)"));
+    EXPECT_EQ(TempSandbox::read_bytes(tt_path), initial_tt);
+    EXPECT_TRUE(crypt.encrypt_calls().empty());
+
+    const auto ckpt_path =
+        game_dir / "script_output" / "argon_spot_check.json";
+    ASSERT_TRUE(std::filesystem::is_regular_file(ckpt_path));
+    const auto ckpt1_obj =
+        boost::json::parse(TempSandbox::read_bytes(ckpt_path)).as_object();
+    EXPECT_TRUE(ckpt1_obj.at("checked_spans").as_array().empty());
+    EXPECT_TRUE(ckpt1_obj.at("blocked_spans").as_array().empty());
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+
+    // Pass 2: Resume against the persisted checkpoint with enough run budget
+    // (`3.00 EUR`) for both the context-blocked first call (`1.14 EUR`) and the
+    // context-stripped retry (`1.14 EUR`, total `2.28 EUR` this run / `3.42 EUR`
+    // cumulative). Verifies `offset = 10` is re-queued and repaired end-to-end.
+    transport.clear_requests();
+    logs.clear();
+    transport.enqueue_blocked(
+        "PROHIBITED_CONTENT", kBlockedPromptTokens, 0, kBlockedThoughtTokens);
+    transport.enqueue_handler(
+        [&](const LlmRequest& req, std::size_t /*call_idx*/)
+            -> Result<LlmResponse> {
+            LlmResponse resp;
+            resp.finish_reason = "STOP";
+            resp.prompt_tokens = kBlockedPromptTokens;
+            resp.output_tokens = kRetryOutputTokens;
+            resp.thought_tokens = kRetryThoughtTokens;
+            const auto info =
+                inspect_target_in_user_prompt(req.user_prompt, kDefJp);
+            if (!info.found) {
+                return Result<LlmResponse>::failure(
+                    ErrorCode::CorruptJson,
+                    "seeded defect missing from context-stripped retry prompt");
+            }
+            resp.text = "[" +
+                        build_candidate_item_json(
+                            info.target_id,
+                            kDefNewEn,
+                            "mistranslation",
+                            "critical",
+                            0.96,
+                            "Fix desk location and leaked kanji",
+                            "鍵 is under the chair",
+                            "key is on top of the desk") +
+                        "]";
+            return Result<LlmResponse>::success(resp);
+        });
+
+    cfg.max_budget_eur = kPass2CapEur;
+    auto checker2_res = SpotChecker::create(cfg, deps);
+    ASSERT_TRUE(checker2_res.is_ok()) << checker2_res.error_message();
+    const auto run2_res = checker2_res.value().run();
+    ASSERT_TRUE(run2_res.is_ok()) << run2_res.error_message();
+    const auto& rep2 = run2_res.value();
+
+    ASSERT_EQ(transport.requests().size(), 2U);
+    EXPECT_NE(transport.requests()[0].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_NE(transport.requests()[0].user_prompt.find(scene01[kLinearOffset - 1U].jp),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[1].user_prompt.find("</context_before>"),
+              std::string::npos);
+    EXPECT_EQ(transport.requests()[1].user_prompt.find(scene01[kLinearOffset - 1U].jp),
+              std::string::npos);
+    EXPECT_EQ(rep2.windows_checked, 1U);
+    EXPECT_EQ(rep2.windows_blocked, 0U);
+    EXPECT_EQ(rep2.improvements_found, 1U);
+    EXPECT_EQ(rep2.script_entries_updated, 1U);
+    EXPECT_EQ(rep2.run_token_usage.api_calls, 2U);
+    EXPECT_EQ(rep2.token_usage.api_calls, 3U);
+    EXPECT_EQ(crypt.encrypt_calls().size(), 1U);
+    EXPECT_FALSE(contains_log_substring(logs.infos(), "[BUDGET]"));
+
+    const auto parsed_tt2 =
+        boost::json::parse(TempSandbox::read_bytes(tt_path)).as_object();
+    const auto& s01_run2 =
+        parsed_tt2.at("scene_01").as_object().at("strings").as_array();
+    ASSERT_EQ(s01_run2.size(), kScene01Lines);
+    EXPECT_EQ(s01_run2[kDefectIdx].as_object().at("translated").as_string(),
+              kDefNewEn);
+
+    const auto ckpt2_obj =
+        boost::json::parse(TempSandbox::read_bytes(ckpt_path)).as_object();
+    ASSERT_EQ(ckpt2_obj.at("checked_spans").as_array().size(), 1U);
+    EXPECT_TRUE(ckpt2_obj.at("blocked_spans").as_array().empty());
+    EXPECT_FALSE(has_any_tmp_files(game_dir));
+}
+
 }  // namespace
 }  // namespace spot_checker

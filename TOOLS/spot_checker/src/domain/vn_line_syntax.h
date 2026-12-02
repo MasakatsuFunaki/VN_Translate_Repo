@@ -31,6 +31,10 @@ enum class HSceneCueTier {
     ExplicitOrTagged = 3,
 };
 
+// Returns stable snake_case identifier for `tier`
+// ("none", "ambiguous_breath", "erotic_vocal_or_sfx", "explicit_or_tagged").
+std::string_view to_string(HSceneCueTier tier) noexcept;
+
 enum class OuterWrapKind {
     None = 0,
     AsciiDoubleQuote,

@@ -48,6 +48,35 @@ std::string path_to_utf8(const fs::path& path) {
     return wide_to_utf8(path.wstring());
 }
 
+fs::path strip_trailing_separator(fs::path path) {
+    path = path.lexically_normal();
+    while (!path.empty() && path != path.root_path()) {
+        const std::wstring filename = path.filename().wstring();
+        if (!filename.empty() && filename != L".") {
+            break;
+        }
+        const fs::path parent = path.parent_path();
+        if (parent.empty() || parent == path) {
+            break;
+        }
+        path = parent;
+    }
+    return path;
+}
+
+fs::path normalize_cli_path(const fs::path& candidate) {
+    std::error_code ec;
+    fs::path resolved = fs::weakly_canonical(candidate, ec);
+    if (ec || resolved.empty()) {
+        ec.clear();
+        resolved = fs::absolute(candidate, ec);
+        if (ec || resolved.empty()) {
+            resolved = candidate;
+        }
+    }
+    return strip_trailing_separator(std::move(resolved));
+}
+
 }  // namespace
 
 void setup_console_utf8() noexcept {
@@ -189,6 +218,45 @@ std::string resolve_game_dir(std::string_view game_dir_opt,
 
     const fs::path abs_fallback = fs::absolute(game_rel, ec);
     return path_to_utf8(ec ? game_rel : abs_fallback);
+}
+
+std::filesystem::path resolve_cli_path(
+    std::string_view raw_path,
+    const std::filesystem::path& cwd,
+    const std::filesystem::path& repo_root) {
+    const std::string_view trimmed = trim_ascii_view(raw_path);
+    if (trimmed.empty()) {
+        return {};
+    }
+
+    const fs::path parsed = path_from_utf8(trimmed);
+    if (parsed.is_absolute()) {
+        return normalize_cli_path(parsed);
+    }
+
+    std::error_code ec;
+    fs::path effective_cwd = cwd;
+    if (effective_cwd.empty()) {
+        effective_cwd = fs::current_path(ec);
+        ec.clear();
+    }
+
+    const fs::path cwd_candidate =
+        effective_cwd.empty() ? parsed : (effective_cwd / parsed);
+    if (fs::exists(cwd_candidate, ec) && !ec) {
+        return normalize_cli_path(cwd_candidate);
+    }
+    ec.clear();
+
+    if (!repo_root.empty()) {
+        const fs::path repo_candidate = repo_root / parsed;
+        if (fs::exists(repo_candidate, ec) && !ec) {
+            return normalize_cli_path(repo_candidate);
+        }
+        ec.clear();
+    }
+
+    return normalize_cli_path(cwd_candidate);
 }
 
 }  // namespace spot_checker

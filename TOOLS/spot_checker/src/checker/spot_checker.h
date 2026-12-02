@@ -63,10 +63,12 @@ public:
     //   performs zero disk writes anywhere. Never writes or modifies any file
     //   inside `config().game_dir`.
     // - Otherwise: resumes from any existing `argon_spot_check.json` (returning
-    //   `ErrorCode::CorruptCheckpoint` if corrupt), enforces `max_windows` and
-    //   `max_api_calls`, persists checkpoint progress after each window, and
-    //   syncs improvements to `translated_text.json`, `translation_cache_*.json`,
-    //   and `.json.enc` when `config().auto_apply == true`.
+    //   `ErrorCode::CorruptCheckpoint` if corrupt), enforces `max_windows`,
+    //   `max_api_calls`, and incremental-run `max_budget_eur` (stopping cleanly
+    //   with checkpoint persisted and pending `auto_apply` sync completed when
+    //   reached), persists checkpoint progress after each window, and syncs
+    //   improvements to `translated_text.json`, `translation_cache_*.json`, and
+    //   `.json.enc` when `config().auto_apply == true`.
     // - Sustained H-scene avoidance (`config().skip_h_scenes == true` by default;
     //   `--include-h-scenes` sets `false`): detects sustained multi-line H-scene
     //   spans via `detect_h_scene_spans`, skips windows fully inside sustained
@@ -106,12 +108,22 @@ public:
     // recorded improvements idempotently into `translated_text.json`,
     // `translation_cache_*.json`, and `.json.enc` without making any LLM calls,
     // and returns exact delta counts (`0` on an already-synced second run).
+    // Returns `ErrorCode::InvalidArgument` if `config().dump_h_scenes == true`.
     Result<ApplyReport> apply_improvements();
+
+    // Offline H-scene interval dump mode (`--dump-h-scenes`): detects all
+    // sustained multi-line H-scene intervals in the loaded corpus with 0 LLM
+    // calls and 0 edits to corpus/cache/`.enc` files, writing `index.json` and
+    // one UTF-8 JSON file per interval into `output_json_path()`.
+    // Requires `config().dump_h_scenes == true`; returns
+    // `ErrorCode::InvalidArgument` otherwise.
+    Result<HSceneDumpReport> dump_h_scenes();
 
     const SpotCheckConfig& config() const noexcept;
     const std::vector<ScriptEntry>& entries() const noexcept;
     const std::string& system_prompt() const noexcept;
     const std::string& output_json_path() const noexcept;
+    const std::string& corpus_source_path() const noexcept;
 
 private:
     struct Impl;

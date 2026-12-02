@@ -30,6 +30,7 @@ inline constexpr std::string_view kDefaultArgonBasePath = "/v1beta/models";
 
 inline constexpr double kDefaultZThreshold = 0.0;
 inline constexpr double kDefaultMinConfidence = 0.85;
+inline constexpr double kDefaultMaxBudgetEur = 0.0;
 inline constexpr std::size_t kDefaultRadarCalls = 20;
 inline constexpr std::size_t kDefaultRadarPackSize = 6;
 inline constexpr std::size_t kDefaultWindowSize = 40;
@@ -38,6 +39,8 @@ inline constexpr std::size_t kDefaultContextAfter = 20;
 inline constexpr std::size_t kDefaultMaxWindows = 400;
 inline constexpr std::size_t kDefaultPeriodicSyncInterval = 25;
 inline constexpr std::size_t kDefaultMinBlockedSplitLines = 5;
+inline constexpr std::size_t kDefaultHSceneDumpContextLines = 5;
+inline constexpr std::size_t kDefaultLocalTranslateBatchLines = 12;
 
 inline constexpr std::size_t kDefaultNmsMinSeparation = 30;
 inline constexpr double kDefaultGaussianSigma = 10.0;
@@ -97,6 +100,14 @@ std::string normalize_thinking_level(std::string_view level);
 // (explicit fallback to `thinkingBudget`) or one of the Gemini thinking levels:
 // "MINIMAL", "LOW", "MEDIUM", "HIGH".
 bool is_valid_thinking_level(std::string_view level) noexcept;
+
+// Returns `vn::llm::kMaxOutputTokensCeiling` (65536) when
+// `normalize_thinking_level(thinking_level)` is `"HIGH"` or `"MEDIUM"` so
+// deeper reasoning spikes do not exhaust the output ceiling on internal
+// thoughts; returns `vn::llm::kMinOutputTokensFloor` (16384, matching
+// `kDefaultMaxOutputTokens`) otherwise (`LOW`, `MINIMAL`, empty/unknown).
+[[nodiscard]] std::int64_t select_spot_check_max_output_tokens(
+    std::string_view thinking_level) noexcept;
 
 struct ScriptEntry {
     std::size_t global_index = 0;
@@ -228,6 +239,12 @@ struct SpotCheckConfig {
     // writes the JSON scan report ONLY to `out_path`; when `out_path.empty()`,
     // performs zero disk writes anywhere. Never mutates any file in `game_dir`.
     bool scan_only = false;
+    // Offline 0-API-call H-scene interval dump mode: prefers raw untranslated
+    // `<game_dir>/script_output/extracted_text.json` (falling back to
+    // `translated_text.json`), detects sustained H-scene spans, and writes
+    // `index.json` plus one JSON file per interval into `out_path` (defaulting
+    // to `<game_dir>/script_output/h_scenes/`).
+    bool dump_h_scenes = false;
     std::size_t radar_calls = kDefaultRadarCalls;
     std::size_t radar_pack_size = kDefaultRadarPackSize;
     std::size_t offset = 0;
@@ -239,11 +256,30 @@ struct SpotCheckConfig {
     // (`0` = unlimited). When reached, `SpotChecker::run()` stops cleanly after
     // persisting checkpoint progress.
     std::size_t max_api_calls = 0;
+    // Maximum estimated EUR spend for this run (`0.0` = unlimited). Must be
+    // finite and `>= 0.0`. Checked against this run's incremental token usage
+    // before each LLM call; when reached, `SpotChecker::run()` stops cleanly,
+    // persists checkpoint progress, runs pending `auto_apply` sync if needed,
+    // and returns `Status::ok()`.
+    double max_budget_eur = kDefaultMaxBudgetEur;
     std::size_t periodic_sync_interval = kDefaultPeriodicSyncInterval;
     std::string out_path;
     std::string model{kDefaultArgonModel};
     std::string thinking_level{kDefaultThinkingLevel};
 };
+
+// Estimates spend in EUR for `usage` under `model` via
+// `vn::llm::estimate_cost_eur` (`cached_tokens = 0`,
+// `candidate_tokens = usage.output_tokens`).
+[[nodiscard]] double estimate_spot_check_cost_eur(
+    const TokenUsageSummary& usage,
+    std::string_view model = kDefaultModel) noexcept;
+
+// Returns true iff `config.max_budget_eur` is finite and `> 0.0` and
+// `estimate_spot_check_cost_eur(run_usage, config.model) >= config.max_budget_eur`.
+// Returns false when `config.max_budget_eur <= 0.0` (unlimited) or non-finite.
+[[nodiscard]] bool budget_cap_reached(const TokenUsageSummary& run_usage,
+                                      const SpotCheckConfig& config) noexcept;
 
 struct SpotCheckReport {
     std::size_t total_entries = 0;
@@ -266,10 +302,12 @@ struct SpotCheckReport {
     std::size_t script_entries_updated = 0;
     std::size_t cache_entries_updated = 0;
     TokenUsageSummary token_usage;
+    TokenUsageSummary run_token_usage;
     std::vector<std::size_t> checked_offsets;
     std::vector<std::pair<std::size_t, std::size_t>> checked_spans;
     std::vector<std::size_t> blocked_offsets;
     std::vector<std::pair<std::size_t, std::size_t>> blocked_spans;
+    std::vector<std::pair<std::size_t, std::size_t>> h_scene_spans;
     std::vector<HotspotWindow> ranked_hotspots;
     std::vector<Improvement> improvements;
 };
@@ -278,6 +316,60 @@ struct ApplyReport {
     std::size_t improvements_loaded = 0;
     std::size_t script_entries_updated = 0;
     std::size_t cache_entries_updated = 0;
+};
+
+struct HSceneIntervalSummary {
+    std::size_t interval_index = 0;
+    std::string filename;
+    std::string script_name;
+    std::size_t global_start = 0;
+    std::size_t global_end_exclusive = 0;
+    std::size_t entry_index_start = 0;
+    std::size_t entry_index_end_inclusive = 0;
+    std::size_t line_count = 0;
+    std::size_t active_cue_lines = 0;
+    std::size_t anchor_lines = 0;
+    double cue_density = 0.0;
+    std::string first_jp;
+    std::string last_jp;
+};
+
+struct HSceneDumpReport {
+    std::string input_path;
+    std::string output_dir;
+    std::size_t total_entries = 0;
+    std::size_t h_scene_total_lines = 0;
+    std::size_t context_lines = kDefaultHSceneDumpContextLines;
+    std::size_t stale_files_removed = 0;
+    std::vector<HSceneIntervalSummary> intervals;
+};
+
+struct IntervalTranslationSummary {
+    std::size_t interval_index = 0;
+    std::string filename;
+    std::string script_name;
+    std::size_t global_start = 0;
+    std::size_t global_end_exclusive = 0;
+    std::size_t entry_index_start = 0;
+    std::size_t entry_index_end_inclusive = 0;
+    std::size_t line_count = 0;
+    std::size_t translated_lines = 0;
+    std::size_t failed_lines = 0;
+    std::size_t api_calls = 0;
+    double elapsed_seconds = 0.0;
+};
+
+struct IntervalTranslationReport {
+    std::string source_intervals_dir;
+    std::string output_dir;
+    std::string local_model;
+    std::size_t total_intervals = 0;
+    std::size_t intervals_translated = 0;
+    std::size_t total_lines = 0;
+    std::size_t lines_translated = 0;
+    std::size_t lines_failed = 0;
+    TokenUsageSummary token_usage;
+    std::vector<IntervalTranslationSummary> intervals;
 };
 
 }  // namespace spot_checker

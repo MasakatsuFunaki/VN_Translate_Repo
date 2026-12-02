@@ -187,12 +187,14 @@ TEST(SpotCheckCliSystemTest,
                  "--scan-only",
                  "--dry-run",
                  "--apply",
+                 "--dump-h-scenes",
                  "--out",
                  "--model",
                  "--thinking-level",
                  "--radar-calls",
                  "--window",
                  "--max-windows",
+                 "--max-budget-eur",
                  "--z-threshold",
                  "--min-confidence",
                  "--lock-non-suspects",
@@ -215,6 +217,7 @@ TEST(SpotCheckCliSystemTest,
 
     const std::vector<InvalidCliCase> invalid_cases{
         {"missing_target_game", {"--scan-only"}},
+        {"missing_target_game_for_dump_h_scenes", {"--dump-h-scenes"}},
         {"mutually_exclusive_game_and_game_dir",
          {"--game", "ValidGame", "--game-dir", game_dir_u8, "--scan-only"}},
         {"mutually_exclusive_scan_only_and_apply",
@@ -223,6 +226,12 @@ TEST(SpotCheckCliSystemTest,
          {"--game-dir", game_dir_u8, "--dry-run", "--apply"}},
         {"mutually_exclusive_scan_only_and_dry_run",
          {"--game-dir", game_dir_u8, "--scan-only", "--dry-run"}},
+        {"mutually_exclusive_dump_h_scenes_and_scan_only",
+         {"--game-dir", game_dir_u8, "--dump-h-scenes", "--scan-only"}},
+        {"mutually_exclusive_dump_h_scenes_and_dry_run",
+         {"--game-dir", game_dir_u8, "--dump-h-scenes", "--dry-run"}},
+        {"mutually_exclusive_dump_h_scenes_and_apply",
+         {"--game-dir", game_dir_u8, "--dump-h-scenes", "--apply"}},
         {"invalid_mode_value",
          {"--game-dir", game_dir_u8, "--mode", "diagonal", "--scan-only"}},
         {"zero_window_size",
@@ -233,6 +242,19 @@ TEST(SpotCheckCliSystemTest,
          {"--game-dir", game_dir_u8, "--radar-calls", "-2", "--scan-only"}},
         {"negative_max_windows",
          {"--game-dir", game_dir_u8, "--max-windows", "-1", "--scan-only"}},
+        {"negative_max_budget_eur_scan_only",
+         {"--game-dir", game_dir_u8, "--max-budget-eur", "-1", "--scan-only"}},
+        {"negative_max_budget_eur_live_mode",
+         {"--game-dir", game_dir_u8, "--max-budget-eur", "-1"}},
+        {"nan_max_budget_eur_scan_only",
+         {"--game-dir", game_dir_u8, "--max-budget-eur", "nan", "--scan-only"}},
+        {"nan_max_budget_eur_live_mode",
+         {"--game-dir", game_dir_u8, "--max-budget-eur", "nan"}},
+        {"inf_max_budget_eur",
+         {"--game-dir", game_dir_u8, "--max-budget-eur", "inf", "--scan-only"}},
+        {"local_llm_with_max_budget_eur",
+         {"--local-llm", "http://127.0.0.1:11434", "--intervals", game_dir_u8,
+          "--max-budget-eur", "1.5"}},
         {"empty_model_id",
          {"--game-dir", game_dir_u8, "--model", "", "--scan-only"}},
         {"invalid_thinking_level",
@@ -249,14 +271,22 @@ TEST(SpotCheckCliSystemTest,
           "--scan-only"}},
     };
 
+    const auto pre_files = snapshot_relative_files(valid_game_dir);
+    const std::vector<std::pair<std::string, std::string>> env_sentinel{
+        {"GEMINI_API_KEY", "offline_sentinel_tripwire_key"}};
+
     for (const auto& tc : invalid_cases) {
         SCOPED_TRACE(tc.name);
-        const auto res = run_process_utf8(exe, tc.args, sandbox.path(), kCliTimeoutMs);
+        const auto res = run_process_utf8(
+            exe, tc.args, sandbox.path(), kCliTimeoutMs, env_sentinel);
         ASSERT_FALSE(res.launch_failed) << res.launch_error;
         ASSERT_FALSE(res.timed_out);
         EXPECT_NE(res.exit_code, 0);
-        EXPECT_FALSE(res.stderr_text.empty());
+        EXPECT_NE(res.stderr_text.find("[ERROR]"), std::string::npos)
+            << "Expected [ERROR] on stderr, got:\n"
+            << res.stderr_text;
     }
+    EXPECT_EQ(snapshot_relative_files(valid_game_dir), pre_files);
 }
 
 TEST(SpotCheckCliSystemTest,
@@ -512,6 +542,7 @@ TEST(SpotCheckCliSystemTest,
          "--radar-calls", "0",
          "--window", "8",
          "--max-windows", "2",
+         "--max-budget-eur", "2.50",
          "--out", wide_to_utf8(dry_out.wstring())},
         sandbox.path(),
         kCliTimeoutMs,
@@ -521,6 +552,10 @@ TEST(SpotCheckCliSystemTest,
     ASSERT_FALSE(dry_run.timed_out);
     EXPECT_EQ(dry_run.exit_code, 0) << "stderr: " << dry_run.stderr_text;
     EXPECT_TRUE(dry_run.stderr_text.empty()) << dry_run.stderr_text;
+    EXPECT_NE(dry_run.stdout_text.find("run EUR 0.0000, total EUR 0.0000"),
+              std::string::npos)
+        << "Expected EUR spend summary in stdout:\n"
+        << dry_run.stdout_text;
     EXPECT_EQ(TempSandbox::read_bytes(tt_path), clean_tt);
     ASSERT_TRUE(std::filesystem::is_regular_file(dry_out));
     const auto dry_obj =
