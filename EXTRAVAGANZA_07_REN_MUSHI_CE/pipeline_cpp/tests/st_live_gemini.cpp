@@ -215,7 +215,7 @@ void StageHermeticRenMushiFixture(const fs::path& project_dir) {
 
 }  // namespace
 
-TEST(GeminiArgonSystemTest, LiveRenMushiE2EPreservesSpeakerPlatesCp932AndZeroCallResume) {
+TEST(LiveGeminiSystemTest, LiveRenMushiE2EPreservesSpeakerPlatesCp932AndZeroCallResume) {
     const std::string project_hint =
         exm::apps::find_project_dir_from(fs::u8path(exm::apps::exe_dir()));
     exm::gemini::load_api_key(project_hint);
