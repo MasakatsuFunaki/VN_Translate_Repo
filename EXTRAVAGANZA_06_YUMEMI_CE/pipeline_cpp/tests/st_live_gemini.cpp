@@ -274,9 +274,9 @@ struct YumemiScriptCase {
     bool expects_trailing_crlf;
 };
 
-TEST(LiveArgonSystemTest,
+TEST(LiveGeminiSystemTest,
      TranslatesAuthenticYumemiSptBatchPreservesPlatesCp932AndResumesWithZeroApiCalls) {
-    const ScopedTempDir sandbox("yumemi_st_live_argon");
+    const ScopedTempDir sandbox("yumemi_st_live_gemini");
     const fs::path temp_project = sandbox.path() / "project";
     const fs::path temp_out_dir = temp_project / "script_output";
     const fs::path temp_game = sandbox.path() / "game";
@@ -475,10 +475,10 @@ TEST(LiveArgonSystemTest,
         cache_obj.at(kSnippet[kSampleYumemiIndex].jp).as_string());
     const std::string sample_yumemi1_en(
         cache_obj.at(kSnippet[kSampleYumemi1Index].jp).as_string());
-    std::cout << "[LiveArgon] in=" << input_tokens << " out=" << output_tokens
+    std::cout << "[LiveGemini] in=" << input_tokens << " out=" << output_tokens
               << " thought_tokens=" << thought_tokens << "\n"
-              << "[LiveArgon] yumemi_en=" << sample_yumemi_en
-              << "[LiveArgon] yumemi1_en=" << sample_yumemi1_en << std::endl;
+              << "[LiveGemini] yumemi_en=" << sample_yumemi_en
+              << "[LiveGemini] yumemi1_en=" << sample_yumemi1_en << std::endl;
 
     // Pass 2: Immediate 2nd-pass resume must perform 0 API calls and preserve
     // cache, telemetry, and CP932 TSV artifacts byte-for-byte.
