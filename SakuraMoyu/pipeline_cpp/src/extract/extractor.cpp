@@ -50,7 +50,11 @@ int run_extract(const std::string& hcb_path, const std::string& output_file) {
     bj::object out;
     out["Sakura.hcb"] = std::move(script);
 
-    write_file(output_file, json_dump(bj::value(std::move(out))));
+    const fs::path parent = fs::u8path(output_file).parent_path();
+    if (!parent.empty()) {
+        fs::create_directories(parent);
+    }
+    write_file_atomic(output_file, json_dump(bj::value(std::move(out))));
 
     char sz[64];
     std::snprintf(sz, sizeof(sz), "%.1f MB",

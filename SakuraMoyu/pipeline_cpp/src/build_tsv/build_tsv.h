@@ -19,8 +19,18 @@
 
 namespace fav::build_tsv {
 
+// ASCII Unit Separator (0x1F) joining `<prev_jp_norm>\x1F<cur_jp_norm>` in
+// context-qualified homograph TSV keys while keeping every row strictly 1-tab.
+inline constexpr char kContextSeparator = '\x1F';
+
 // Strip newline forms -- the renderer can crash on embedded newlines.
 std::string flatten(const std::string& text);
+
+// Canonicalize a UTF-8 Japanese string to match proxy_dll's
+// `NormalizeCp932LookupKey`: flatten newlines, trim full Unicode whitespace
+// (including U+3000), unwrap one outer pair of `「...」` or `『...』`, and
+// re-trim inner whitespace.
+std::string normalize_lookup_key(const std::string& text);
 
 // Escape for the TSV: backslash and tab only.  Newlines are already gone via
 // flatten(), and the prompt forbids them in the English output.

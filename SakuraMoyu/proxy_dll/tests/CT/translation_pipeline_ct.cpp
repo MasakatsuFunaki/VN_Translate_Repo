@@ -12,6 +12,7 @@
 // rollback, synthetic PE locale IAT patching, and calibrated 2D GDI pixel
 // layout across Dialogue, Backlog, Nameplate, Choices, and NVL surfaces.
 #include "translator.h"
+#include "translator_logic.h"
 
 #include <array>
 #include <chrono>
@@ -1243,4 +1244,91 @@ TEST_F(RuntimeFacadeCt, FavoriteOnTextPrintMutatesAndRestoresTextObjStyleAndSpar
     EXPECT_EQ(counters.translation_hits, 10);
     EXPECT_EQ(counters.miss_hits, 1);
     EXPECT_EQ(counters.layout_overflows, 0);
+}
+
+TEST_F(RuntimeFacadeCt,
+       DisambiguatesHomographsAcrossMainDialogueNameplateIdempotentRedrawsAndBacklog) {
+    const ScopedTempDir sandbox("fav_ct_homograph_context_ring");
+    const fs::path tsv_path = sandbox.path() / "translation_table.tsv";
+
+    const std::string sep(1u, translator_logic::kContextKeySeparator);
+    const std::string tsv_payload =
+        "クロ\tKuro\n"
+        "　　ぼく　　\tMe\n"
+        "ぼく\t\"Could it be me?\"\n"
+        "「大丈夫？」\t\"Are you okay?\"\n"
+        "「もう春だよ」\t\"It is spring already.\"\n"
+        "「……え？」\t\"...Huh?\"\n"
+        "大丈夫？" + sep + "……え？\t\"...Are you sure?\"\n"
+        "もう春だよ" + sep + "……え？\t\"...Wait, spring already?\"\n";
+    ASSERT_TRUE(WriteFileBytes(tsv_path, tsv_payload));
+
+    TranslationLoadStats stats{};
+    ASSERT_TRUE(LoadTranslationsFromPath(tsv_path.c_str(), &stats));
+    EXPECT_EQ(stats.dropped_rows, 0);
+    EXPECT_EQ(stats.unique_cp932_keys, 8u);
+
+    std::string plate_boku_cp932;
+    std::string prose_boku_cp932;
+    std::string pred1_cp932;
+    std::string pred2_cp932;
+    std::string homograph_cp932;
+    ASSERT_TRUE(EncodeUtf8ToCp932ForHostSim("　　ぼく　　", plate_boku_cp932));
+    ASSERT_TRUE(EncodeUtf8ToCp932ForHostSim("ぼく", prose_boku_cp932));
+    ASSERT_TRUE(EncodeUtf8ToCp932ForHostSim("「大丈夫？」", pred1_cp932));
+    ASSERT_TRUE(EncodeUtf8ToCp932ForHostSim("「もう春だよ」", pred2_cp932));
+    ASSERT_TRUE(EncodeUtf8ToCp932ForHostSim("「……え？」", homograph_cp932));
+
+    auto render_on_box = [](const FvpTextBoxMetrics& box, const std::string& cp932_in) {
+        auto text_obj = BuildSyntheticTextObj(box);
+        SpyTextPrintCapture spy{};
+        const ScopedSpyCapture active_spy(spy);
+        FavoriteOnTextPrint(text_obj.data(), cp932_in.c_str(), &SpyOriginalTextPrint);
+        return spy.received_src_text;
+    };
+
+    const FvpTextBoxMetrics dialogue_box = MakeDialogueBoxMetrics();
+    const FvpTextBoxMetrics nameplate_box = MakeNameplateBoxMetrics();
+    const FvpTextBoxMetrics backlog_box = MakeBacklogBoxMetrics();
+
+    // 1. Cold homograph with empty ring falls back to corpus-majority default.
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, homograph_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"...Huh?\""));
+    EXPECT_EQ(GetTranslationCounters().context_hits, 0);
+
+    // 2. Padded speaker plate `　　ぼく　　` renders `"Me"`, while prose `ぼく`
+    //    renders `"\"Could it be me?\""` (never `"Me"` or `"boku"`).
+    EXPECT_EQ(render_on_box(nameplate_box, plate_boku_cp932), "Me");
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, prose_boku_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"Could it be me?\""));
+
+    // 3. Predecessor 1 -> interleaved Nameplate (`　クロ　`) -> Homograph:
+    //    Nameplate must NOT clobber `prev_before_cur`.
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, pred1_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"Are you okay?\""));
+    EXPECT_EQ(render_on_box(nameplate_box, std::string(kPaddedKuroCp932)), "Kuro");
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, homograph_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"...Are you sure?\""));
+    EXPECT_EQ(GetTranslationCounters().context_hits, 1);
+
+    // 4. Three consecutive per-frame redraws of the active homograph line reuse
+    //    `prev_before_cur` idempotently without collapsing to default `"...Huh?"`.
+    for (int redraw = 0; redraw < 3; ++redraw) {
+        SCOPED_TRACE(redraw);
+        EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, homograph_cp932)),
+                  StripSpacesAndWrapTildesCp932Aware("\"...Are you sure?\""));
+    }
+    EXPECT_EQ(GetTranslationCounters().context_hits, 4);
+
+    // 5. Backlog (`800x120`) resolves the most recent main-box disambiguation.
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(backlog_box, homograph_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"...Are you sure?\""));
+
+    // 6. Advancing to Predecessor 2 updates both Main Dialogue and Backlog resolution.
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, pred2_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"It is spring already.\""));
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(dialogue_box, homograph_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"...Wait, spring already?\""));
+    EXPECT_EQ(StripSpacesAndWrapTildesCp932Aware(render_on_box(backlog_box, homograph_cp932)),
+              StripSpacesAndWrapTildesCp932Aware("\"...Wait, spring already?\""));
 }

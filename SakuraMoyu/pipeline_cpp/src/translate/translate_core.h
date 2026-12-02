@@ -114,19 +114,40 @@ std::optional<std::string> refuse_cache_discard(std::size_t cache_entries,
 
 // True if a cached `(jp, en)` entry is unusable and must be purged on resume:
 // sprite/asset keys (`_` prefix or `/` path), non-empty `jp` with empty `en`,
-// unchanged non-ASCII Japanese echo (`en == jp`), leaked Japanese kana/kanji
-// in `en`, or non-ASCII / embedded NUL bytes (`!is_ascii_clean(en)`).
+// unchanged non-ASCII Japanese echo (`en == jp`), non-ASCII / embedded NUL
+// bytes (`!is_ascii_clean(en)`), speaker-tag-only output, or any violation of
+// `vn::llm::check_pre_cache_line` (`sakura_pre_cache_guard_options()`, Guards 1-4).
 bool is_failed_entry(const std::string& jp, const std::string& en);
 
 // Remove failed entries so they re-queue. Returns how many were removed.
 std::size_t purge_failed_entries(Cache& cache);
 
-// Cache one translated line after stripping echoed speaker tags and folding
-// typographic punctuation/ruby. Empty lines, lines with leaked Japanese, or
-// lines containing non-ASCII / NUL bytes stay uncached so they re-queue, and
-// the Japanese carries the context window instead.
+// Cache one translated line after stripping echoed speaker tags, folding
+// typographic punctuation/ruby, and enforcing `vn::llm::check_pre_cache_line`
+// (Guards 1-4). Invalid lines stay uncached so they re-queue, and the Japanese
+// carries the context window instead.
 void apply_line_result(Cache& cache, std::vector<std::string>& previous_context,
                        const std::string& jp, const std::string& en);
+
+// Formats a single dialogue/narration turn for `<previous_context>` or inline
+// `[READ-ONLY CONTEXT]` (`"[Speaker] JP: <jp> | EN: <en>"`, `"JP: <jp> | EN: <en>"`,
+// or `"[Speaker] JP: <jp>"` when untranslated).
+std::string format_context_turn(std::string_view speaker,
+                                std::string_view raw_jp,
+                                std::string_view en = {});
+
+struct PromptWindowTurn {
+    bool is_target = true;
+    std::string text;
+};
+
+// Builds a contiguous scene-window prompt where `is_target == true` turns are
+// numbered `1..M` and `is_target == false` cached/blocked mid-window turns are
+// rendered inline in chronological position as `[READ-ONLY CONTEXT] <text>`.
+std::string build_window_user_prompt(
+    const std::vector<PromptWindowTurn>& window_turns,
+    const std::vector<std::string>& previous_context,
+    const std::vector<std::string>& context_after = {});
 
 // The user prompt sent per batch -- exposed for the gate/tests.
 std::string build_user_prompt(const std::vector<std::string>& batch_lines,

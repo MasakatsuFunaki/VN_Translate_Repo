@@ -22,6 +22,25 @@ using TranslationMap = std::unordered_map<std::string, std::string>;
 
 inline constexpr std::size_t kDefaultFvpColumnGridWidth = 58u;
 inline constexpr unsigned int kRequiredJapaneseCodePage = 932u;
+inline constexpr char kContextKeySeparator = '\x1F';
+
+// Idempotent 2-slot normalized CP932 dialogue predecessor ring:
+//   - Advances `(prev_before_cur, cur) <- (cur, norm_key)` ONLY when `norm_key`
+//     is non-empty, non-asset (`_` prefix or `/` path), contains no
+//     `kContextKeySeparator`, and `norm_key != cur`.
+//   - Repeated per-frame or Alt-Tab redraws of the active line (`norm_key == cur`)
+//     reuse `prev_before_cur` without shifting state.
+struct DialogueContextRing {
+    std::string prev_before_cur;
+    std::string cur;
+
+    std::string_view ObserveMainDialogueTurn(std::string_view norm_key);
+
+    void Reset() noexcept {
+        prev_before_cur.clear();
+        cur.clear();
+    }
+};
 
 // True iff the host Windows ANSI code page is Japanese Shift-JIS (CP932),
 // which Sakura.exe requires for RT_STRING save paths, GDI font enumeration,
@@ -67,6 +86,26 @@ int CompareCp932JaJp(const char* a, const char* b, bool ignore_case) noexcept;
 // Find the translation for `src` in `map`. Returns nullptr if no hit.
 const std::string* FindTranslation(const TranslationMap& map,
                                    const std::string& src);
+
+// Build `<prev_norm>\x1F<cur_norm>` when both normalized CP932 keys are
+// non-empty; returns empty string otherwise.
+std::string MakeCompositeLookupKey(std::string_view prev_norm,
+                                   std::string_view cur_norm);
+
+// Resolve a runtime CP932 string against `map` with predecessor disambiguation:
+//   1. When both `prev_norm` and `cur_norm` are non-empty, probes the composite
+//      homograph key `<prev_norm>\x1F<cur_norm>` first.
+//   2. Falls back to exact `raw_src`.
+//   3. When `cur_norm` is non-empty and differs from `raw_src`, falls back to
+//      `cur_norm`.
+// Populates optional hit-kind flags (`out_was_context_hit`, `out_was_norm_hit`).
+const std::string* FindTranslationContextual(
+    const TranslationMap& map,
+    std::string_view prev_norm,
+    const std::string& raw_src,
+    std::string_view cur_norm,
+    bool* out_was_context_hit = nullptr,
+    bool* out_was_norm_hit = nullptr);
 
 // Normalize a runtime CP932 lookup key by tokenizing forward along CP932
 // character boundaries, stripping leading and trailing ASCII and fullwidth

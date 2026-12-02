@@ -26,13 +26,18 @@ namespace {
 
 namespace fs = std::filesystem;
 
+using translator_logic::DialogueContextRing;
 using translator_logic::FindTranslation;
+using translator_logic::FindTranslationContextual;
+using translator_logic::kContextKeySeparator;
 using translator_logic::kDefaultFvpColumnGridWidth;
 using translator_logic::LoadTsvFile;
+using translator_logic::MakeCompositeLookupKey;
 using translator_logic::NormalizeCp932LookupKey;
 using translator_logic::ParseTsvBuffer;
 using translator_logic::TranslationMap;
 using translator_logic::UnescapeInPlace;
+using translator_logic::Utf8ToCp932Strict;
 using translator_logic::WrapAsciiToColumnGrid;
 
 constexpr std::size_t kEmptyLen = 0u;
@@ -222,6 +227,79 @@ TEST(TsvParser, FindTranslationMatchesExactKeyOnly) {
     EXPECT_EQ(FindTranslation(map, " \x83\x4E\x83\x8D "), nullptr);
     EXPECT_EQ(FindTranslation(map, "Hello"), nullptr);
     EXPECT_EQ(FindTranslation(map, ""), nullptr);
+}
+
+TEST(TsvParser, ContextualLookupAndTwoSlotRingDisambiguateHomographsIdempotently) {
+    // CP932 pinned strings:
+    //   prev_a = "彼は黙った。"   (\x94\xDE\x82\xCD\x96\x黙 -> encode via Utf8ToCp932Strict)
+    //   prev_b = "彼女は笑った。"
+    //   cur    = "どういうこと？"
+    std::string prev_a_cp932;
+    std::string prev_b_cp932;
+    std::string cur_norm_cp932;
+    std::string cur_quoted_cp932;
+    ASSERT_TRUE(Utf8ToCp932Strict("彼は黙った。", prev_a_cp932));
+    ASSERT_TRUE(Utf8ToCp932Strict("彼女は笑った。", prev_b_cp932));
+    ASSERT_TRUE(Utf8ToCp932Strict("どういうこと？", cur_norm_cp932));
+    ASSERT_TRUE(Utf8ToCp932Strict("「どういうこと？」", cur_quoted_cp932));
+
+    // Verify ASCII Unit Separator 0x1F survives Utf8ToCp932Strict intact.
+    const std::string utf8_comp = std::string("彼女は笑った。") + kContextKeySeparator + "どういうこと？";
+    std::string cp932_comp;
+    ASSERT_TRUE(Utf8ToCp932Strict(utf8_comp, cp932_comp));
+    EXPECT_EQ(cp932_comp, MakeCompositeLookupKey(prev_b_cp932, cur_norm_cp932));
+    EXPECT_EQ(MakeCompositeLookupKey("", cur_norm_cp932), "");
+    EXPECT_EQ(MakeCompositeLookupKey(prev_b_cp932, ""), "");
+
+    TranslationMap map;
+    map.emplace(cur_norm_cp932, "\"What did he mean?\"");
+    map.emplace(cp932_comp, "\"What do you mean?\"");
+
+    DialogueContextRing ring;
+    EXPECT_EQ(ring.ObserveMainDialogueTurn(""), "");
+    EXPECT_EQ(ring.ObserveMainDialogueTurn("_sprite_tag"), "");
+    EXPECT_EQ(ring.ObserveMainDialogueTurn("graph_bs/CHR_Kuro"), "");
+    EXPECT_EQ(ring.ObserveMainDialogueTurn(cp932_comp), "");
+
+    // Scene 1: prev_a -> cur resolves fallback default "\"What did he mean?\"".
+    EXPECT_EQ(ring.ObserveMainDialogueTurn(prev_a_cp932), "");
+    const std::string_view prev1 = ring.ObserveMainDialogueTurn(cur_norm_cp932);
+    EXPECT_EQ(prev1, prev_a_cp932);
+    bool was_ctx = true;
+    bool was_norm = false;
+    const std::string* hit1 = FindTranslationContextual(
+        map, prev1, cur_quoted_cp932, cur_norm_cp932, &was_ctx, &was_norm);
+    ASSERT_NE(hit1, nullptr);
+    EXPECT_EQ(*hit1, "\"What did he mean?\"");
+    EXPECT_FALSE(was_ctx);
+    EXPECT_TRUE(was_norm);
+
+    // Scene 2: prev_b -> cur resolves composite "\"What do you mean?\"".
+    EXPECT_EQ(ring.ObserveMainDialogueTurn(prev_b_cp932), cur_norm_cp932);
+    const std::string_view prev2 = ring.ObserveMainDialogueTurn(cur_norm_cp932);
+    EXPECT_EQ(prev2, prev_b_cp932);
+    const std::string* hit2 = FindTranslationContextual(
+        map, prev2, cur_quoted_cp932, cur_norm_cp932, &was_ctx, &was_norm);
+    ASSERT_NE(hit2, nullptr);
+    EXPECT_EQ(*hit2, "\"What do you mean?\"");
+    EXPECT_TRUE(was_ctx);
+    EXPECT_TRUE(was_norm);
+
+    // Repeated per-frame / Alt-Tab redraws of cur MUST keep prev_b_cp932 idempotently!
+    for (int redraw = 0; redraw < 3; ++redraw) {
+        const std::string_view redraw_prev = ring.ObserveMainDialogueTurn(cur_norm_cp932);
+        EXPECT_EQ(redraw_prev, prev_b_cp932);
+        const std::string* redraw_hit = FindTranslationContextual(
+            map, redraw_prev, cur_quoted_cp932, cur_norm_cp932, &was_ctx, &was_norm);
+        ASSERT_NE(redraw_hit, nullptr);
+        EXPECT_EQ(*redraw_hit, "\"What do you mean?\"");
+        EXPECT_TRUE(was_ctx);
+    }
+
+    // Reset clears both ring slots cleanly.
+    ring.Reset();
+    EXPECT_TRUE(ring.prev_before_cur.empty());
+    EXPECT_TRUE(ring.cur.empty());
 }
 
 TEST(NormalizeCp932, NormalizesPinnedCp932VectorsAndByteSeams) {

@@ -38,6 +38,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 
 #include "common/util.h"
 
@@ -52,14 +53,27 @@ struct SpeakerCheckReport {
     std::size_t glossary_entries = 0;  // rows in the name table
 };
 
+struct HcbMetadata {
+    // Offsets of 0x0E nameplate string pushes inside speaker subroutines (< 0x2000).
+    std::unordered_set<std::uint32_t> speaker_plate_offsets;
+    // Dialogue 0x0E instruction offset -> canonical English speaker name.
+    std::unordered_map<std::uint32_t, std::string> line_speakers;
+    // Instruction 0x0E offset -> enclosing 0x01 scene-function start offset.
+    std::unordered_map<std::uint32_t, std::uint32_t> line_scenes;
+};
+
+// Single-pass bytecode analyzer extracting speaker nameplate offsets, resolved
+// dialogue speakers (including voice-prefix disambiguation on shared speaker
+// subroutines and intervening TextSize/expression opcodes), and 0x01 scene IDs.
+HcbMetadata analyze_hcb_metadata(const Bytes& hcb);
+
 // Cast names the bytecode registers through the 0x10 -> 0x0E name-window
 // pattern, with the number of times each was seen.  Exposed for the tests:
 // check 1 is only meaningful if the walker still finds them.
 std::map<std::string, int> cast_registry(const Bytes& hcb);
 
 // Map dialogue 0x0E instruction offsets in Sakura.hcb to their canonical
-// English speaker names from name_translations() whenever preceded by a call
-// (0x02) to an unambiguous speaker subroutine.
+// English speaker names from speaker_nameplate_translations().
 std::unordered_map<std::uint32_t, std::string> map_line_speakers(const Bytes& hcb);
 
 // Run the checks over the game's Sakura.hcb and print the report as it goes.

@@ -65,6 +65,7 @@ struct TranslationCounters {
     int translation_hits = 0;
     int exact_hits = 0;
     int norm_hits = 0;
+    int context_hits = 0;
     int miss_hits = 0;
     int tier_stepdowns = 0;
     int layout_overflows = 0;

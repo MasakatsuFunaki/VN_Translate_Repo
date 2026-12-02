@@ -100,23 +100,25 @@ std::vector<StringRef> extract_strings(const Bytes& data) {
         }
         for (Arg a : *args) {
             switch (a) {
-            case Arg::B: pos += 1; break;
-            case Arg::W: pos += 2; break;
-            case Arg::D: pos += 4; break;
+            case Arg::B: pos = std::min(pos + 1u, end); break;
+            case Arg::W: pos = std::min(pos + 2u, end); break;
+            case Arg::D: pos = std::min(pos + 4u, end); break;
             case Arg::S: {
                 // 0x0E <LEN_BYTE> <BYTES> 0x00 -- LEN_BYTE counts the NUL, so
                 // the payload is LEN_BYTE - 1 bytes.  A truncated final record
-                // would run the iterators past end(), so clamp both ends.
-                const std::size_t str_len = data[pos];
-                ++pos;
-                const std::size_t take = str_len > 0 ? str_len - 1 : 0;
-                const std::size_t lo = std::min(pos, data.size());
-                const std::size_t hi = std::min(pos + take, data.size());
+                // would run the iterators past end, so clamp both ends.
+                const std::size_t str_len = (pos < end) ? data[pos] : 0u;
+                if (pos < end) {
+                    ++pos;
+                }
+                const std::size_t avail = (pos < end) ? (end - pos) : 0u;
+                const std::size_t payload_len = (str_len > 0u) ? (str_len - 1u) : 0u;
+                const std::size_t take = std::min(payload_len, avail);
                 StringRef ref;
                 ref.offset = static_cast<std::uint32_t>(instr_off);
-                ref.raw.assign(data.begin() + static_cast<std::ptrdiff_t>(lo),
-                               data.begin() + static_cast<std::ptrdiff_t>(hi));
-                pos += str_len;
+                ref.raw.assign(data.begin() + static_cast<std::ptrdiff_t>(pos),
+                               data.begin() + static_cast<std::ptrdiff_t>(pos + take));
+                pos += std::min(str_len, avail);
                 auto strict = cp932_to_utf8_strict(ref.raw);
                 ref.decoded = strict ? *strict
                                      : cp932_to_utf8_replace(ref.raw.data(),
@@ -151,17 +153,19 @@ std::vector<Event> walk_events(const Bytes& data) {
         ev.op = op;
         for (Arg a : *args) {
             switch (a) {
-            case Arg::B: pos += 1; break;
-            case Arg::W: pos += 2; break;
-            case Arg::D: pos += 4; break;
+            case Arg::B: pos = std::min(pos + 1u, end); break;
+            case Arg::W: pos = std::min(pos + 2u, end); break;
+            case Arg::D: pos = std::min(pos + 4u, end); break;
             case Arg::S: {
-                const std::size_t str_len = pos < data.size() ? data[pos] : 0;
-                ++pos;
-                const std::size_t take = str_len > 0 ? str_len - 1 : 0;
-                const std::size_t lo = std::min(pos, data.size());
-                const std::size_t hi = std::min(pos + take, data.size());
-                ev.payload = cp932_to_utf8_strict(data.data() + lo, hi - lo);
-                pos += str_len;
+                const std::size_t str_len = (pos < end) ? data[pos] : 0u;
+                if (pos < end) {
+                    ++pos;
+                }
+                const std::size_t avail = (pos < end) ? (end - pos) : 0u;
+                const std::size_t payload_len = (str_len > 0u) ? (str_len - 1u) : 0u;
+                const std::size_t take = std::min(payload_len, avail);
+                ev.payload = cp932_to_utf8_strict(data.data() + pos, take);
+                pos += std::min(str_len, avail);
                 break;
             }
             }
