@@ -65,8 +65,15 @@ std::string write_translated(const std::string& path, bj::array lines) {
     return path;
 }
 
-bj::object make_line(const char* jp, const char* en) {
+bj::object make_line(const char* jp, const char* en,
+                     std::int64_t idx = -1, std::int64_t offset = -1) {
     bj::object o;
+    if (idx >= 0) {
+        o["idx"] = idx;
+    }
+    if (offset >= 0) {
+        o["offset"] = offset;
+    }
     o["content"] = jp;
     if (en != nullptr) {
         o["translated"] = en;
@@ -148,19 +155,58 @@ TEST(BuildTsv, FlattenCollapsesAllNewlineFormsAndUnicodePadding) {
     }
 }
 
-TEST(BuildTsv, RunBuildResolvesConflictsBackfillsCacheAndEscapesExactRows) {
+TEST(BuildTsv, NormalizeLookupKeyUnwrapsOuterCornerQuotesAndWhitespace) {
+    struct NormCase {
+        const char* name;
+        std::string_view input;
+        std::string_view expected;
+    };
+
+    static constexpr NormCase kCases[] = {
+        {"empty", "", ""},
+        {"padded_narration", "　静かな夜だった。　", "静かな夜だった。"},
+        {"kagi_brackets", "　「　どういうこと？　」　", "どういうこと？"},
+        {"nijuu_brackets", "『お兄ちゃん、起きて！』", "お兄ちゃん、起きて！"},
+        {"nested_unwraps_once", "「「クロ」」", "「クロ」"},
+        {"mismatched_untouched", "「クロ』", "「クロ』"},
+    };
+
+    for (const auto& tc : kCases) {
+        SCOPED_TRACE(tc.name);
+        EXPECT_EQ(bt::normalize_lookup_key(std::string(tc.input)), tc.expected);
+    }
+}
+
+TEST(BuildTsv, RunBuildEmitsMostFrequentFallbackAndPredecessorQualifiedHomographs) {
     const ScopedTempDir temp("fav_ut_build_tsv_rows");
     const std::string in = (temp.path() / "translated.json").u8string();
     const std::string cache = (temp.path() / "cache.json").u8string();
     const std::string out = (temp.path() / "table.tsv").u8string();
 
+    // "どういうこと？" appears 3 times:
+    //   1) after "彼は黙った。" -> "\"What did he mean?\"" (non-default, count=1)
+    //   2) after "彼女は笑った。" -> "\"What do you mean?\"" (most-frequent, count=2)
+    //   3) after "ハルは首を傾げた。" -> "\"What do you mean?\"" (most-frequent, count=2)
+    // Assets, sprite tags, pure-ASCII voice IDs, and speaker nameplates (idx 0..115)
+    // must NOT advance `prev_jp_norm`!
     write_translated(in, bj::array{
-        make_line("あ", "Ah"),
-        make_line("あ", "Aah"),                  // duplicate key -> first wins
-        make_line("い", "い"),                    // stale untranslated -> backfilled by cache
-        make_line("う", nullptr),                 // missing translation & absent from cache -> skipped
-        make_line("え\tpadded", "with\ttab\\x"),  // tabs & backslashes escaped
-        make_line("お", "line1\r\nline2"),        // newlines flattened
+        make_line("　クロ　", "　クロ　", 0, 80),
+        make_line("　　ぼく　　", "boku", 114, 6500),
+        make_line("　サブ５　", "　サブ５　", 62, 3200),
+        make_line("KURO_0001", "KURO_0001", 120, 7000),
+        make_line("　彼は黙った。", "He fell silent.", 4000, 50000),
+        make_line("_私服ネコ", "_私服ネコ", 4001, 50020),
+        make_line("KURO_0002", "KURO_0002", 4002, 50040),
+        make_line("どういうこと？", "\"What did he mean?\"", 4003, 50060),
+        make_line("彼女は笑った。", "\"She smiled.\"", 4004, 50100),
+        make_line("graph_bs/CHR_クロ_基_私服ネコU", "graph_bs/CHR_クロ_基_私服ネコU", 4005, 50120),
+        make_line("どういうこと？", "\"What do you mean?\"", 4006, 50140),
+        make_line("ハルは首を傾げた。", "Haru tilted her head.", 4007, 50180),
+        make_line("どういうこと？", "\"What do you mean?\"", 4008, 50200),
+        make_line("い", "い", 4009, 50220),                    // stale untranslated -> backfilled by cache
+        make_line("う", nullptr, 4010, 50240),                 // missing & absent from cache -> skipped
+        make_line("え\tpadded", "with\ttab\\x", 4011, 50260),  // tabs & backslashes escaped
+        make_line("お", "line1\r\nline2", 4012, 50280),        // newlines flattened
     });
     bj::object c;
     c["い"] = "Ii";
@@ -170,14 +216,56 @@ TEST(BuildTsv, RunBuildResolvesConflictsBackfillsCacheAndEscapesExactRows) {
     EXPECT_FALSE(has_tmp_files(temp.path()));
 
     const auto rows = read_lines(out);
-    ASSERT_EQ(rows.size(), 4u);
-    EXPECT_EQ(rows[0], "あ\tAh");
-    EXPECT_EQ(rows[1], "い\tIi");
-    EXPECT_EQ(rows[2], "え\\tpadded\twith\\ttab\\\\x");
-    EXPECT_EQ(rows[3], "お\tline1 line2");
     for (const auto& row : rows) {
         EXPECT_EQ(std::count(row.begin(), row.end(), '\t'), 1) << row;
     }
+
+    const auto has_row = [&](const std::string& expected_row) {
+        return std::find(rows.begin(), rows.end(), expected_row) != rows.end();
+    };
+
+    // Most-frequent EN ("\"What do you mean?\"", count 2 > 1) wins fallback row:
+    EXPECT_TRUE(has_row("どういうこと？\t\"What do you mean?\""));
+    // Non-default occurrence preceded by "彼は黙った。" (ignoring _私服ネコ and KURO_0002!)
+    // emits composite `<prev>\x1F<cur>\t<en>`:
+    EXPECT_TRUE(has_row(std::string("彼は黙った。") + bt::kContextSeparator +
+                        "どういうこと？\t\"What did he mean?\""));
+    // Speaker nameplates emit clean badges ("ぼく" -> "Me", NEVER "boku"!; "サブ５" -> "Sub 5"):
+    EXPECT_TRUE(has_row("クロ\tKuro"));
+    EXPECT_TRUE(has_row("ぼく\tMe"));
+    EXPECT_FALSE(has_row("ぼく\tboku"));
+    EXPECT_TRUE(has_row("サブ５\tSub 5"));
+    // Cache backfill, escaping, and newline flattening preserved:
+    EXPECT_TRUE(has_row("い\tIi"));
+    EXPECT_TRUE(has_row("え\\tpadded\twith\\ttab\\\\x"));
+    EXPECT_TRUE(has_row("お\tline1 line2"));
+}
+
+TEST(BuildTsv, CollidingSpeakerBadgeUsesPaddedKeyWithoutOverwritingProseLine) {
+    const ScopedTempDir temp("fav_ut_build_tsv_badge_collision");
+    const std::string in = (temp.path() / "translated.json").u8string();
+    const std::string cache = (temp.path() / "cache.json").u8string();
+    const std::string out = (temp.path() / "table.tsv").u8string();
+
+    write_translated(in, bj::array{
+        make_line("　　ぼく　　", "boku", 114, 6500),
+        make_line("　猫　", "　猫　", 80, 4800),
+        make_line("ぼく", "\"Me?\"", 5000, 60000),
+        make_line("　猫", "A stray cat.", 5001, 60040),
+    });
+
+    ASSERT_EQ(bt::run_build(in, cache, out), kSuccessExitCode);
+    const auto rows = read_lines(out);
+    const auto has_row = [&](const std::string& expected_row) {
+        return std::find(rows.begin(), rows.end(), expected_row) != rows.end();
+    };
+
+    // Prose lines keep their prose translations (never "boku" or Title-Case "Cat"):
+    EXPECT_TRUE(has_row("ぼく\t\"Me?\""));
+    EXPECT_TRUE(has_row("猫\tA stray cat."));
+    // Colliding speaker badges emit their exact padded bytecode key for TextBuff 8:
+    EXPECT_TRUE(has_row("　　ぼく　　\tMe"));
+    EXPECT_TRUE(has_row("　猫　\tCat"));
 }
 
 TEST(BuildTsv, ResolvesTrimmedNameplatesAndExcludesSpriteTagsAndAssetPaths) {

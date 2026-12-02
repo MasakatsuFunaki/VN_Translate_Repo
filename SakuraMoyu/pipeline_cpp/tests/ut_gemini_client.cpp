@@ -606,6 +606,7 @@ TEST(GeminiClient, CallGeminiBatchEnforcesZeroThoughtBreakerAndRecoversOnValidCa
     EXPECT_EQ(thinking_cfg.if_contains("thinkingBudget"), nullptr);
     ASSERT_EQ(thinking_cfg.size(), kExpectedSingleElementCount);
     EXPECT_EQ(json_str(thinking_cfg.at("thinkingLevel")), "MEDIUM");
+    EXPECT_EQ(gen_cfg.at("maxOutputTokens").as_int64(), kClampedMaxOutputTokens);
 
     const tr::BatchResult ok_result = tr::call_gemini_batch(
         client, batch_lines, {"Previous line."}, {"次の行。"}, "gemini-4-carbon", "MEDIUM");
@@ -642,9 +643,11 @@ TEST(GeminiClient, PropagatesRateLimitAndApiErrorsAcrossCustomEndpointAndRecover
 
         void enqueue(Action action) { actions_.push_back(action); }
 
-        boost::json::value generate_content(std::string_view /*model*/,
-                                            const boost::json::object& /*wire_request*/,
+        boost::json::value generate_content(std::string_view model,
+                                            const boost::json::object& wire_request,
                                             int /*timeout_sec*/) override {
+            recorded_models_.emplace_back(model);
+            recorded_requests_.push_back(wire_request);
             const Action act = actions_.at(calls_++);
             if (act == Action::ThrowRateLimit) {
                 throw gm::RateLimitError("HTTP 429 quota exceeded on custom endpoint");
@@ -667,9 +670,17 @@ TEST(GeminiClient, PropagatesRateLimitAndApiErrorsAcrossCustomEndpointAndRecover
         }
 
         std::size_t calls() const noexcept { return calls_; }
+        const std::vector<std::string>& recorded_models() const noexcept {
+            return recorded_models_;
+        }
+        const std::vector<boost::json::object>& recorded_requests() const noexcept {
+            return recorded_requests_;
+        }
 
     private:
         std::vector<Action> actions_;
+        std::vector<std::string> recorded_models_;
+        std::vector<boost::json::object> recorded_requests_;
         std::size_t calls_ = 0u;
     };
 
@@ -709,6 +720,20 @@ TEST(GeminiClient, PropagatesRateLimitAndApiErrorsAcrossCustomEndpointAndRecover
 
     // Valid -> Failing -> Valid recovery on the same Client instance.
     const boost::json::value ok_resp = client.messages(make_base_messages_body());
-    EXPECT_EQ(endpoint.calls(), kExpectedFiveEndpointCalls);
+    ASSERT_EQ(endpoint.calls(), kExpectedFiveEndpointCalls);
     EXPECT_EQ(gm::extract_usage(ok_resp).thought_tokens, kSampleThoughtsTokens);
+    ASSERT_EQ(endpoint.recorded_requests().size(), kExpectedFiveEndpointCalls);
+    for (std::size_t idx = 0u; idx < kExpectedFiveEndpointCalls; ++idx) {
+        EXPECT_EQ(endpoint.recorded_models().at(idx), "gemini-4-carbon");
+        const auto& req = endpoint.recorded_requests().at(idx);
+        const std::string prompt = json_str(
+            req.at("contents").as_array().at(0u).as_object()
+                .at("parts").as_array().at(0u).as_object()
+                .at("text"));
+        EXPECT_NE(prompt.find("1. 朝が来た。"), std::string::npos);
+    }
+    EXPECT_EQ(endpoint.recorded_requests().at(1u)
+                  .at("generationConfig").as_object()
+                  .at("maxOutputTokens").as_int64(),
+              kClampedMaxOutputTokens);
 }

@@ -155,6 +155,15 @@ TEST(Translate, StripSpeakerTagsRemovesEchoedTagsAndPreservesMarkup) {
         {"standalone_bracketed_line_preserved",
          "[Chapter 1]",
          "[Chapter 1]"},
+        {"non_speaker_date_bracket_preserved",
+         "[April 15] Rain fell quietly.",
+         "[April 15] Rain fell quietly."},
+        {"non_speaker_device_bracket_preserved",
+         "[Phone] Ringing in the hallway.",
+         "[Phone] Ringing in the hallway."},
+        {"bare_speaker_tag_with_empty_body_becomes_empty",
+         "[Kuro]",
+         ""},
         {"leading_ruby_tag_unwrapped_not_dropped_as_speaker",
          "[yoru|Night] fell quietly.",
          "Night fell quietly."},
@@ -222,6 +231,26 @@ TEST(Translate, BuildUserPromptFormatsBlocksAndCapsBeforeAndAfterWindows) {
     EXPECT_NE(p.find("after" + std::to_string(tr::CONTEXT_AFTER - kLastKeptOffset) + "\n"),
               std::string::npos);
     EXPECT_EQ(p.find("after" + std::to_string(tr::CONTEXT_AFTER) + "\n"), std::string::npos);
+
+    // Bilingual context turn formatter + inline [READ-ONLY CONTEXT] window prompt.
+    EXPECT_EQ(tr::format_context_turn("Kuro", "「おはよう」", "\"Good morning.\""),
+              "[Kuro] JP: 「おはよう」 | EN: \"Good morning.\"");
+    EXPECT_EQ(tr::format_context_turn("", "朝が来た。", "Morning came."),
+              "JP: 朝が来た。 | EN: Morning came.");
+    EXPECT_EQ(tr::format_context_turn("Haru", "「……え？」", ""),
+              "[Haru] JP: 「……え？」");
+
+    const std::vector<tr::PromptWindowTurn> window_turns = {
+        {true, "[Kuro] 「大丈夫？」"},
+        {false, tr::format_context_turn("Taiga", "「ああ」", "\"Yeah.\"")},
+        {true, "[Kuro] 「よかった」"},
+    };
+    const std::string wp = tr::build_window_user_prompt(window_turns, {}, {});
+    EXPECT_NE(wp.find("1. [Kuro] 「大丈夫？」\n"
+                      "[READ-ONLY CONTEXT] [Taiga] JP: 「ああ」 | EN: \"Yeah.\"\n"
+                      "2. [Kuro] 「よかった」\n"),
+              std::string::npos) << wp;
+    EXPECT_NE(wp.find("Output EXACTLY 2 numbered translations"), std::string::npos) << wp;
 }
 
 TEST(Translate, ParseNumberedResponseHandlesDelimitersFencesContinuationsAndOverflow) {
@@ -252,7 +281,7 @@ TEST(Translate, ParseNumberedResponseHandlesDelimitersFencesContinuationsAndOver
     };
     static constexpr ExpectedLineEntry kNumericContinuationsExpected[] = {
         {kFirstNumberedLine,
-         "Wait here for 20 minutes or 3.5 hours until 10:30 PM."},
+         "Wait here for 20 minutes or 3.5 hours until 10:30 PM when the clock struck 12"},
         {kSecondNumberedLine, "\"Good evening...\""},
     };
 
@@ -277,7 +306,8 @@ TEST(Translate, ParseNumberedResponseHandlesDelimitersFencesContinuationsAndOver
          "1. Wait here for\n"
          "20 minutes or\n"
          "3.5 hours until\n"
-         "10:30 PM.\n"
+         "10:30 PM when the clock struck\n"
+         "12\n"
          "2. [クロ] “Good evening…”\n",
          kNumericContinuationsExpected,
          std::size(kNumericContinuationsExpected)},
@@ -405,6 +435,12 @@ TEST(Translate, ExtractUsableBatchTranslationsEnforcesContiguousOrderAndTruncati
          kExpectedTwoLines,
          nullptr,
          kExpectedEmptyCount},
+        {"end_turn_rejects_bare_speaker_tag_only_body",
+         "1. [Kuro]\n2. Second.\n",
+         "end_turn",
+         kExpectedTwoLines,
+         nullptr,
+         kExpectedEmptyCount},
         {"end_turn_rejects_trailing_bare_opener",
          "1. First.\n2. Second.\n3.",
          "end_turn",
@@ -413,6 +449,12 @@ TEST(Translate, ExtractUsableBatchTranslationsEnforcesContiguousOrderAndTruncati
          kExpectedEmptyCount},
         {"max_tokens_drops_final_truncated_entry",
          "1. First complete.\n2. Second complete.\n3. Cut off mid-sen",
+         "max_tokens",
+         kExpectedFourLines,
+         kSalvagedTwoExpected,
+         std::size(kSalvagedTwoExpected)},
+        {"max_tokens_unclosed_markdown_fence_salvages_prefix",
+         "```text\n1. First complete.\n2. Second complete.\n3. Cut off mid-sen",
          "max_tokens",
          kExpectedFourLines,
          kSalvagedTwoExpected,
@@ -473,16 +515,43 @@ TEST(Translate, CachePreservesInsertionOrderAndSetDefaultIsNonOverwriting) {
 }
 
 TEST(Translate, GlossaryEntriesAreUniqueNonEmptyAndStrictlySevenBitAscii) {
-    const auto& ordered = tr::name_translations_ordered();
+    const auto& ordered = tr::speaker_nameplate_translations_ordered();
+    const auto& map = tr::speaker_nameplate_translations();
     ASSERT_FALSE(ordered.empty());
-    EXPECT_EQ(ordered.size(), tr::name_translations().size())
-        << "duplicate JP key in the glossary";
+    EXPECT_EQ(ordered.size(), map.size())
+        << "duplicate JP key in the speaker nameplate table";
     for (const auto& [jp, en] : ordered) {
         SCOPED_TRACE(jp);
         EXPECT_FALSE(jp.empty());
         EXPECT_FALSE(tr::strip(en).empty());
         EXPECT_TRUE(tr::is_ascii_clean(en)) << "Non-ASCII glossary EN: " << en;
         EXPECT_EQ(jp_char_count(en), 0) << "Leaked JP in glossary EN: " << en;
+        EXPECT_NE(en, "boku") << "Romaji pronoun 'boku' must never appear in glossary";
+    }
+    ASSERT_NE(map.find("ぼく"), map.end());
+    EXPECT_EQ(map.at("ぼく"), "Me");
+    ASSERT_NE(map.find("サブ５"), map.end());
+    EXPECT_EQ(map.at("サブ５"), "Sub 5");
+    EXPECT_EQ(map.find("…"), map.end());
+    EXPECT_EQ(map.find("！？"), map.end());
+
+    EXPECT_EQ(tr::resolve_speaker_nameplate("？？？"), std::optional<std::string>("???"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("クロ？"), std::optional<std::string>("Kuro?"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("見知らぬ文字列"), std::nullopt);
+
+    const std::string_view sys_prompt(tr::SYSTEM_PROMPT);
+    EXPECT_NE(sys_prompt.find("[ふりがな|漢字]"), std::string_view::npos);
+    EXPECT_NE(sys_prompt.find("[READ-ONLY CONTEXT]"), std::string_view::npos);
+    for (const char* req : {"Toa", "Hiiragi", "Ando", "Yozuki", "Fuyutsuki",
+                            "Himukai", "Tooya", "Hiyo-chan", "Tomo-kun"}) {
+        EXPECT_NE(sys_prompt.find(req), std::string_view::npos) << req;
+    }
+
+    const std::string_view neutral_prompt(tr::NEUTRAL_SYSTEM_PROMPT);
+    EXPECT_NE(neutral_prompt.find("<name_reference>"), std::string_view::npos);
+    EXPECT_NE(neutral_prompt.find("<terminology>"), std::string_view::npos);
+    for (const char* req : {"Toa", "Yozuki Shrine", "Tooya", "Hiyo-chan", "Tomo-kun"}) {
+        EXPECT_NE(neutral_prompt.find(req), std::string_view::npos) << req;
     }
 }
 
@@ -575,11 +644,13 @@ TEST(Translate, SpeakerGatePassesValidCastAndFailsEmptyOrUnknownCastBytecode) {
         EXPECT_GT(report.glossary_entries, kExpectedEmptyCount);
     }
 
-    // Empty bytecode registers 0 cast names (verified via cast_registry & report.registry_names).
+    // Empty bytecode registers 0 cast names and MUST fail Check 1 rather than vacuously passing.
     {
         const Bytes empty_hcb = build_synthetic_hcb(Bytes{});
         EXPECT_TRUE(tr::cast_registry(empty_hcb).empty());
         const tr::SpeakerCheckReport empty_report = tr::run_speaker_checks(empty_hcb);
+        EXPECT_FALSE(empty_report.passed);
+        EXPECT_EQ(empty_report.failed_check, 1);
         EXPECT_EQ(empty_report.registry_names, kExpectedEmptyCount);
     }
 
@@ -640,6 +711,103 @@ TEST(Translate, MapLineSpeakersResolvesUnambiguousSubroutinesAndIgnoresNonSpeake
     EXPECT_EQ(speakers.find(unattributed_offset), speakers.end());
 }
 
+TEST(Translate, AnalyzeHcbMetadataDisambiguatesSharedVoiceSubroutinesAndTracksScenes) {
+    Bytes body;
+
+    // Shared NPC/Usausa subroutine pushing both `サブ５` and `うさうさ`.
+    const std::uint32_t sub5_usausa_offset =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kSampleByteOperand);
+    append_push_string(body, "　サブ５　");
+    append_push_string(body, "　うさうさ　");
+    body.push_back(kReturnOpcode);
+
+    // Shared trio subroutine pushing `ソル`, `一磨`, and `遠矢`.
+    const std::uint32_t trio_sub_offset =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kSampleByteOperand);
+    append_push_string(body, "　ソル　");
+    append_push_string(body, "　一磨　");
+    append_push_string(body, "　遠矢　");
+    body.push_back(kReturnOpcode);
+
+    // Non-speaker TextSize helper subroutine.
+    const std::uint32_t textsize_helper_offset =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kReturnOpcode);
+
+    // Scene 1: unvoiced `サブ５` call (must stay unattributed, NEVER mis-tagged as Usausa!)
+    // followed by `USAUSA_0001`-voiced call (must resolve to Usausa!).
+    const std::uint32_t scene1_offset =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kSampleByteOperand);
+
+    body.push_back(kCallOpcode);
+    append_u32(body, sub5_usausa_offset);
+    const std::uint32_t unvoiced_sub5_line =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    append_push_string(body, "「モブの台詞です」");
+
+    append_push_string(body, "USAUSA_0001");
+    body.push_back(kCallOpcode);
+    append_u32(body, sub5_usausa_offset);
+    const std::uint32_t voiced_usausa_line =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    append_push_string(body, "「うさうさだよ！」");
+    body.push_back(kReturnOpcode);
+
+    // Scene 2: voiced `SOL_0012` + intervening TextSize helper call (`0x02`) + `TOOYA_0007`.
+    const std::uint32_t scene2_offset =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    body.push_back(kFuncHeaderOpcode);
+    body.push_back(kSampleByteOperand);
+    body.push_back(kSampleByteOperand);
+
+    append_push_string(body, "SOL_0012");
+    body.push_back(kCallOpcode);
+    append_u32(body, trio_sub_offset);
+    body.push_back(kCallOpcode);
+    append_u32(body, textsize_helper_offset);
+    const std::uint32_t sol_line =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    append_push_string(body, "「太陽の騎士だ！」");
+
+    append_push_string(body, "TOOYA_0007");
+    body.push_back(kCallOpcode);
+    append_u32(body, trio_sub_offset);
+    const std::uint32_t tooya_line =
+        static_cast<std::uint32_t>(kScriptHeaderByteCount + body.size());
+    append_push_string(body, "「遠矢だ、よろしくな」");
+    body.push_back(kReturnOpcode);
+
+    const tr::HcbMetadata meta = tr::analyze_hcb_metadata(build_synthetic_hcb(body));
+    EXPECT_EQ(meta.speaker_plate_offsets.size(), 5u);
+
+    EXPECT_EQ(meta.line_speakers.find(unvoiced_sub5_line), meta.line_speakers.end());
+    ASSERT_NE(meta.line_speakers.find(voiced_usausa_line), meta.line_speakers.end());
+    EXPECT_EQ(meta.line_speakers.at(voiced_usausa_line), "Usausa");
+
+    ASSERT_NE(meta.line_speakers.find(sol_line), meta.line_speakers.end());
+    EXPECT_EQ(meta.line_speakers.at(sol_line), "Sol");
+    ASSERT_NE(meta.line_speakers.find(tooya_line), meta.line_speakers.end());
+    EXPECT_EQ(meta.line_speakers.at(tooya_line), "Tooya");
+
+    EXPECT_EQ(meta.line_scenes.at(unvoiced_sub5_line), scene1_offset);
+    EXPECT_EQ(meta.line_scenes.at(voiced_usausa_line), scene1_offset);
+    EXPECT_EQ(meta.line_scenes.at(sol_line), scene2_offset);
+    EXPECT_EQ(meta.line_scenes.at(tooya_line), scene2_offset);
+    EXPECT_NE(scene1_offset, scene2_offset);
+}
+
 TEST(Translate, RefuseCacheDiscardEnforcesThresholdAndExplicitFlagOverride) {
     EXPECT_FALSE(tr::refuse_cache_discard(kExpectedEmptyCount, "--test", false).has_value());
     EXPECT_FALSE(tr::refuse_cache_discard(tr::CACHE_DISCARD_THRESHOLD, "--test",
@@ -691,6 +859,27 @@ TEST(Translate, IsFailedEntryFlagsUnusableCachedPairsAcrossByteAndScriptSeams) {
         {"sprite_tag_key_prefix", "_制服_吹出L", "Uniform Bubble L", true},
         {"asset_path_key_kuro_sprite", "graph_bs/CHR_クロ_基_私服ネコU", "CHR Kuro U", true},
         {"asset_path_key_slash", "graph_bs/CHR_ましろ", "CHR Mashiro", true},
+        {"romaji_boku_seed_rejected", "ぼく", "boku", true},
+        {"nameplate_me_accepted", "ぼく", "Me", false},
+        {"romaji_ore_on_pronoun_jp_rejected", "俺はお金がない", "Ore has no money.", true},
+        {"english_iron_ore_with_mineral_kanji_accepted", "鉄鉱石を掘る", "Digging iron ore.", false},
+        {"surname_drift_togawa_rejected", "兎蛙あず咲", "Togawa Azusaki", true},
+        {"surname_drift_towa_rejected", "兎蛙あず咲", "Towa Azusaki", true},
+        {"surname_drift_usagawa_rejected", "兎蛙あず咲", "Usagawa Azusaki", true},
+        {"surname_drift_usakawa_rejected", "兎蛙あず咲", "Usakawa Azusaki", true},
+        {"surname_canonical_toa_accepted", "兎蛙あず咲", "Toa Azusaki", false},
+        {"person_pronoun_substitution_accepted", "兎蛙あず咲は微笑んだ。", "She smiled.", false},
+        {"tooya_drifted_to_toya_without_juuya_rejected", "遠矢が笑った。", "Toya laughed.", true},
+        {"tooya_canonical_accepted", "遠矢が笑った。", "Tooya laughed.", false},
+        {"tooya_and_toya_together_accepted", "遠矢と十夜が笑った。", "Tooya and Toya laughed.", false},
+        {"place_drift_yotsuki_shrine_rejected", "夜月神社へ行く。", "Going to Yotsuki Shrine.", true},
+        {"place_canonical_yozuki_shrine_accepted", "夜月神社へ行く。", "Going to Yozuki Shrine.", false},
+        {"partial_jp_leak_in_english_rejected", "こんにちは、人見さん", "Hello, 人見.", true},
+        {"punctuation_folded_echo_rejected", "……どうして？", "...どうして?", true},
+        {"halfwidth_katakana_leak_rejected", "あ", "ｱ", true},
+        {"parenthetical_tl_note_rejected", "おはよう", "Good morning. (TL: ohayou)", true},
+        {"percent_n_token_drop_rejected", "一行目%N二行目", "First line only.", true},
+        {"unbalanced_ascii_quote_rejected", "「おはよう」", "\"Good morning.", true},
         {"valid_clean_ascii_translation", "朝が来た。", "Morning came.", false},
         {"pure_ascii_identity_allowed", "OK", "OK", false},
         {"both_empty_allowed", "", "", false},
@@ -712,10 +901,12 @@ TEST(Translate, PurgeFailedEntriesRemovesAllUnusableCategoriesPreservingOrderAnd
     cache.set("_私服めがね_吹出R", "_Casual glasses_Bubble R");
     cache.set("graph_bs/CHR_クロ_基_私服ネコU", "graph_bs/CHR_Kuro");
     cache.set("十夜だよ", "It is Tōya.");
+    cache.set("ぼく", "boku");
+    cache.set("兎蛙あず咲", "Togawa Azusaki");
     cache.set("bg152n", "bg152n");
     cache.set("クロ", "Kuro");
 
-    EXPECT_EQ(tr::purge_failed_entries(cache), 5u);
+    EXPECT_EQ(tr::purge_failed_entries(cache), 7u);
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"朝が来た。", "Morning came."},
         {"OK", "OK"},
@@ -877,6 +1068,17 @@ TEST(Translate, AsciiCleanlinessAndApplyLineResultEnforceByteSeams) {
     EXPECT_EQ(cache.size(), kExpectedThreeLines);
     ASSERT_EQ(context.size(), kExpectedNineContextEntries);
     EXPECT_EQ(context.back(), "Good morning.");
+
+    // Guards 1-4 reject romaji pronouns, surname drifts, and unbalanced quotes before caching.
+    tr::apply_line_result(cache, context, "「ぼくの部屋だ」", "\"It is boku's room.\"");
+    EXPECT_FALSE(cache.contains("「ぼくの部屋だ」"));
+    tr::apply_line_result(cache, context, "「兎蛙あず咲だ」", "\"I am Togawa Azusaki.\"");
+    EXPECT_FALSE(cache.contains("「兎蛙あず咲だ」"));
+    tr::apply_line_result(cache, context, "「俺はお金がない」", "\"Ore has no money.\"");
+    EXPECT_FALSE(cache.contains("「俺はお金がない」"));
+    tr::apply_line_result(cache, context, "「片側引用符」", "\"Missing closing quote.");
+    EXPECT_FALSE(cache.contains("「片側引用符」"));
+    EXPECT_EQ(cache.size(), kExpectedThreeLines);
 }
 
 TEST(Translate, EmptyCandidateErrorMessageMatcherCoversCaseAndUnrelatedErrors) {

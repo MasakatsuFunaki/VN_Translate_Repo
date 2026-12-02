@@ -25,6 +25,7 @@
 #include "translator_logic.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <climits>
 #include <cstddef>
@@ -85,8 +86,53 @@ constexpr int kPeriodicMissLogStride = 50;
 constexpr int kMaxDetailedHitLogs = 50;
 constexpr int kPeriodicHitLogStride = 100;
 constexpr std::size_t kLogSnippetMaxBytes = 81u;
+constexpr std::size_t kMaxRecentMainBoxEntries = 512u;
+constexpr unsigned char kCp932Lead1Min = 0x81u;
+constexpr unsigned char kCp932Lead1Max = 0x9Fu;
+constexpr unsigned char kCp932Lead2Min = 0xE0u;
+constexpr unsigned char kCp932Lead2Max = 0xFCu;
+constexpr unsigned char kCp932PunctLead = 0x81u;
+constexpr unsigned char kCp932IdeographicSpaceTrail = 0x40u;
+constexpr unsigned char kCp932KagiOpenTrail = 0x75u;
+constexpr unsigned char kCp932NijuuOpenTrail = 0x77u;
 constexpr DWORD kWritablePageProtectMask =
     PAGE_READWRITE | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_WRITECOPY;
+
+struct BoundedMainBoxCache {
+    std::unordered_map<std::string, std::string> entries;
+    std::array<std::string, kMaxRecentMainBoxEntries> ring{};
+    std::size_t write_idx = 0u;
+
+    void Record(const std::string& cur_norm, const std::string& en) {
+        if (cur_norm.empty()) {
+            return;
+        }
+        const auto it = entries.find(cur_norm);
+        if (it != entries.end()) {
+            it->second = en;
+            return;
+        }
+        if (entries.size() >= kMaxRecentMainBoxEntries && !ring[write_idx].empty()) {
+            entries.erase(ring[write_idx]);
+        }
+        ring[write_idx] = cur_norm;
+        write_idx = (write_idx + 1u) % kMaxRecentMainBoxEntries;
+        entries.emplace(cur_norm, en);
+    }
+
+    const std::string* Find(const std::string& cur_norm) const {
+        const auto it = entries.find(cur_norm);
+        return (it != entries.end()) ? &it->second : nullptr;
+    }
+
+    void Clear() {
+        entries.clear();
+        for (std::string& slot : ring) {
+            slot.clear();
+        }
+        write_idx = 0u;
+    }
+};
 
 struct RuntimeMeasurerHolder {
     std::mutex mutex;
@@ -97,6 +143,8 @@ std::mutex g_translatorMutex;
 translator_logic::TranslationMap g_translations;
 bool g_translationsLoaded = false;
 favorite_runtime::TranslationCounters g_counters{};
+translator_logic::DialogueContextRing g_dialogueRing;
+BoundedMainBoxCache g_lastResolvedMainBox;
 
 char g_transPool[favorite_runtime::kTransPoolSlotCount]
                 [favorite_runtime::kTransPoolSlotBytes]{};
@@ -531,10 +579,85 @@ void InvokeOrigWithTemporaryStyle(
     }
 }
 
+constexpr bool IsMainDialogueSurface(
+    const translator_logic::FvpTextBoxMetrics& box) noexcept {
+    return (box.buf_width == translator_logic::kFvpDialogueBufWidthPx &&
+            box.buf_height == translator_logic::kFvpDialogueBufHeightPx) ||
+           (box.buf_width == translator_logic::kFvpNvlBufWidthPx &&
+            box.buf_height == translator_logic::kFvpNvlBufHeightPx);
+}
+
+constexpr bool IsBacklogSurface(
+    const translator_logic::FvpTextBoxMetrics& box) noexcept {
+    return box.buf_width == translator_logic::kFvpBacklogBufWidthPx &&
+           box.buf_height == translator_logic::kFvpBacklogBufHeightPx;
+}
+
+bool IsCp932Lead(unsigned char b) noexcept {
+    return (b >= kCp932Lead1Min && b <= kCp932Lead1Max) ||
+           (b >= kCp932Lead2Min && b <= kCp932Lead2Max);
+}
+
+bool IsAsciiSpaceChar(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+// Identifies speaker-badge strings padded on both sides with whitespace
+// (`"　クロ　"`, `"　 ？？？ 　"`, `"　　ぼく　　"`) and lacking outer corner
+// brackets when invoked without a `TextObj` surface (`FavoriteTranslateText`).
+bool IsPaddedBadgeWithoutCornerBrackets(const char* src, std::size_t len) noexcept {
+    if (src == nullptr || len == 0u) {
+        return false;
+    }
+    struct ByteSpan {
+        std::size_t off = 0u;
+        std::size_t sz = 0u;
+    };
+    std::vector<ByteSpan> spans;
+    spans.reserve(len);
+    for (std::size_t i = 0u; i < len;) {
+        const auto b = static_cast<unsigned char>(src[i]);
+        if (IsCp932Lead(b) && i + 1u < len) {
+            spans.push_back({i, 2u});
+            i += 2u;
+        } else {
+            spans.push_back({i, 1u});
+            ++i;
+        }
+    }
+    auto is_ws = [&](const ByteSpan& sp) noexcept {
+        if (sp.sz == 1u) {
+            return IsAsciiSpaceChar(src[sp.off]);
+        }
+        return static_cast<unsigned char>(src[sp.off]) == kCp932PunctLead &&
+               static_cast<unsigned char>(src[sp.off + 1u]) == kCp932IdeographicSpaceTrail;
+    };
+    std::size_t lo = 0u;
+    std::size_t hi = spans.size();
+    while (lo < hi && is_ws(spans[lo])) {
+        ++lo;
+    }
+    while (lo < hi && is_ws(spans[hi - 1u])) {
+        --hi;
+    }
+    if (lo == 0u || hi == spans.size() || lo >= hi) {
+        return false;
+    }
+    if (spans[lo].sz == 2u &&
+        static_cast<unsigned char>(src[spans[lo].off]) == kCp932PunctLead) {
+        const auto trail = static_cast<unsigned char>(src[spans[lo].off + 1u]);
+        if (trail == kCp932KagiOpenTrail || trail == kCp932NijuuOpenTrail) {
+            return false;
+        }
+    }
+    return true;
+}
+
 struct LookupOutcome {
     bool catalog_loaded = false;
     bool hit = false;
     bool was_norm_hit = false;
+    bool was_context_hit = false;
     bool should_log_miss = false;
     bool should_log_hit = false;
     bool had_norm_attempt = false;
@@ -545,7 +668,10 @@ struct LookupOutcome {
     std::string translated_en;
 };
 
-LookupOutcome LookupCatalogEntry(const char* src, std::size_t src_len) {
+LookupOutcome LookupCatalogEntry(const char* src,
+                                 std::size_t src_len,
+                                 const translator_logic::FvpTextBoxMetrics* box,
+                                 bool use_stream_context) {
     LookupOutcome outcome{};
     std::lock_guard<std::mutex> lock(g_translatorMutex);
     if (!g_translationsLoaded) {
@@ -555,13 +681,76 @@ LookupOutcome LookupCatalogEntry(const char* src, std::size_t src_len) {
     ++g_counters.hook_hits;
 
     const std::string key(src, src_len);
-    const std::string* en = translator_logic::FindTranslation(g_translations, key);
     std::string norm;
-    if (en == nullptr) {
+    const std::string* en = nullptr;
+
+    if (!use_stream_context ||
+        key.find(translator_logic::kContextKeySeparator) != std::string::npos) {
         norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
-        if (!norm.empty() && norm.size() != src_len) {
-            en = translator_logic::FindTranslation(g_translations, norm);
-            outcome.was_norm_hit = (en != nullptr);
+        en = translator_logic::FindTranslationContextual(
+            g_translations, {}, key, norm, &outcome.was_context_hit, &outcome.was_norm_hit);
+    } else {
+        norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
+        if (box != nullptr) {
+            if (IsMainDialogueSurface(*box)) {
+                const std::string_view prev_norm =
+                    g_dialogueRing.ObserveMainDialogueTurn(norm);
+                en = translator_logic::FindTranslationContextual(
+                    g_translations,
+                    prev_norm,
+                    key,
+                    norm,
+                    &outcome.was_context_hit,
+                    &outcome.was_norm_hit);
+                if (en != nullptr && !norm.empty()) {
+                    g_lastResolvedMainBox.Record(norm, *en);
+                }
+            } else if (IsBacklogSurface(*box)) {
+                if (!norm.empty()) {
+                    en = g_lastResolvedMainBox.Find(norm);
+                    if (en != nullptr) {
+                        outcome.was_norm_hit = (norm.size() != src_len);
+                    }
+                }
+                if (en == nullptr) {
+                    en = translator_logic::FindTranslationContextual(
+                        g_translations,
+                        {},
+                        key,
+                        norm,
+                        &outcome.was_context_hit,
+                        &outcome.was_norm_hit);
+                }
+            } else {
+                en = translator_logic::FindTranslationContextual(
+                    g_translations,
+                    {},
+                    key,
+                    norm,
+                    &outcome.was_context_hit,
+                    &outcome.was_norm_hit);
+            }
+        } else if (IsPaddedBadgeWithoutCornerBrackets(src, src_len)) {
+            en = translator_logic::FindTranslationContextual(
+                g_translations,
+                {},
+                key,
+                norm,
+                &outcome.was_context_hit,
+                &outcome.was_norm_hit);
+        } else {
+            const std::string_view prev_norm =
+                g_dialogueRing.ObserveMainDialogueTurn(norm);
+            en = translator_logic::FindTranslationContextual(
+                g_translations,
+                prev_norm,
+                key,
+                norm,
+                &outcome.was_context_hit,
+                &outcome.was_norm_hit);
+            if (en != nullptr && !norm.empty()) {
+                g_lastResolvedMainBox.Record(norm, *en);
+            }
         }
     }
 
@@ -583,6 +772,9 @@ LookupOutcome LookupCatalogEntry(const char* src, std::size_t src_len) {
 
     outcome.hit = true;
     outcome.translated_en = *en;
+    if (outcome.was_context_hit) {
+        ++g_counters.context_hits;
+    }
     if (outcome.was_norm_hit) {
         ++g_counters.norm_hits;
     } else {
@@ -693,7 +885,8 @@ const char* TranslateTextInner(const char* src) {
     }
 
     const std::size_t src_len = std::strlen(src);
-    const LookupOutcome outcome = LookupCatalogEntry(src, src_len);
+    const LookupOutcome outcome = LookupCatalogEntry(
+        src, src_len, /*box=*/nullptr, /*use_stream_context=*/true);
     if (!outcome.catalog_loaded) {
         return src;
     }
@@ -739,8 +932,14 @@ void OnTextPrintInner(void* text_obj,
         return;
     }
 
+    const BYTE* const module_base =
+        g_hookedModuleBase.load(std::memory_order_acquire);
+    translator_logic::FvpTextBoxMetrics box{};
+    const bool has_box = TryReadTextBoxMetrics(text_obj, module_base, box);
+
     const std::size_t src_len = std::strlen(src);
-    const LookupOutcome outcome = LookupCatalogEntry(src, src_len);
+    const LookupOutcome outcome = LookupCatalogEntry(
+        src, src_len, has_box ? &box : nullptr, /*use_stream_context=*/true);
     if (!outcome.catalog_loaded || !outcome.hit) {
         if (outcome.catalog_loaded) {
             EmitLookupLogs(outcome);
@@ -749,10 +948,7 @@ void OnTextPrintInner(void* text_obj,
         return;
     }
 
-    const BYTE* const module_base =
-        g_hookedModuleBase.load(std::memory_order_acquire);
-    translator_logic::FvpTextBoxMetrics box{};
-    if (!TryReadTextBoxMetrics(text_obj, module_base, box)) {
+    if (!has_box) {
         EmitLookupLogs(outcome);
         invoke_orig(outcome.translated_en.c_str());
         return;
@@ -939,6 +1135,8 @@ bool LoadTranslationsFromPath(const wchar_t* tsv_path,
         std::lock_guard<std::mutex> lock(g_translatorMutex);
         g_translations = std::move(cp932_map);
         g_translationsLoaded = true;
+        g_dialogueRing.Reset();
+        g_lastResolvedMainBox.Clear();
     }
 
     Log("Translator: loaded %d translations from translation_table.tsv "
@@ -962,6 +1160,8 @@ void ResetTranslatorState() {
         g_translationsLoaded = false;
         g_counters = {};
         g_transPoolIdx = 0u;
+        g_dialogueRing.Reset();
+        g_lastResolvedMainBox.Clear();
     }
     g_loggedFirstLayout.store(false, std::memory_order_release);
     ReleaseRuntimeGdiResources();
@@ -1151,7 +1351,8 @@ bool FavoriteLayoutTextForBox(
     }
 
     const std::size_t src_len = std::strlen(src_cp932);
-    const LookupOutcome outcome = LookupCatalogEntry(src_cp932, src_len);
+    const LookupOutcome outcome = LookupCatalogEntry(
+        src_cp932, src_len, &box, /*use_stream_context=*/false);
     if (!outcome.catalog_loaded || !outcome.hit) {
         if (outcome.catalog_loaded) {
             EmitLookupLogs(outcome);

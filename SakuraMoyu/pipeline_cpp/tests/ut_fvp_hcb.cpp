@@ -180,3 +180,41 @@ TEST(FvpHcb, WalkEventsStopsCleanlyAtUnknownOpcodeAndHandlesBadCp932Payload) {
     EXPECT_EQ(events[2].op, kPushStringOpcode);
     EXPECT_FALSE(events[2].payload.has_value());
 }
+
+TEST(FvpHcb, TruncatedTrailingPushStringAndOperandBytesNeverReadPastBufferEnd) {
+    // 1. Bare 0x0E at the very last byte of the buffer (no length byte present).
+    {
+        const Bytes truncated_push = make_hcb(Bytes{kPushStringOpcode});
+        const auto items = fvp::extract_strings(truncated_push);
+        ASSERT_EQ(items.size(), 1u);
+        EXPECT_EQ(items[0].offset, kScriptHeaderByteCount);
+        EXPECT_TRUE(items[0].raw.empty());
+        EXPECT_EQ(items[0].decoded, "");
+
+        const auto events = fvp::walk_events(truncated_push);
+        ASSERT_EQ(events.size(), 1u);
+        EXPECT_EQ(events[0].op, kPushStringOpcode);
+        ASSERT_TRUE(events[0].payload.has_value());
+        EXPECT_EQ(*events[0].payload, "");
+    }
+
+    // 2. 0x0E claiming length 10 when only 2 payload bytes exist before EOF.
+    {
+        const Bytes short_payload = make_hcb(Bytes{kPushStringOpcode, 10u, 'h', 'i'});
+        const auto items = fvp::extract_strings(short_payload);
+        ASSERT_EQ(items.size(), 1u);
+        EXPECT_EQ(items[0].decoded, "hi");
+
+        const auto events = fvp::walk_events(short_payload);
+        ASSERT_EQ(events.size(), 1u);
+        ASSERT_TRUE(events[0].payload.has_value());
+        EXPECT_EQ(*events[0].payload, "hi");
+    }
+
+    // 3. Truncated fixed-width operands (0x02 expecting 4-byte D arg at EOF) stop cleanly.
+    {
+        const Bytes truncated_call = make_hcb(Bytes{kCallOpcode, 0x01u});
+        EXPECT_TRUE(fvp::extract_strings(truncated_call).empty());
+        ASSERT_EQ(fvp::walk_events(truncated_call).size(), 1u);
+    }
+}

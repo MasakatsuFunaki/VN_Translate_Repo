@@ -432,6 +432,80 @@ const std::string* FindTranslation(const TranslationMap& map,
     return (it != map.end()) ? &it->second : nullptr;
 }
 
+std::string_view DialogueContextRing::ObserveMainDialogueTurn(
+    std::string_view norm_key) {
+    if (norm_key.empty() ||
+        norm_key.front() == '_' ||
+        norm_key.find('/') != std::string_view::npos ||
+        norm_key.find(kContextKeySeparator) != std::string_view::npos) {
+        return prev_before_cur;
+    }
+    if (norm_key != cur) {
+        prev_before_cur = std::move(cur);
+        cur.assign(norm_key.data(), norm_key.size());
+    }
+    return prev_before_cur;
+}
+
+std::string MakeCompositeLookupKey(std::string_view prev_norm,
+                                   std::string_view cur_norm) {
+    if (prev_norm.empty() || cur_norm.empty()) {
+        return {};
+    }
+    std::string composite;
+    composite.reserve(prev_norm.size() + 1u + cur_norm.size());
+    composite.append(prev_norm.data(), prev_norm.size());
+    composite.push_back(kContextKeySeparator);
+    composite.append(cur_norm.data(), cur_norm.size());
+    return composite;
+}
+
+const std::string* FindTranslationContextual(
+    const TranslationMap& map,
+    std::string_view prev_norm,
+    const std::string& raw_src,
+    std::string_view cur_norm,
+    bool* out_was_context_hit,
+    bool* out_was_norm_hit) {
+    if (out_was_context_hit != nullptr) {
+        *out_was_context_hit = false;
+    }
+    if (out_was_norm_hit != nullptr) {
+        *out_was_norm_hit = false;
+    }
+
+    if (!prev_norm.empty() && !cur_norm.empty()) {
+        const std::string composite = MakeCompositeLookupKey(prev_norm, cur_norm);
+        const auto cit = map.find(composite);
+        if (cit != map.end()) {
+            if (out_was_context_hit != nullptr) {
+                *out_was_context_hit = true;
+            }
+            if (out_was_norm_hit != nullptr) {
+                *out_was_norm_hit = (cur_norm != raw_src);
+            }
+            return &cit->second;
+        }
+    }
+
+    const auto eit = map.find(raw_src);
+    if (eit != map.end()) {
+        return &eit->second;
+    }
+
+    if (!cur_norm.empty() && cur_norm != raw_src) {
+        const auto nit = map.find(std::string(cur_norm));
+        if (nit != map.end()) {
+            if (out_was_norm_hit != nullptr) {
+                *out_was_norm_hit = true;
+            }
+            return &nit->second;
+        }
+    }
+
+    return nullptr;
+}
+
 std::string NormalizeCp932LookupKey(const char* src, std::size_t len) {
     if (src == nullptr || len == 0u) {
         return {};
