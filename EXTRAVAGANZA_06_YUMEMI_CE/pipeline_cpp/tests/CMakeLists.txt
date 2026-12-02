@@ -30,4 +30,4 @@ target_link_libraries(ut_paths PRIVATE shell32)
 
 exm_ct_test(ct_menu_and_corpus)
 exm_st_test(st_live_game)
-exm_st_test(st_live_argon)
+exm_st_test(st_live_gemini)
