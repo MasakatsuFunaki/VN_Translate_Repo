@@ -159,6 +159,10 @@ HSceneCueTier classify_h_scene_cue(std::string_view speaker,
                                    std::string_view jp_body,
                                    std::string_view en_body) noexcept;
 
+// Strips speaker prefixes and inline engine control wrappers from `entry` and
+// classifies its H-scene cue tier via `classify_h_scene_cue`.
+HSceneCueTier classify_entry_h_scene_cue(const ScriptEntry& entry);
+
 // Detects sustained multi-line H-scene spans (`{offset, length}` half-open
 // intervals `[offset, offset + length)`) within each `script_name` segment of
 // `entries`:
@@ -185,6 +189,11 @@ std::vector<bool> compute_h_scene_line_mask(
 // (`(TL: ...)`, `[Note: ...]`, `(lit. ...)`) or parenthetical romaji honorific/
 // kinship glosses (`(onee-chan)`, `(oniisan)`, `(senpai)`, etc.).
 bool contains_translator_romaji_note(std::string_view en_body) noexcept;
+
+// Escapes real `\r\n` / `\r` -> `"\\r\\n"` and `\n` -> `"\\n"` so multi-line
+// dialogue entries serialize on a single prompt wire line, leaving existing
+// literal `"\\n"` / `"\\r\\n"` sequences untouched.
+std::string escape_prompt_newlines(std::string_view text);
 
 // Converts LLM-escaped `"\\r\\n"` / `"\\n"` sequences to real newlines ONLY
 // when `reference_old_en` uses real newlines rather than literal `"\\n"` escapes.

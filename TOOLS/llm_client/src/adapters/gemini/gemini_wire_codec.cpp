@@ -118,15 +118,6 @@ static void populate_usage_metadata(const bj::object& root_obj,
                                });
 }
 
-[[nodiscard]] static bj::object build_thinking_config(
-    const LlmRequest& request,
-    std::string_view normalized_level) {
-    if (!normalized_level.empty()) {
-        return bj::object{{"thinkingLevel", normalized_level}};
-    }
-    return bj::object{{"thinkingBudget", request.thinking_budget}};
-}
-
 }  // namespace
 
 std::string build_gemini_request_json(const LlmRequest& request) {
@@ -172,10 +163,12 @@ std::string build_gemini_request_json(const LlmRequest& request) {
 
     const std::string normalized_level =
         normalize_thinking_level(request.thinking_level);
-    if (!normalized_level.empty() ||
-        request.thinking_budget >= kDisableThinkingBudgetThreshold) {
+    if (!normalized_level.empty()) {
         gen_cfg["thinkingConfig"] =
-            build_thinking_config(request, normalized_level);
+            bj::object{{"thinkingLevel", normalized_level}};
+    } else if (request.thinking_budget >= kDisableThinkingBudgetThreshold) {
+        gen_cfg["thinkingConfig"] =
+            bj::object{{"thinkingBudget", request.thinking_budget}};
     }
 
     if (request.json_mode) {
@@ -221,19 +214,16 @@ LlmResponse parse_gemini_response_json(std::string_view raw_json,
         throw LlmRateLimitError(detail, http_status);
     }
 
-    if (http_status >= kHttpServerErrorMin && http_status <= kHttpServerErrorMax) {
-        const std::string detail =
-            !api_err_message.empty()
-                ? ("HTTP " + std::to_string(http_status) + ": " + api_err_message)
-                : ("HTTP " + std::to_string(http_status));
-        throw LlmTransientError(detail, http_status);
-    }
-
     if (http_status < kHttpOkMin || http_status > kHttpOkMax) {
-        const std::string detail =
-            !api_err_message.empty()
-                ? ("HTTP " + std::to_string(http_status) + ": " + api_err_message)
-                : ("HTTP " + std::to_string(http_status));
+        std::string detail = "HTTP " + std::to_string(http_status);
+        if (!api_err_message.empty()) {
+            detail += ": ";
+            detail += api_err_message;
+        }
+        if (http_status >= kHttpServerErrorMin &&
+            http_status <= kHttpServerErrorMax) {
+            throw LlmTransientError(detail, http_status);
+        }
         throw LlmError(detail, http_status);
     }
 

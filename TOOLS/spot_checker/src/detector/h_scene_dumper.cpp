@@ -10,6 +10,7 @@
 #include "common/utf8_text.h"
 #include "domain/vn_line_syntax.h"
 #include "ports/file_store.h"
+#include "storage/json_format_style.h"
 
 #include <boost/json.hpp>
 
@@ -17,7 +18,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -30,7 +30,6 @@ namespace {
 namespace bj = boost::json;
 namespace fs = std::filesystem;
 
-constexpr int kJsonIndentSpaces = 2;
 constexpr std::size_t kIntervalIndexMinWidth = 3;
 constexpr std::size_t kEntryRangeReserveBytes = 48;
 constexpr char32_t kAsciiLimitCp = 0x80U;
@@ -72,83 +71,13 @@ bool is_safe_unicode_stem_cp(char32_t cp) noexcept {
     return true;
 }
 
-bool is_reserved_dos_device_name(std::string_view stem) {
-    const std::string lower = to_lower_ascii(stem);
+bool is_reserved_dos_device_name(std::string_view stem) noexcept {
     for (const std::string_view reserved : kReservedDosDeviceNames) {
-        if (lower == reserved) {
+        if (equals_ascii_ci(stem, reserved)) {
             return true;
         }
     }
     return false;
-}
-
-void append_indent(std::string& out, int depth) {
-    const int spaces = depth * kJsonIndentSpaces;
-    if (spaces > 0) {
-        out.append(static_cast<std::size_t>(spaces), ' ');
-    }
-}
-
-void pretty_format_json(const bj::value& val, int depth, std::string& out) {
-    if (val.is_object()) {
-        const bj::object& obj = val.as_object();
-        if (obj.empty()) {
-            out += "{}";
-            return;
-        }
-        out += "{\n";
-        std::size_t idx = 0;
-        for (const auto& kv : obj) {
-            append_indent(out, depth + 1);
-            out += bj::serialize(bj::value(kv.key()));
-            out += ": ";
-            pretty_format_json(kv.value(), depth + 1, out);
-            ++idx;
-            if (idx < obj.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back('}');
-        return;
-    }
-
-    if (val.is_array()) {
-        const bj::array& arr = val.as_array();
-        if (arr.empty()) {
-            out += "[]";
-            return;
-        }
-        out += "[\n";
-        for (std::size_t i = 0; i < arr.size(); ++i) {
-            append_indent(out, depth + 1);
-            pretty_format_json(arr[i], depth + 1, out);
-            if (i + 1U < arr.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back(']');
-        return;
-    }
-
-    out += bj::serialize(val);
-}
-
-std::string serialize_pretty_json(const bj::value& root) {
-    std::string out;
-    pretty_format_json(root, 0, out);
-    out.push_back('\n');
-    return out;
-}
-
-HSceneCueTier classify_entry_tier(const ScriptEntry& entry) {
-    const std::string jp_body = strip_inline_control_wrappers(
-        strip_speaker_prefix_body(entry.jp_text));
-    const std::string en_body = strip_speaker_prefix_body(entry.current_en);
-    return classify_h_scene_cue(entry.speaker, jp_body, en_body);
 }
 
 bj::object make_line_json_object(const ScriptEntry& entry, HSceneCueTier tier) {
@@ -182,45 +111,6 @@ bj::object make_interval_summary_json(const HSceneIntervalSummary& s) {
     obj["first_jp"] = to_bj_sv(s.first_jp);
     obj["last_jp"] = to_bj_sv(s.last_jp);
     return obj;
-}
-
-struct PendingDumpWrite {
-    fs::path path;
-    std::optional<std::string> pre_image;
-    std::string content;
-};
-
-Status stage_pending_write(const IFileStore& store,
-                           fs::path target_path,
-                           std::string content,
-                           std::vector<PendingDumpWrite>& pending) {
-    std::optional<std::string> pre_image;
-    if (store.exists(target_path)) {
-        const Result<std::string> existing = store.read_text(target_path);
-        if (!existing.is_ok()) {
-            return existing.status();
-        }
-        pre_image = existing.value();
-    }
-    pending.push_back(PendingDumpWrite{
-        std::move(target_path),
-        std::move(pre_image),
-        std::move(content),
-    });
-    return Status::ok();
-}
-
-void rollback_dump_writes(IFileStore& store,
-                          const std::vector<PendingDumpWrite>& pending,
-                          std::size_t written_count) {
-    for (std::size_t idx = written_count; idx > 0U; --idx) {
-        const PendingDumpWrite& item = pending[idx - 1U];
-        if (item.pre_image.has_value()) {
-            (void)store.write_text_atomic(item.path, *item.pre_image);
-        } else {
-            (void)store.remove_file(item.path);
-        }
-    }
 }
 
 }  // namespace
@@ -332,8 +222,8 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
     report.context_lines = options.context_lines;
     report.intervals.reserve(spans.size());
 
-    std::vector<PendingDumpWrite> pending;
-    pending.reserve(spans.size() + 1U);
+    TransactionalFilePlan plan;
+    plan.reserve(spans.size() + 1U);
     std::set<std::string> written_filenames_lower;
 
     for (const auto& [span_offset, span_len] : spans) {
@@ -356,8 +246,8 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
         bj::array context_before;
         context_before.reserve(global_start - ctx_before_start);
         for (std::size_t i = ctx_before_start; i < global_start; ++i) {
-            context_before.push_back(
-                make_line_json_object(entries[i], classify_entry_tier(entries[i])));
+            context_before.push_back(make_line_json_object(
+                entries[i], classify_entry_h_scene_cue(entries[i])));
         }
 
         std::size_t active_cue_lines = 0;
@@ -365,7 +255,7 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
         bj::array interval_lines;
         interval_lines.reserve(line_count);
         for (std::size_t i = global_start; i < global_end; ++i) {
-            const HSceneCueTier tier = classify_entry_tier(entries[i]);
+            const HSceneCueTier tier = classify_entry_h_scene_cue(entries[i]);
             if (tier != HSceneCueTier::None) {
                 ++active_cue_lines;
             }
@@ -386,8 +276,8 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
         bj::array context_after;
         context_after.reserve(ctx_after_end - global_end);
         for (std::size_t i = global_end; i < ctx_after_end; ++i) {
-            context_after.push_back(
-                make_line_json_object(entries[i], classify_entry_tier(entries[i])));
+            context_after.push_back(make_line_json_object(
+                entries[i], classify_entry_h_scene_cue(entries[i])));
         }
 
         HSceneIntervalSummary summary;
@@ -439,8 +329,8 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
 
         const fs::path interval_path =
             output_dir / fs::path(utf8_to_wide(summary.filename));
-        const Status stage_st = stage_pending_write(
-            store, interval_path, serialize_pretty_json(interval_doc), pending);
+        const Status stage_st = plan.stage(
+            store, interval_path, serialize_json_value(interval_doc));
         if (!stage_st.is_ok()) {
             return Result<HSceneDumpReport>::failure(stage_st);
         }
@@ -469,19 +359,15 @@ Result<HSceneDumpReport> dump_h_scene_intervals(
 
     const fs::path index_path =
         output_dir / fs::path(utf8_to_wide(kIndexFilename));
-    const Status index_stage_st = stage_pending_write(
-        store, index_path, serialize_pretty_json(index_doc), pending);
+    const Status index_stage_st =
+        plan.stage(store, index_path, serialize_json_value(index_doc));
     if (!index_stage_st.is_ok()) {
         return Result<HSceneDumpReport>::failure(index_stage_st);
     }
 
-    for (std::size_t i = 0; i < pending.size(); ++i) {
-        const Status write_st =
-            store.write_text_atomic(pending[i].path, pending[i].content);
-        if (!write_st.is_ok()) {
-            rollback_dump_writes(store, pending, i);
-            return Result<HSceneDumpReport>::failure(write_st);
-        }
+    const Status write_st = plan.commit(store);
+    if (!write_st.is_ok()) {
+        return Result<HSceneDumpReport>::failure(write_st);
     }
 
     // Remove stale prior `h_scene_*.json` artifacts only after all new files

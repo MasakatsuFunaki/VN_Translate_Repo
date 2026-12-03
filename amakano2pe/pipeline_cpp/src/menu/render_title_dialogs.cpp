@@ -36,7 +36,6 @@ constexpr BgraColor kTransparentColor{0x00, 0x00, 0x00, 0x00};
 
 // Title screen button state identification (frame_id modulo arithmetic).
 constexpr std::uint32_t kTitleStateIdModulus = 10U;
-constexpr std::uint32_t kTitleNormalStateRemainder = 0U;
 constexpr std::uint32_t kTitleHoverStateRemainder = 1U;
 constexpr std::uint32_t kTitleExtraDisabledFrameId = 132U;
 constexpr std::uint32_t kTitleStylizedLogoFrameId = 20U;
@@ -47,42 +46,55 @@ constexpr float kTitleButtonFontSizeStandard = 26.0F;
 constexpr float kTitleButtonFontSizeLarge = 27.0F;
 constexpr float kTitleTriStoryFontSizeCompact = 18.0F;
 constexpr float kTitleTriStoryFontSizeStandard = 18.5F;
+constexpr float kNakedButtonFontSizePx = 18.0F;
 constexpr float kSingleLineSpacing = 1.0F;
-constexpr float kTitleButtonStrokePx = 2.2F;
-constexpr float kTitleButtonShadowOffsetPx = 0.0F;
-constexpr float kTitleButtonShadowBlurPx = 3.0F;
-constexpr float kTitleButtonMinSqueeze = 0.88F;
-constexpr float kTitleButtonMinScale = 0.80F;
 constexpr float kTitleTriStoryLineSpacing = 1.08F;
 
-// Title screen state palettes (BGRA).
-constexpr BgraColor kTitleNormalFill{0x2A, 0x2F, 0x3D, 0xFF};
-constexpr BgraColor kTitleNormalStroke{0xC8, 0xE6, 0xFC, 0xE8};
-constexpr BgraColor kTitleNormalShadow{0xB8, 0xE0, 0xFC, 0xB0};
+struct ButtonStatePalette {
+    BgraColor fill{};
+    BgraColor stroke{};
+    BgraColor shadow{};
+};
 
-constexpr BgraColor kTitleHoverFill{0x0D, 0x49, 0x9A, 0xFF};
-constexpr BgraColor kTitleHoverStroke{0xC8, 0xE6, 0xFC, 0xF0};
-constexpr BgraColor kTitleHoverShadow{0xA8, 0xD8, 0xFC, 0xC8};
+struct TitleButtonTheme {
+    int weight = kFontWeightSemibold;
+    float stroke_px = 0.0F;
+    float shadow_blur_px = 0.0F;
+    float min_squeeze = 1.0F;
+    float min_scale = 1.0F;
+    ButtonStatePalette normal{};
+    ButtonStatePalette hover{};
+    ButtonStatePalette disabled{};
+};
 
-constexpr BgraColor kTitleDisabledFill{0x6A, 0x6B, 0x6E, 0xFF};
-constexpr BgraColor kTitleDisabledStroke{0xE0, 0xEC, 0xF5, 0xD8};
-constexpr BgraColor kTitleDisabledShadow{0xD8, 0xE6, 0xF2, 0x90};
+// Title screen (sys_title.hg3, sys_title_tri.hg3) & costume selector (sys_title_naked.hg3) themes.
+constexpr TitleButtonTheme kStandardTitleButtonTheme{
+    kFontWeightSemibold,
+    2.2F,
+    3.0F,
+    0.88F,
+    0.80F,
+    {BgraColor{0x2A, 0x2F, 0x3D, 0xFF}, BgraColor{0xC8, 0xE6, 0xFC, 0xE8},
+     BgraColor{0xB8, 0xE0, 0xFC, 0xB0}},
+    {BgraColor{0x0D, 0x49, 0x9A, 0xFF}, BgraColor{0xC8, 0xE6, 0xFC, 0xF0},
+     BgraColor{0xA8, 0xD8, 0xFC, 0xC8}},
+    {BgraColor{0x6A, 0x6B, 0x6E, 0xFF}, BgraColor{0xE0, 0xEC, 0xF5, 0xD8},
+     BgraColor{0xD8, 0xE6, 0xF2, 0x90}},
+};
 
-// Title costume selector (sys_title_naked.hg3) metrics & palettes.
-constexpr float kNakedButtonFontSizePx = 18.0F;
-constexpr float kNakedButtonStrokePx = 2.0F;
-constexpr float kNakedButtonShadowOffsetPx = 0.0F;
-constexpr float kNakedButtonShadowBlurPx = 2.0F;
-constexpr float kNakedButtonMinSqueeze = 0.85F;
-constexpr float kNakedButtonMinScale = 0.80F;
-
-constexpr BgraColor kNakedNormalFill{0x1E, 0x26, 0x36, 0xFF};
-constexpr BgraColor kNakedNormalStroke{0xD8, 0xEE, 0xFC, 0xF0};
-constexpr BgraColor kNakedNormalShadow{0xC8, 0xE6, 0xFC, 0xA0};
-
-constexpr BgraColor kNakedHoverFill{0x35, 0x70, 0xA8, 0xFF};
-constexpr BgraColor kNakedHoverStroke{0xD8, 0xEE, 0xFC, 0xF0};
-constexpr BgraColor kNakedHoverShadow{0xB8, 0xE0, 0xFC, 0xB8};
+constexpr TitleButtonTheme kNakedTitleButtonTheme{
+    kFontWeightBold,
+    2.0F,
+    2.0F,
+    0.85F,
+    0.80F,
+    {BgraColor{0x1E, 0x26, 0x36, 0xFF}, BgraColor{0xD8, 0xEE, 0xFC, 0xF0},
+     BgraColor{0xC8, 0xE6, 0xFC, 0xA0}},
+    {BgraColor{0x35, 0x70, 0xA8, 0xFF}, BgraColor{0xD8, 0xEE, 0xFC, 0xF0},
+     BgraColor{0xB8, 0xE0, 0xFC, 0xB8}},
+    {BgraColor{0x1E, 0x26, 0x36, 0xFF}, BgraColor{0xD8, 0xEE, 0xFC, 0xF0},
+     BgraColor{0xC8, 0xE6, 0xFC, 0xA0}},
+};
 
 // Standalone launcher skin (boot.hg3) metrics & palette.
 constexpr std::uint32_t kBootSingleFrameId = 0U;
@@ -374,86 +386,48 @@ ama::hg3::Hg3Frame& RequireFrame(ama::hg3::Hg3Container& container, std::uint32_
     return *frame;
 }
 
-TextStyle BuildTitleButtonStyle(const TitleButtonSpec& spec) {
+TextStyle BuildThemedButtonStyle(const TitleButtonSpec& spec,
+                                 const TitleButtonTheme& theme) {
     TextStyle style;
     style.font_family = kPrimaryUiFontFamily;
-    style.weight = kFontWeightSemibold;
+    style.weight = theme.weight;
     style.italic = false;
     style.size_px = spec.font_size_px;
     style.tracking_px = 0.0F;
     style.line_spacing = spec.line_spacing;
-    style.stroke_px = kTitleButtonStrokePx;
+    style.stroke_px = theme.stroke_px;
     style.shadow = true;
-    style.shadow_dx = kTitleButtonShadowOffsetPx;
-    style.shadow_dy = kTitleButtonShadowOffsetPx;
-    style.shadow_blur_px = kTitleButtonShadowBlurPx;
+    style.shadow_dx = 0.0F;
+    style.shadow_dy = 0.0F;
+    style.shadow_blur_px = theme.shadow_blur_px;
     style.halign = HorizontalAlign::kCenter;
     style.valign = VerticalAlign::kCenter;
     style.wrap = spec.wrap;
-    style.min_squeeze = kTitleButtonMinSqueeze;
-    style.min_scale = kTitleButtonMinScale;
+    style.min_squeeze = theme.min_squeeze;
+    style.min_scale = theme.min_scale;
 
-    if (spec.frame_id == kTitleExtraDisabledFrameId) {
-        style.fill = kTitleDisabledFill;
-        style.stroke = kTitleDisabledStroke;
-        style.shadow_color = kTitleDisabledShadow;
-        return style;
-    }
-    if ((spec.frame_id % kTitleStateIdModulus) == kTitleHoverStateRemainder) {
-        style.fill = kTitleHoverFill;
-        style.stroke = kTitleHoverStroke;
-        style.shadow_color = kTitleHoverShadow;
-        return style;
-    }
-    style.fill = kTitleNormalFill;
-    style.stroke = kTitleNormalStroke;
-    style.shadow_color = kTitleNormalShadow;
-    return style;
-}
-
-TextStyle BuildNakedButtonStyle(const TitleButtonSpec& spec) {
-    TextStyle style;
-    style.font_family = kPrimaryUiFontFamily;
-    style.weight = kFontWeightBold;
-    style.italic = false;
-    style.size_px = spec.font_size_px;
-    style.tracking_px = 0.0F;
-    style.line_spacing = spec.line_spacing;
-    style.stroke_px = kNakedButtonStrokePx;
-    style.shadow = true;
-    style.shadow_dx = kNakedButtonShadowOffsetPx;
-    style.shadow_dy = kNakedButtonShadowOffsetPx;
-    style.shadow_blur_px = kNakedButtonShadowBlurPx;
-    style.halign = HorizontalAlign::kCenter;
-    style.valign = VerticalAlign::kCenter;
-    style.wrap = spec.wrap;
-    style.min_squeeze = kNakedButtonMinSqueeze;
-    style.min_scale = kNakedButtonMinScale;
-
-    if ((spec.frame_id % kTitleStateIdModulus) == kTitleHoverStateRemainder) {
-        style.fill = kNakedHoverFill;
-        style.stroke = kNakedHoverStroke;
-        style.shadow_color = kNakedHoverShadow;
-        return style;
-    }
-    style.fill = kNakedNormalFill;
-    style.stroke = kNakedNormalStroke;
-    style.shadow_color = kNakedNormalShadow;
+    const ButtonStatePalette& pal =
+        (spec.frame_id == kTitleExtraDisabledFrameId)
+            ? theme.disabled
+            : (((spec.frame_id % kTitleStateIdModulus) == kTitleHoverStateRemainder)
+                   ? theme.hover
+                   : theme.normal);
+    style.fill = pal.fill;
+    style.stroke = pal.stroke;
+    style.shadow_color = pal.shadow;
     return style;
 }
 
 void RenderTransparentButtonTable(ama::hg3::Hg3Container& container,
                                   const std::string& container_name,
                                   const TitleButtonSpec* specs, std::size_t count,
-                                  bool use_naked_palette) {
+                                  const TitleButtonTheme& theme) {
     for (std::size_t i = 0; i < count; ++i) {
         const TitleButtonSpec& spec = specs[i];
         ama::hg3::Hg3Frame& frame = RequireFrame(container, spec.frame_id, container_name);
         SpriteCanvas canvas(std::move(frame.pixels));
         canvas.Fill(RectI{0, 0, canvas.width(), canvas.height()}, kTransparentColor);
-        const TextStyle style =
-            use_naked_palette ? BuildNakedButtonStyle(spec) : BuildTitleButtonStyle(spec);
-        canvas.DrawText(spec.label, spec.text_box, style);
+        canvas.DrawText(spec.label, spec.text_box, BuildThemedButtonStyle(spec, theme));
         frame.pixels = canvas.image();
     }
 }
@@ -467,7 +441,7 @@ MenuPatchEntrySpec RenderSysTitle(const GameAssetSource& source) {
     const std::vector<std::uint8_t> orig_logo_pixels = orig_logo.pixels.pixels;
 
     RenderTransparentButtonTable(container, kFilename, kSysTitleButtons.data(),
-                                 kSysTitleButtons.size(), false);
+                                 kSysTitleButtons.size(), kStandardTitleButtonTheme);
 
     const ama::hg3::Hg3Frame& final_logo =
         RequireFrame(container, kTitleStylizedLogoFrameId, kFilename);
@@ -482,7 +456,7 @@ MenuPatchEntrySpec RenderSysTitleNaked(const GameAssetSource& source) {
     ExtractedAssetEntry src_entry;
     ama::hg3::Hg3Container container = source.LoadHg3(kFilename, &src_entry);
     RenderTransparentButtonTable(container, kFilename, kSysTitleNakedButtons.data(),
-                                 kSysTitleNakedButtons.size(), true);
+                                 kSysTitleNakedButtons.size(), kNakedTitleButtonTheme);
     return GameAssetSource::BuildHg3PatchEntry(src_entry, container);
 }
 
@@ -491,7 +465,7 @@ MenuPatchEntrySpec RenderSysTitleTri(const GameAssetSource& source) {
     ExtractedAssetEntry src_entry;
     ama::hg3::Hg3Container container = source.LoadHg3(kFilename, &src_entry);
     RenderTransparentButtonTable(container, kFilename, kSysTitleTriButtons.data(),
-                                 kSysTitleTriButtons.size(), false);
+                                 kSysTitleTriButtons.size(), kStandardTitleButtonTheme);
     return GameAssetSource::BuildHg3PatchEntry(src_entry, container);
 }
 
@@ -806,6 +780,29 @@ ChannelTriplet SampleSmoothedRowColor(const BgraImage& img, int cx, int y) {
     return ChannelTriplet{sum_b * inv, sum_g * inv, sum_r * inv};
 }
 
+ChannelTriplet InterpolateSkirtVertical(const ChannelTriplet& ct, const ChannelTriplet& cb,
+                                        int y, int y_top, int y_bot) noexcept {
+    constexpr float kHemSpan =
+        static_cast<float>(kNameInputSkirtHemlineBotY - kNameInputSkirtHemlineTopY);
+    constexpr float kBagSpan =
+        static_cast<float>(kNameInputBagBottomBotY - kNameInputBagBottomTopY);
+    const float span_y = static_cast<float>(std::max(1, y_bot - y_top));
+    const float t_lin = static_cast<float>(y - y_top) / span_y;
+    const float t_hem =
+        std::clamp(static_cast<float>(y - kNameInputSkirtHemlineTopY) / kHemSpan, 0.0F, 1.0F);
+    const float t_bag =
+        std::clamp(static_cast<float>(y - kNameInputBagBottomTopY) / kBagSpan, 0.0F, 1.0F);
+    auto interp_ch = [t_lin, t_hem, t_bag](float top_v, float bot_v) noexcept -> float {
+        const float t = (top_v > bot_v) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
+        return (1.0F - t) * top_v + t * bot_v;
+    };
+    return ChannelTriplet{
+        interp_ch(ct.b, cb.b),
+        interp_ch(ct.g, cb.g),
+        interp_ch(ct.r, cb.r),
+    };
+}
+
 void AttenuateResidualWhiteGlow(BgraImage& img, const RectI& rect) {
     const int x0 = std::max(0, rect.x);
     const int y0 = std::max(1, rect.y);
@@ -819,47 +816,31 @@ void AttenuateResidualWhiteGlow(BgraImage& img, const RectI& rect) {
 
     const int y_top = y0 - 1;
     const int y_bot = y1;
-    const float span_y = static_cast<float>(std::max(1, y_bot - y_top));
-    const float hem_span =
-        static_cast<float>(std::max(1, kNameInputSkirtHemlineBotY - kNameInputSkirtHemlineTopY));
-    const float bag_span =
-        static_cast<float>(std::max(1, kNameInputBagBottomBotY - kNameInputBagBottomTopY));
-
     std::vector<ChannelTriplet> top_row(static_cast<std::size_t>(rw));
     std::vector<ChannelTriplet> bot_row(static_cast<std::size_t>(rw));
     for (int lx = 0; lx < rw; ++lx) {
         const int x = x0 + lx;
-        const std::size_t idx = static_cast<std::size_t>(lx);
+        const auto idx = static_cast<std::size_t>(lx);
         top_row[idx] = SampleSmoothedRowColor(img, x, y_top);
         bot_row[idx] = SampleSmoothedRowColor(img, x, y_bot);
     }
 
     for (int ly = 0; ly < rh; ++ly) {
         const int y = y0 + ly;
-        const float t_lin = static_cast<float>(y - y_top) / span_y;
-        const float t_hem = std::clamp(
-            static_cast<float>(y - kNameInputSkirtHemlineTopY) / hem_span, 0.0F, 1.0F);
-        const float t_bag = std::clamp(
-            static_cast<float>(y - kNameInputBagBottomTopY) / bag_span, 0.0F, 1.0F);
         for (int lx = 0; lx < rw; ++lx) {
             const int x = x0 + lx;
-            const std::size_t idx = static_cast<std::size_t>(lx);
+            const auto idx = static_cast<std::size_t>(lx);
             const BgraColor c = imaging::GetPixel(img, x, y);
-            const ChannelTriplet& ct = top_row[idx];
-            const ChannelTriplet& cb = bot_row[idx];
-            const float tb = (ct.b > cb.b) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float tg = (ct.g > cb.g) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float tr = (ct.r > cb.r) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float lb = (1.0F - tb) * ct.b + tb * cb.b;
-            const float lg = (1.0F - tg) * ct.g + tg * cb.g;
-            const float lr = (1.0F - tr) * ct.r + tr * cb.r;
-            const BgraColor de_glowed{
-                ClampChannelFloat(std::min(static_cast<float>(c.b), lb)),
-                ClampChannelFloat(std::min(static_cast<float>(c.g), lg)),
-                ClampChannelFloat(std::min(static_cast<float>(c.r), lr)),
-                imaging::kOpaqueAlpha,
-            };
-            imaging::SetPixel(img, x, y, de_glowed);
+            const ChannelTriplet lim =
+                InterpolateSkirtVertical(top_row[idx], bot_row[idx], y, y_top, y_bot);
+            imaging::SetPixel(
+                img, x, y,
+                BgraColor{
+                    ClampChannelFloat(std::min(static_cast<float>(c.b), lim.b)),
+                    ClampChannelFloat(std::min(static_cast<float>(c.g), lim.g)),
+                    ClampChannelFloat(std::min(static_cast<float>(c.r), lim.r)),
+                    imaging::kOpaqueAlpha,
+                });
         }
     }
 }
@@ -894,38 +875,26 @@ void ReconstructSkirtBand(BgraImage& img, const RectI& rect) {
 
     const int y_top = y0 - 1;
     const int y_bot = y1;
-    const float span_y = static_cast<float>(std::max(1, y_bot - y_top));
-    const float hem_span =
-        static_cast<float>(std::max(1, kNameInputSkirtHemlineBotY - kNameInputSkirtHemlineTopY));
-    const float bag_span =
-        static_cast<float>(std::max(1, kNameInputBagBottomBotY - kNameInputBagBottomTopY));
-    const float skirt_span_y =
-        static_cast<float>(std::max(1, y_bot - kNameInputSkirtHemlineBotY));
-    const float blend_in_span_x =
-        static_cast<float>(std::max(1, kNameInputSkirtBlendInEndX - kNameInputSkirtBandStartX));
-    const float fade_out_span_x =
-        static_cast<float>(std::max(1, kNameInputSkirtBandEndX - kNameInputSkirtFadeOutStartX));
-    const float flare_width_x =
-        std::max(1.0F, kNameInputSkirtRightEdgeX - kNameInputSkirtLeftEdgeX);
-
     std::vector<ChannelTriplet> top_row(static_cast<std::size_t>(rw));
     std::vector<ChannelTriplet> bot_row(static_cast<std::size_t>(rw));
     for (int lx = 0; lx < rw; ++lx) {
         const int x = x0 + lx;
-        const std::size_t idx = static_cast<std::size_t>(lx);
+        const auto idx = static_cast<std::size_t>(lx);
         top_row[idx] = SampleSmoothedRowColor(img, x, y_top);
         bot_row[idx] = SampleSmoothedRowColor(img, x, y_bot);
     }
+
+    const float skirt_span_y = static_cast<float>(std::max(1, y_bot - kNameInputSkirtHemlineBotY));
+    constexpr float kBlendInSpanX =
+        static_cast<float>(kNameInputSkirtBlendInEndX - kNameInputSkirtBandStartX);
+    constexpr float kFadeOutSpanX =
+        static_cast<float>(kNameInputSkirtBandEndX - kNameInputSkirtFadeOutStartX);
+    constexpr float kFlareWidthX = kNameInputSkirtRightEdgeX - kNameInputSkirtLeftEdgeX;
 
     const int band_x0 = std::max(x0, kNameInputSkirtBandStartX);
     const int band_x1 = std::min(x1, kNameInputSkirtBandEndX);
 
     for (int y = y0; y < y1; ++y) {
-        const float t_lin = static_cast<float>(y - y_top) / span_y;
-        const float t_hem = std::clamp(
-            static_cast<float>(y - kNameInputSkirtHemlineTopY) / hem_span, 0.0F, 1.0F);
-        const float t_bag = std::clamp(
-            static_cast<float>(y - kNameInputBagBottomTopY) / bag_span, 0.0F, 1.0F);
         const float skirt_depth = std::clamp(
             static_cast<float>(y - kNameInputSkirtHemlineBotY) / skirt_span_y, 0.0F, 1.0F);
         const float shadow_mul =
@@ -935,14 +904,14 @@ void ReconstructSkirtBand(BgraImage& img, const RectI& rect) {
 
         for (int x = band_x0; x < band_x1; ++x) {
             const float alpha_in = std::clamp(
-                static_cast<float>(x - kNameInputSkirtBandStartX) / blend_in_span_x, 0.0F, 1.0F);
+                static_cast<float>(x - kNameInputSkirtBandStartX) / kBlendInSpanX, 0.0F, 1.0F);
             const float alpha_out = std::clamp(
-                static_cast<float>(kNameInputSkirtBandEndX - x) / fade_out_span_x, 0.0F, 1.0F);
+                static_cast<float>(kNameInputSkirtBandEndX - x) / kFadeOutSpanX, 0.0F, 1.0F);
             const float alpha = std::min(alpha_in, alpha_out);
             const float one_minus_a = 1.0F - alpha;
 
             const float flare_t = std::clamp(
-                (static_cast<float>(x) - kNameInputSkirtLeftEdgeX) / flare_width_x, 0.0F, 1.0F);
+                (static_cast<float>(x) - kNameInputSkirtLeftEdgeX) / kFlareWidthX, 0.0F, 1.0F);
             const float x_bot =
                 static_cast<float>(x) + flare_t * kNameInputSkirtRightFlareSlope * dy_from_bot;
 
@@ -954,22 +923,17 @@ void ReconstructSkirtBand(BgraImage& img, const RectI& rect) {
                 cb_raw.g * eff_shadow,
                 cb_raw.r * eff_shadow,
             };
-
-            const float tb = (ct.b > cb.b) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float tg = (ct.g > cb.g) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float tr = (ct.r > cb.r) ? std::max(t_lin, t_hem) : std::min(t_lin, t_bag);
-            const float recon_b = (1.0F - tb) * ct.b + tb * cb.b;
-            const float recon_g = (1.0F - tg) * ct.g + tg * cb.g;
-            const float recon_r = (1.0F - tr) * ct.r + tr * cb.r;
+            const ChannelTriplet recon = InterpolateSkirtVertical(ct, cb, y, y_top, y_bot);
 
             const BgraColor cur = imaging::GetPixel(img, x, y);
-            const BgraColor blended{
-                ClampChannelFloat(one_minus_a * static_cast<float>(cur.b) + alpha * recon_b),
-                ClampChannelFloat(one_minus_a * static_cast<float>(cur.g) + alpha * recon_g),
-                ClampChannelFloat(one_minus_a * static_cast<float>(cur.r) + alpha * recon_r),
-                imaging::kOpaqueAlpha,
-            };
-            imaging::SetPixel(img, x, y, blended);
+            imaging::SetPixel(
+                img, x, y,
+                BgraColor{
+                    ClampChannelFloat(one_minus_a * static_cast<float>(cur.b) + alpha * recon.b),
+                    ClampChannelFloat(one_minus_a * static_cast<float>(cur.g) + alpha * recon.g),
+                    ClampChannelFloat(one_minus_a * static_cast<float>(cur.r) + alpha * recon.r),
+                    imaging::kOpaqueAlpha,
+                });
         }
     }
 }
@@ -1017,19 +981,16 @@ BgraImage BuildNameInputCleanBackground(const BgraImage& first_frame,
             if (!m0 && !m1 && diff > kNameInputFrameDiffThreshold) {
                 if (PixelChannelSum(c0) >= PixelChannelSum(c1)) {
                     m0 = true;
-                }
-                if (PixelChannelSum(c1) > PixelChannelSum(c0)) {
+                } else {
                     m1 = true;
                 }
             }
 
             if (m0 && !m1) {
                 imaging::SetPixel(clean_bg, x, y, c1);
-            }
-            if (!m0 && m1) {
+            } else if (!m0 && m1) {
                 imaging::SetPixel(clean_bg, x, y, c0);
-            }
-            if (m0 && m1) {
+            } else if (m0 && m1) {
                 overlap_seed[full_row + static_cast<std::size_t>(x)] = kMaskedPixel;
             }
         }
@@ -1161,8 +1122,7 @@ MenuPatchEntrySpec RenderConfDialogs(const GameAssetSource& source) {
             pill_style.shadow_dy = kConfPillHoverShadowDy;
             pill_style.shadow_blur_px = kConfPillHoverShadowBlurPx;
             pill_style.shadow_color = kConfPillHoverShadow;
-        }
-        if (!spec.is_hover) {
+        } else {
             pill_style.fill = kConfPillNormalFill;
             pill_style.shadow = false;
         }

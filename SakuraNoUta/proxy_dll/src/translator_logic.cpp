@@ -13,6 +13,8 @@
 #  include <windows.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -638,153 +640,138 @@ bool TryFoldPunctuationOnlyCp932(std::string_view cp932, std::string& out) {
 
 namespace {
 
-// Typographic characters folded to ASCII (CP932 fullwidth forms would draw
-// two columns wide in halfwidth prose).
-struct Fold {
-    unsigned    cp;
-    const char* ascii;
-};
-
-const Fold kTypographyFolds[] = {
-    { 0x00A0, " "     },  // no-break space
-    { 0x00A1, "!"     },  // inverted exclamation mark
-    { 0x00A5, "Y"     },  // yen sign: CP932 draws its own 0x5C as a backslash
-    { 0x00AB, "\""    },  // left  double guillemet
-    { 0x00AD, ""      },  // soft hyphen: draws nothing
-    { 0x00B0, "deg"   },  // degree sign
-    { 0x00B1, "+/-"   },  // plus-minus sign
-    { 0x00B5, "u"     },  // micro sign
-    { 0x00B7, " "     },  // middle dot, used to separate name parts
-    { 0x00BB, "\""    },  // right double guillemet
-    { 0x00BC, "1/4"   },
-    { 0x00BD, "1/2"   },
-    { 0x00BE, "3/4"   },
-    { 0x00BF, "?"     },  // inverted question mark
-    { 0x00A9, "(c)"   },  // copyright sign
-    { 0x00AE, "(R)"   },  // registered sign
-    { 0x2010, "-"     },  // hyphen
-    { 0x2011, "-"     },  // non-breaking hyphen
-    { 0x2012, "-"     },  // figure dash
-    { 0x2013, "-"     },  // en dash
-    { 0x2014, "--"    },  // em dash
-    { 0x2015, "--"    },  // horizontal bar
-    { 0x2018, "'"     },  // left  single quote
-    { 0x2019, "'"     },  // right single quote, and the curly apostrophe
-    { 0x201A, "'"     },  // single low quote
-    { 0x201B, "'"     },  // single high reversed quote
-    { 0x201C, "\""    },  // left  double quote
-    { 0x201D, "\""    },  // right double quote
-    { 0x201E, "\""    },  // double low quote
-    { 0x2020, "+"     },  // dagger
-    { 0x2021, "++"    },  // double dagger
-    { 0x2025, ".."    },  // two dot leader
-    { 0x2026, "..."   },  // horizontal ellipsis
-    { 0x2030, "%%"    },  // per mille sign
-    { 0x2032, "'"     },  // prime
-    { 0x2033, "\""    },  // double prime
-    { 0x2039, "'"     },  // left  single guillemet
-    { 0x203A, "'"     },  // right single guillemet
-    { 0x203B, "*"     },  // reference mark
-    { 0x20AC, "EUR"   },  // euro sign
-    { 0x2116, "No."   },  // numero sign
-    { 0x2122, "(TM)"  },  // trade mark sign
-    { 0x2190, "--"    },  // leftwards arrow: a head plus a later '>' is a tag
-    { 0x2191, "^"     },  // upwards arrow
-    { 0x2192, "->"    },  // rightwards arrow
-    { 0x2193, "v"     },  // downwards arrow
-    { 0x2212, "-"     },  // minus sign
-    { 0x2500, "-"     },  // box drawings light horizontal
-    { 0x2501, "-"     },  // box drawings heavy horizontal
-    { 0x2605, "*"     },  // black star
-    { 0x2606, "*"     },  // white star
-    { 0x22EF, "..."   },  // midline horizontal ellipsis
-    { 0x2E3A, "--"    },  // two-em dash
-    { 0x2E3B, "---"   },  // three-em dash
-    { 0x3000, ""      },  // ideographic space: the source's paragraph indent
-    { 0x3001, ","     },  // ideographic comma
-    { 0x3002, "."     },  // ideographic full stop
-    { 0x3008, "\""    },  // left  angle bracket: never '<'
-    { 0x3009, "\""    },  // right angle bracket
-    { 0x300A, "\""    },  // left  double angle bracket
-    { 0x300B, "\""    },  // right double angle bracket
-    { 0x300C, "\""    },  // left  corner bracket
-    { 0x300D, "\""    },  // right corner bracket
-    { 0x300E, "\""    },  // left  white corner bracket
-    { 0x300F, "\""    },  // right white corner bracket
-    { 0x3010, "["     },  // left  black lenticular bracket
-    { 0x3011, "]"     },  // right black lenticular bracket
-    { 0x301C, "~"     },  // wave dash
-    { 0x30FB, " "     },  // katakana middle dot, used between name parts
-    { 0xFFE5, "Y"     },  // fullwidth yen sign
-};
-
-// Zero-width characters dropped so they do not consume byte budget.
-const Fold kZeroWidthFolds[] = {
-    { 0x200B, "" },  // zero width space
-    { 0x200C, "" },  // zero width non-joiner
-    { 0x200D, "" },  // zero width joiner
-    { 0x2060, "" },  // word joiner
-    { 0xFE0F, "" },  // variation selector-16
-    { 0xFEFF, "" },  // byte order mark / zero width no-break space
-};
-
 // U+00C0..U+00FF folded to the unaccented ASCII base, in code point order.
-const char* const kLatin1Folds[] = {
+constexpr const char* kLatin1Folds[] = {
     "A", "A", "A", "A", "A", "A", "AE", "C",  "E", "E", "E", "E",  "I", "I", "I", "I",
     "D", "N", "O", "O", "O", "O", "O",  "x",  "O", "U", "U", "U",  "U", "Y", "Th", "ss",
     "a", "a", "a", "a", "a", "a", "ae", "c",  "e", "e", "e", "e",  "i", "i", "i", "i",
     "d", "n", "o", "o", "o", "o", "o",  "/",  "o", "u", "u", "u",  "u", "y", "th", "y",
 };
 
-// Latin Extended-A folds (macron vowels from romanized Japanese, ligatures).
-const Fold kLatinExtendedFolds[] = {
-    { 0x0100, "A"  },  // A with macron
-    { 0x0101, "a"  },
-    { 0x0112, "E"  },  // E with macron
-    { 0x0113, "e"  },
-    { 0x012A, "I"  },  // I with macron
-    { 0x012B, "i"  },
-    { 0x014C, "O"  },  // O with macron
-    { 0x014D, "o"  },
-    { 0x016A, "U"  },  // U with macron
-    { 0x016B, "u"  },
-    { 0x0152, "OE" },  // upper ligature oe
-    { 0x0153, "oe" },  // lower ligature oe
-    { 0x0160, "S"  },
-    { 0x0161, "s"  },
-    { 0x0178, "Y"  },
-    { 0x017D, "Z"  },
-    { 0x017E, "z"  },
+// Canonical codepoint-sorted table unifying typographic, zero-width,
+// Latin Extended-A, and Greek folds (CP932 fullwidth forms would draw two
+// columns wide in halfwidth prose).
+struct Fold {
+    unsigned    cp;
+    const char* ascii;
 };
 
-// Greek letters spelled out (CP932 fullwidth forms would draw two columns).
-const Fold kGreekFolds[] = {
-    { 0x0391, "Alpha"   }, { 0x03B1, "alpha"   },
-    { 0x0392, "Beta"    }, { 0x03B2, "beta"    },
-    { 0x0393, "Gamma"   }, { 0x03B3, "gamma"   },
-    { 0x0394, "Delta"   }, { 0x03B4, "delta"   },
-    { 0x0395, "Epsilon" }, { 0x03B5, "epsilon" },
-    { 0x0396, "Zeta"    }, { 0x03B6, "zeta"    },
-    { 0x0397, "Eta"     }, { 0x03B7, "eta"     },
-    { 0x0398, "Theta"   }, { 0x03B8, "theta"   },
-    { 0x0399, "Iota"    }, { 0x03B9, "iota"    },
-    { 0x039A, "Kappa"   }, { 0x03BA, "kappa"   },
-    { 0x039B, "Lambda"  }, { 0x03BB, "lambda"  },
-    { 0x039C, "Mu"      }, { 0x03BC, "mu"      },
-    { 0x039D, "Nu"      }, { 0x03BD, "nu"      },
-    { 0x039E, "Xi"      }, { 0x03BE, "xi"      },
-    { 0x039F, "Omicron" }, { 0x03BF, "omicron" },
-    { 0x03A0, "Pi"      }, { 0x03C0, "pi"      },
-    { 0x03A1, "Rho"     }, { 0x03C1, "rho"     },
-    { 0x03A3, "Sigma"   }, { 0x03C3, "sigma"   },
-    { 0x03C2, "sigma"   },  // final sigma
-    { 0x03A4, "Tau"     }, { 0x03C4, "tau"     },
-    { 0x03A5, "Upsilon" }, { 0x03C5, "upsilon" },
-    { 0x03A6, "Phi"     }, { 0x03C6, "phi"     },
-    { 0x03A7, "Chi"     }, { 0x03C7, "chi"     },
-    { 0x03A8, "Psi"     }, { 0x03C8, "psi"     },
-    { 0x03A9, "Omega"   }, { 0x03C9, "omega"   },
-};
+constexpr std::array<Fold, 142> kUnicodeFolds = {{
+    // Latin-1 punctuation & symbols outside U+00C0..U+00FF
+    { 0x00A0, " "       },  // no-break space
+    { 0x00A1, "!"       },  // inverted exclamation mark
+    { 0x00A5, "Y"       },  // yen sign: CP932 draws its own 0x5C as a backslash
+    { 0x00A9, "(c)"     },  // copyright sign
+    { 0x00AB, "\""      },  // left double guillemet
+    { 0x00AD, ""        },  // soft hyphen: draws nothing
+    { 0x00AE, "(R)"     },  // registered sign
+    { 0x00B0, "deg"     },  // degree sign
+    { 0x00B1, "+/-"     },  // plus-minus sign
+    { 0x00B5, "u"       },  // micro sign
+    { 0x00B7, " "       },  // middle dot, used to separate name parts
+    { 0x00BB, "\""      },  // right double guillemet
+    { 0x00BC, "1/4"     },
+    { 0x00BD, "1/2"     },
+    { 0x00BE, "3/4"     },
+    { 0x00BF, "?"       },  // inverted question mark
+    // Latin Extended-A (macron vowels from romanized Japanese, ligatures)
+    { 0x0100, "A"  }, { 0x0101, "a"  }, { 0x0112, "E"  }, { 0x0113, "e"  },
+    { 0x012A, "I"  }, { 0x012B, "i"  }, { 0x014C, "O"  }, { 0x014D, "o"  },
+    { 0x0152, "OE" }, { 0x0153, "oe" }, { 0x0160, "S"  }, { 0x0161, "s"  },
+    { 0x016A, "U"  }, { 0x016B, "u"  }, { 0x0178, "Y"  }, { 0x017D, "Z"  },
+    { 0x017E, "z"  },
+    // Greek uppercase & lowercase
+    { 0x0391, "Alpha"   }, { 0x0392, "Beta"    }, { 0x0393, "Gamma"   },
+    { 0x0394, "Delta"   }, { 0x0395, "Epsilon" }, { 0x0396, "Zeta"    },
+    { 0x0397, "Eta"     }, { 0x0398, "Theta"   }, { 0x0399, "Iota"    },
+    { 0x039A, "Kappa"   }, { 0x039B, "Lambda"  }, { 0x039C, "Mu"      },
+    { 0x039D, "Nu"      }, { 0x039E, "Xi"      }, { 0x039F, "Omicron" },
+    { 0x03A0, "Pi"      }, { 0x03A1, "Rho"     }, { 0x03A3, "Sigma"   },
+    { 0x03A4, "Tau"     }, { 0x03A5, "Upsilon" }, { 0x03A6, "Phi"     },
+    { 0x03A7, "Chi"     }, { 0x03A8, "Psi"     }, { 0x03A9, "Omega"   },
+    { 0x03B1, "alpha"   }, { 0x03B2, "beta"    }, { 0x03B3, "gamma"   },
+    { 0x03B4, "delta"   }, { 0x03B5, "epsilon" }, { 0x03B6, "zeta"    },
+    { 0x03B7, "eta"     }, { 0x03B8, "theta"   }, { 0x03B9, "iota"    },
+    { 0x03BA, "kappa"   }, { 0x03BB, "lambda"  }, { 0x03BC, "mu"      },
+    { 0x03BD, "nu"      }, { 0x03BE, "xi"      }, { 0x03BF, "omicron" },
+    { 0x03C0, "pi"      }, { 0x03C1, "rho"     }, { 0x03C2, "sigma"   },
+    { 0x03C3, "sigma"   }, { 0x03C4, "tau"     }, { 0x03C5, "upsilon" },
+    { 0x03C6, "phi"     }, { 0x03C7, "chi"     }, { 0x03C8, "psi"     },
+    { 0x03C9, "omega"   },
+    // Zero-width format characters & General Punctuation
+    { 0x200B, ""        },  // zero width space
+    { 0x200C, ""        },  // zero width non-joiner
+    { 0x200D, ""        },  // zero width joiner
+    { 0x2010, "-"       },  // hyphen
+    { 0x2011, "-"       },  // non-breaking hyphen
+    { 0x2012, "-"       },  // figure dash
+    { 0x2013, "-"       },  // en dash
+    { 0x2014, "--"      },  // em dash
+    { 0x2015, "--"      },  // horizontal bar
+    { 0x2018, "'"       },  // left single quote
+    { 0x2019, "'"       },  // right single quote / curly apostrophe
+    { 0x201A, "'"       },  // single low quote
+    { 0x201B, "'"       },  // single high reversed quote
+    { 0x201C, "\""      },  // left double quote
+    { 0x201D, "\""      },  // right double quote
+    { 0x201E, "\""      },  // double low quote
+    { 0x2020, "+"       },  // dagger
+    { 0x2021, "++"      },  // double dagger
+    { 0x2025, ".."      },  // two dot leader
+    { 0x2026, "..."     },  // horizontal ellipsis
+    { 0x2030, "%%"      },  // per mille sign
+    { 0x2032, "'"       },  // prime
+    { 0x2033, "\""      },  // double prime
+    { 0x2039, "'"       },  // left single guillemet
+    { 0x203A, "'"       },  // right single guillemet
+    { 0x203B, "*"       },  // reference mark
+    { 0x2060, ""        },  // word joiner
+    { 0x20AC, "EUR"     },  // euro sign
+    { 0x2116, "No."     },  // numero sign
+    { 0x2122, "(TM)"    },  // trade mark sign
+    { 0x2190, "--"      },  // leftwards arrow: a head plus a later '>' is a tag
+    { 0x2191, "^"       },  // upwards arrow
+    { 0x2192, "->"      },  // rightwards arrow
+    { 0x2193, "v"       },  // downwards arrow
+    { 0x2212, "-"       },  // minus sign
+    { 0x22EF, "..."     },  // midline horizontal ellipsis
+    { 0x2500, "-"       },  // box drawings light horizontal
+    { 0x2501, "-"       },  // box drawings heavy horizontal
+    { 0x2605, "*"       },  // black star
+    { 0x2606, "*"       },  // white star
+    { 0x2E3A, "--"      },  // two-em dash
+    { 0x2E3B, "---"     },  // three-em dash
+    // CJK Symbols & Punctuation, Variation Selectors, Specials
+    { 0x3000, ""        },  // ideographic space: paragraph indent
+    { 0x3001, ","       },  // ideographic comma
+    { 0x3002, "."       },  // ideographic full stop
+    { 0x3008, "\""      },  // left angle bracket: never '<'
+    { 0x3009, "\""      },  // right angle bracket
+    { 0x300A, "\""      },  // left double angle bracket
+    { 0x300B, "\""      },  // right double angle bracket
+    { 0x300C, "\""      },  // left corner bracket
+    { 0x300D, "\""      },  // right corner bracket
+    { 0x300E, "\""      },  // left white corner bracket
+    { 0x300F, "\""      },  // right white corner bracket
+    { 0x3010, "["       },  // left black lenticular bracket
+    { 0x3011, "]"       },  // right black lenticular bracket
+    { 0x301C, "~"       },  // wave dash
+    { 0x30FB, " "       },  // katakana middle dot, used between name parts
+    { 0xFE0F, ""        },  // variation selector-16
+    { 0xFEFF, ""        },  // byte order mark / zero width no-break space
+    { 0xFFE5, "Y"       },  // fullwidth yen sign
+}};
+
+constexpr bool AreUnicodeFoldsStrictlySorted() noexcept {
+    for (std::size_t i = 1u; i < kUnicodeFolds.size(); ++i) {
+        if (kUnicodeFolds[i].cp <= kUnicodeFolds[i - 1u].cp) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(AreUnicodeFoldsStrictlySorted(),
+              "kUnicodeFolds must remain strictly ascending by code point");
 
 // Decode one UTF-8 code point at `i`, advancing past it.  Malformed bytes
 // set `malformed` so the caller reports rather than folds them.
@@ -867,19 +854,10 @@ const char* FoldFor(unsigned cp) {
     if (cp >= kLatin1FoldFirst && cp <= kLatin1FoldLast) {
         return kLatin1Folds[cp - kLatin1FoldFirst];
     }
-    for (const Fold& f : kTypographyFolds) {
-        if (f.cp == cp) return f.ascii;
-    }
-    for (const Fold& f : kZeroWidthFolds) {
-        if (f.cp == cp) return f.ascii;
-    }
-    for (const Fold& f : kLatinExtendedFolds) {
-        if (f.cp == cp) return f.ascii;
-    }
-    for (const Fold& f : kGreekFolds) {
-        if (f.cp == cp) return f.ascii;
-    }
-    return nullptr;
+    const auto it = std::lower_bound(
+        kUnicodeFolds.begin(), kUnicodeFolds.end(), cp,
+        [](const Fold& f, unsigned target) noexcept { return f.cp < target; });
+    return (it != kUnicodeFolds.end() && it->cp == cp) ? it->ascii : nullptr;
 }
 
 }  // namespace
@@ -1374,12 +1352,20 @@ namespace {
 bool LookupTranslation(const char* effective, std::size_t len, std::size_t key_len,
                        const TranslationMap& translations,
                        std::string& out_value) {
-    auto it = translations.find(std::string(effective, len));
-    if (it == translations.end() && key_len != len) {
-        it = translations.find(std::string(effective, key_len));
-    }
-    if (it != translations.end()) {
+    auto find_exact_or_trimmed = [&translations, &out_value](
+                                     const char* s, std::size_t full_n,
+                                     std::size_t key_n) -> bool {
+        auto it = translations.find(std::string(s, full_n));
+        if (it == translations.end() && key_n != full_n) {
+            it = translations.find(std::string(s, key_n));
+        }
+        if (it == translations.end()) {
+            return false;
+        }
         out_value = it->second;
+        return true;
+    };
+    if (find_exact_or_trimmed(effective, len, key_len)) {
         return true;
     }
 
@@ -1389,17 +1375,11 @@ bool LookupTranslation(const char* effective, std::size_t len, std::size_t key_l
                static_cast<unsigned char>(s[1]) == kFwSpaceTrailByte;
     };
 
-    if (starts_with_fw_space(effective, key_len)) {
-        it = translations.find(
-            std::string(effective + kCp932PairBytes, len - kCp932PairBytes));
-        if (it == translations.end() && key_len != len) {
-            it = translations.find(std::string(
-                effective + kCp932PairBytes, key_len - kCp932PairBytes));
-        }
-        if (it != translations.end()) {
-            out_value = it->second;
-            return true;
-        }
+    if (starts_with_fw_space(effective, key_len) &&
+        find_exact_or_trimmed(effective + kCp932PairBytes,
+                              len - kCp932PairBytes,
+                              key_len - kCp932PairBytes)) {
+        return true;
     }
 
     // Multi-segment backlog concatenation fallback.
@@ -1764,8 +1744,8 @@ SubstitutionStatus Build(const char* wire_text,
 
         std::size_t lines_drawn = wrapped.lines;
         if (surface.max_bytes) {
-            const std::size_t room = surface.max_bytes > out.tail
-                                ? surface.max_bytes - out.tail : 0;
+            const std::size_t room =
+                surface.max_bytes > out.tail ? surface.max_bytes - out.tail : 0;
             if (TrimToBytes(out.bytes, room)) {
                 out.truncated = true;
                 lines_drawn = LinesIn(out.bytes);
@@ -1808,8 +1788,8 @@ SubstitutionStatus Build(const char* wire_text,
         // Trim to the surface's byte budget (the tail must survive).
         std::size_t lines = wrapped.lines;
         if (surface.max_bytes) {
-            const std::size_t room = surface.max_bytes > out.tail
-                                ? surface.max_bytes - out.tail : 0;
+            const std::size_t room =
+                surface.max_bytes > out.tail ? surface.max_bytes - out.tail : 0;
             if (TrimToBytes(out.bytes, room)) {
                 out.truncated = true;
                 lines = LinesIn(out.bytes);
@@ -1830,8 +1810,8 @@ SubstitutionStatus Build(const char* wire_text,
     if (surface.max_bytes) {
         // One byte of the budget is kept for the joining space.
         const std::size_t reserve = out.more_follows ? 1u : 0u;
-        const std::size_t room = surface.max_bytes > reserve
-                            ? surface.max_bytes - reserve : 1;
+        const std::size_t room =
+            surface.max_bytes > reserve ? surface.max_bytes - reserve : 1;
         if (TrimToBytes(out.bytes, room)) {
             out.truncated = true;
             lines_drawn = LinesIn(out.bytes);

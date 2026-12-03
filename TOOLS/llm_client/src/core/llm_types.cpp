@@ -23,26 +23,7 @@ constexpr std::size_t kZeroBatchLines = 0;
 constexpr double kZeroRate = 0.0;
 constexpr double kTokensPerMillion = 1'000'000.0;
 
-constexpr double kCarbonInputCostPerMillionUsd = 2.00;
-constexpr double kCarbonCachedInputCostPerMillionUsd = 0.20;
-constexpr double kCarbonOutputCostPerMillionUsd = 10.00;
-
-constexpr double kNeonInputCostPerMillionUsd = 3.00;
-constexpr double kNeonCachedInputCostPerMillionUsd = 0.30;
-constexpr double kNeonOutputCostPerMillionUsd = 15.00;
-
-constexpr double kHydrogenInputCostPerMillionUsd = 1.50;
-constexpr double kHydrogenCachedInputCostPerMillionUsd = 0.15;
-constexpr double kHydrogenOutputCostPerMillionUsd = 7.50;
-
-constexpr double kGemini31ProInputCostPerMillionUsd = 2.00;
-constexpr double kGemini31ProCachedInputCostPerMillionUsd = 0.20;
-constexpr double kGemini31ProOutputCostPerMillionUsd = 12.00;
-
 constexpr std::string_view kDisallowedArgonSubstring = "argon";
-constexpr std::string_view kNeonSubstring = "neon";
-constexpr std::string_view kHydrogenSubstring = "hydrogen";
-constexpr std::string_view kGemini31ProSubstring = "gemini-3.1-pro";
 constexpr char kEmbeddedNullChar = '\0';
 
 constexpr std::array<std::string_view, 4> kValidThinkingLevels = {
@@ -58,26 +39,26 @@ struct ModelRateTier {
     double output_per_million_usd;
 };
 
+struct ModelPricingEntry {
+    std::string_view model_tag;
+    ModelRateTier rates;
+};
+
+constexpr ModelRateTier kDefaultCarbonRates{2.00, 0.20, 10.00};
+
+constexpr std::array<ModelPricingEntry, 3> kModelPricingTable = {{
+    {"gemini-3.1-pro", {2.00, 0.20, 12.00}},
+    {"neon", {3.00, 0.30, 15.00}},
+    {"hydrogen", {1.50, 0.15, 7.50}},
+}};
+
 [[nodiscard]] ModelRateTier select_model_rate_tier(
     std::string_view model) noexcept {
-    if (detail::contains_ascii_ci(model, kGemini31ProSubstring)) {
-        return {kGemini31ProInputCostPerMillionUsd,
-                kGemini31ProCachedInputCostPerMillionUsd,
-                kGemini31ProOutputCostPerMillionUsd};
-    }
-    if (detail::contains_ascii_ci(model, kNeonSubstring)) {
-        return {kNeonInputCostPerMillionUsd,
-                kNeonCachedInputCostPerMillionUsd,
-                kNeonOutputCostPerMillionUsd};
-    }
-    if (detail::contains_ascii_ci(model, kHydrogenSubstring)) {
-        return {kHydrogenInputCostPerMillionUsd,
-                kHydrogenCachedInputCostPerMillionUsd,
-                kHydrogenOutputCostPerMillionUsd};
-    }
-    return {kCarbonInputCostPerMillionUsd,
-            kCarbonCachedInputCostPerMillionUsd,
-            kCarbonOutputCostPerMillionUsd};
+    const auto it = std::ranges::find_if(
+        kModelPricingTable, [model](const ModelPricingEntry& entry) noexcept {
+            return detail::contains_ascii_ci(model, entry.model_tag);
+        });
+    return (it != kModelPricingTable.end()) ? it->rates : kDefaultCarbonRates;
 }
 
 }  // namespace
@@ -125,21 +106,16 @@ std::int64_t compute_batch_max_output_tokens(
 }
 
 bool is_disallowed_model(std::string_view model) noexcept {
-    if (model.find(kEmbeddedNullChar) != std::string_view::npos) {
-        return true;
-    }
-    const std::string_view trimmed = detail::trim_ascii_view(model);
-    if (trimmed.empty()) {
-        return false;
-    }
-    return detail::contains_ascii_ci(trimmed, kDisallowedArgonSubstring);
+    return model.find(kEmbeddedNullChar) != std::string_view::npos ||
+           detail::contains_ascii_ci(model, kDisallowedArgonSubstring);
 }
 
 void ensure_supported_model(std::string_view model) {
     if (model.find(kEmbeddedNullChar) != std::string_view::npos) {
-        throw LlmError("disallowed LLM model identifier: contains embedded NUL byte");
+        throw LlmError(
+            "disallowed LLM model identifier: contains embedded NUL byte");
     }
-    if (is_disallowed_model(model)) {
+    if (detail::contains_ascii_ci(model, kDisallowedArgonSubstring)) {
         throw LlmError(
             "disallowed LLM model '" + std::string(detail::trim_ascii_view(model)) +
             "': argon models are disabled in this repository; use gemini-4-carbon");

@@ -15,6 +15,7 @@
 #include <cstdio>
 #include <string>
 #include <string_view>
+#include <variant>
 #include <vector>
 
 namespace vn::llm {
@@ -23,10 +24,6 @@ namespace {
 constexpr int kHexFormattingBufferSize = 16;
 
 constexpr char32_t kCjkSymbolsFirst = 0x3000;
-constexpr char32_t kCjkSymbolsLast = 0x303F;
-constexpr char32_t kHiraganaFirst = 0x3040;
-constexpr char32_t kHiraganaLast = 0x309F;
-constexpr char32_t kKatakanaFirst = 0x30A0;
 constexpr char32_t kKatakanaLast = 0x30FF;
 constexpr char32_t kKatakanaPhoneticExtFirst = 0x31F0;
 constexpr char32_t kKatakanaPhoneticExtLast = 0x31FF;
@@ -37,7 +34,6 @@ constexpr char32_t kCjkUnifiedLast = 0x9FFF;
 constexpr char32_t kCjkCompatIdeographsFirst = 0xF900;
 constexpr char32_t kCjkCompatIdeographsLast = 0xFAFF;
 constexpr char32_t kFullwidthAsciiFirst = 0xFF01;
-constexpr char32_t kFullwidthAsciiLast = 0xFF65;
 constexpr char32_t kHalfwidthKatakanaFirst = 0xFF66;
 constexpr char32_t kHalfwidthKatakanaLast = 0xFF9F;
 constexpr char32_t kCjkExtBFirst = 0x20000;
@@ -60,8 +56,6 @@ constexpr std::size_t kMinPersonNameGuardCodepoints = 2U;
 constexpr std::size_t kMinUnknownProperNounLength = 3U;
 constexpr std::size_t kDoubleHyphenLength = 2U;
 constexpr std::size_t kPossessiveSuffixLength = 2U;
-constexpr std::size_t kMinQuotedEnvelopeLength = 2U;
-constexpr std::size_t kTwoCharControlTokenLength = 2U;
 constexpr std::size_t kFourCharControlTokenLength = 4U;
 
 constexpr std::array<std::string_view, 16> kUnconditionalRomajiPronouns = {
@@ -70,20 +64,16 @@ constexpr std::array<std::string_view, 16> kUnconditionalRomajiPronouns = {
     "temee",   "aitsu",   "koitsu",    "soitsu",
 };
 
-constexpr std::array<std::string_view, 11> kHyphenatedKinshipRomaji = {
+// Canonical kinship/honorific & interjection lexicon: entries containing `'-'`
+// match both hyphenated compounds (`onii-chan`) and unhyphenated forms
+// (`oniichan`) via `equals_romaji_ci_hyphen_agnostic`.
+constexpr std::array<std::string_view, 18> kBannedKinshipAndInterjections = {
     "onee-chan", "onee-san", "onee-sama",
     "onii-chan", "onii-san", "onii-sama",
     "nee-chan",  "nee-san",
     "nii-chan",  "nii-san",
-    "ojou-sama",
-};
-
-constexpr std::array<std::string_view, 18> kSingleWordKinshipAndInterjections = {
-    "aniki",     "oneechan", "oneesan",  "oneesama",
-    "oniichan",  "oniisan",  "oniisama", "neechan",
-    "neesan",    "niichan",  "niisan",   "imouto",
-    "otouto",    "ojousama", "naruhodo", "yappari",
-    "sasuga",    "masaka",
+    "ojou-sama", "aniki",    "imouto",   "otouto",
+    "naruhodo",  "yappari",  "sasuga",   "masaka",
 };
 
 constexpr std::array<std::string_view, 9> kTranslatorNotePrefixes = {
@@ -123,95 +113,78 @@ constexpr std::array<std::string_view, 107> kStandardEnglishCapitalizedWords = {
     "West",        "Okay",
 };
 
-enum class FixedControlToken : std::size_t {
-    PercentN = 0,
-    PercentS,
-    PercentD,
-    DollarAmp,
-    TagR,
-    TagP,
-    TagL,
-    TagNp,
-    LineFeed,
-    EscapedN,
-    BackslashAt,
-    SiglusNamaeA,
-    SiglusNamaeB,
-    AngleN,
-    Count,
+struct FixedControlTokenSpec {
+    std::string_view pattern;
+    std::string_view label;
+    bool ControlQuoteParityOptions::* enabled_option;
+    bool require_unescaped_backslash = false;
 };
 
-constexpr std::size_t kFixedControlTokenCount =
-    static_cast<std::size_t>(FixedControlToken::Count);
-
-constexpr std::array<std::string_view, kFixedControlTokenCount>
-    kFixedControlTokenLabels = {
-        "%N",  "%s",  "%d",  "$&",   "[r]",  "[p]",  "[l]",
-        "[np]","\\n", "\\n", "\\@",  "＊Ａ", "＊Ｂ", "<N>",
-};
+constexpr std::array<FixedControlTokenSpec, 14> kFixedControlTokens = {{
+    {"%N", "%N", &ControlQuoteParityOptions::check_percent_tokens, false},
+    {"%s", "%s", &ControlQuoteParityOptions::check_percent_tokens, false},
+    {"%d", "%d", &ControlQuoteParityOptions::check_percent_tokens, false},
+    {"$&", "$&", &ControlQuoteParityOptions::check_dollar_tokens, false},
+    {"[r]", "[r]", &ControlQuoteParityOptions::check_bracket_tags, false},
+    {"[p]", "[p]", &ControlQuoteParityOptions::check_bracket_tags, false},
+    {"[l]", "[l]", &ControlQuoteParityOptions::check_bracket_tags, false},
+    {"[np]", "[np]", &ControlQuoteParityOptions::check_bracket_tags, false},
+    {"\n", "\\n", &ControlQuoteParityOptions::check_newline_parity, false},
+    {"\\n", "\\n", &ControlQuoteParityOptions::check_newline_parity, true},
+    {"\\@", "\\@", &ControlQuoteParityOptions::check_backslash_at, true},
+    {kSiglusNamaeA, kSiglusNamaeA,
+     &ControlQuoteParityOptions::check_siglus_namae, false},
+    {kSiglusNamaeB, kSiglusNamaeB,
+     &ControlQuoteParityOptions::check_siglus_namae, false},
+    {"<N>", "<N>", &ControlQuoteParityOptions::check_angle_n_token, false},
+}};
 
 struct ControlTokenProfile {
-    std::array<std::size_t, kFixedControlTokenCount> counts{};
+    std::array<std::size_t, kFixedControlTokens.size()> counts{};
     std::vector<std::string_view> dollar_str_vars;
     std::size_t unescaped_double_quotes = 0U;
-
-    [[nodiscard]] std::size_t at(FixedControlToken tok) const noexcept {
-        return counts[static_cast<std::size_t>(tok)];
-    }
-
-    void increment(FixedControlToken tok) noexcept {
-        ++counts[static_cast<std::size_t>(tok)];
-    }
 };
 
-struct LeakedScanHit {
-    bool leaked = false;
-    bool malformed_utf8 = false;
-    char32_t codepoint = 0;
-};
+struct MalformedUtf8Hit {};
+using LeakedScanOutcome =
+    std::variant<std::monostate, MalformedUtf8Hit, char32_t>;
 
 }  // namespace
 
-[[nodiscard]] static constexpr bool is_ascii_alpha(char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-}
-
-[[nodiscard]] static constexpr bool is_ascii_digit(char ch) noexcept {
-    return ch >= '0' && ch <= '9';
-}
-
-[[nodiscard]] static constexpr bool is_ascii_alnum(char ch) noexcept {
-    return is_ascii_alpha(ch) || is_ascii_digit(ch);
-}
-
-[[nodiscard]] static constexpr bool is_ascii_upper(char ch) noexcept {
-    return ch >= 'A' && ch <= 'Z';
-}
-
-[[nodiscard]] static constexpr bool is_ascii_lower(char ch) noexcept {
-    return ch >= 'a' && ch <= 'z';
-}
-
+using detail::is_ascii_alnum;
+using detail::is_ascii_alpha;
+using detail::is_ascii_digit;
+using detail::is_ascii_lower;
+using detail::is_ascii_upper;
 using detail::kUtf8DfaAccept;
 using detail::kUtf8DfaReject;
 using detail::utf8_dfa_step;
 
+[[nodiscard]] static constexpr bool has_outer_envelope(
+    std::string_view text,
+    std::string_view open,
+    std::string_view close) noexcept {
+    return text.size() >= open.size() + close.size() &&
+           text.starts_with(open) && text.ends_with(close);
+}
+
 [[nodiscard]] static constexpr bool is_disallowed_japanese_codepoint(
     char32_t cp,
     bool reject_fullwidth_ascii) noexcept {
-    if ((cp >= kCjkSymbolsFirst && cp <= kCjkSymbolsLast) ||
-        (cp >= kHiraganaFirst && cp <= kHiraganaLast) ||
-        (cp >= kKatakanaFirst && cp <= kKatakanaLast) ||
-        (cp >= kKatakanaPhoneticExtFirst && cp <= kKatakanaPhoneticExtLast) ||
-        (cp >= kCjkExtAFirst && cp <= kCjkExtALast) ||
-        (cp >= kCjkUnifiedFirst && cp <= kCjkUnifiedLast) ||
-        (cp >= kCjkCompatIdeographsFirst && cp <= kCjkCompatIdeographsLast) ||
-        (cp >= kHalfwidthKatakanaFirst && cp <= kHalfwidthKatakanaLast) ||
-        (cp >= kCjkExtBFirst && cp <= kCjkExtFLast)) {
-        return true;
+    if (cp < kCjkSymbolsFirst) {
+        return false;
     }
-    return reject_fullwidth_ascii &&
-           (cp >= kFullwidthAsciiFirst && cp <= kFullwidthAsciiLast);
+    const char32_t ff_first =
+        reject_fullwidth_ascii ? kFullwidthAsciiFirst : kHalfwidthKatakanaFirst;
+    return (cp <= kKatakanaLast) ||
+           (cp >= kKatakanaPhoneticExtFirst &&
+            cp <= kKatakanaPhoneticExtLast) ||
+           (cp >= kCjkExtAFirst && cp <= kCjkExtALast) ||
+           (cp >= kCjkUnifiedFirst && cp <= kCjkUnifiedLast) ||
+           (cp >= kCjkCompatIdeographsFirst &&
+            cp <= kCjkCompatIdeographsLast) ||
+           (cp >= ff_first && cp <= kHalfwidthKatakanaLast) ||
+           (cp >= kCjkExtBFirst && cp <= kCjkExtFLast);
 }
 
 [[nodiscard]] static std::string_view trim_ascii_and_u3000(
@@ -263,7 +236,7 @@ using detail::utf8_dfa_step;
     return std::string(buf);
 }
 
-[[nodiscard]] static LeakedScanHit scan_leaked_japanese_detail(
+[[nodiscard]] static LeakedScanOutcome scan_leaked_japanese_detail(
     std::string_view en,
     const LeakedJapaneseOptions& opts) noexcept {
     std::string_view view = en;
@@ -274,18 +247,14 @@ using detail::utf8_dfa_step;
     }
     if (opts.allow_outer_corner_quotes) {
         const std::string_view trimmed = detail::trim_ascii_view(view);
-        if (trimmed.size() >=
-                kCornerQuoteSingleOpen.size() + kCornerQuoteSingleClose.size() &&
-            trimmed.starts_with(kCornerQuoteSingleOpen) &&
-            trimmed.ends_with(kCornerQuoteSingleClose)) {
+        if (has_outer_envelope(trimmed, kCornerQuoteSingleOpen,
+                               kCornerQuoteSingleClose)) {
             view = trimmed.substr(
                 kCornerQuoteSingleOpen.size(),
                 trimmed.size() - kCornerQuoteSingleOpen.size() -
                     kCornerQuoteSingleClose.size());
-        } else if (trimmed.size() >= kCornerQuoteDoubleOpen.size() +
-                                         kCornerQuoteDoubleClose.size() &&
-                   trimmed.starts_with(kCornerQuoteDoubleOpen) &&
-                   trimmed.ends_with(kCornerQuoteDoubleClose)) {
+        } else if (has_outer_envelope(trimmed, kCornerQuoteDoubleOpen,
+                                      kCornerQuoteDoubleClose)) {
             view = trimmed.substr(
                 kCornerQuoteDoubleOpen.size(),
                 trimmed.size() - kCornerQuoteDoubleOpen.size() -
@@ -312,21 +281,21 @@ using detail::utf8_dfa_step;
         const std::uint32_t next_state = utf8_dfa_step(state, cp, byte);
         if (next_state == kUtf8DfaReject) {
             if (opts.reject_malformed_utf8) {
-                return LeakedScanHit{true, true, 0};
+                return MalformedUtf8Hit{};
             }
             state = kUtf8DfaAccept;
             continue;
         }
         if (next_state == kUtf8DfaAccept &&
             is_disallowed_japanese_codepoint(cp, opts.reject_fullwidth_ascii)) {
-            return LeakedScanHit{true, false, cp};
+            return cp;
         }
     }
 
     if (state != kUtf8DfaAccept && opts.reject_malformed_utf8) {
-        return LeakedScanHit{true, true, 0};
+        return MalformedUtf8Hit{};
     }
-    return LeakedScanHit{};
+    return std::monostate{};
 }
 
 [[nodiscard]] static bool is_preceded_by_inline_linebreak_token(
@@ -389,37 +358,43 @@ using detail::utf8_dfa_step;
 
 [[nodiscard]] static bool contains_person_name_or_plural_ci(
     std::string_view haystack,
-    std::string_view canon) {
-    if (contains_whole_word_ascii_ci(haystack, canon)) {
-        return true;
-    }
-    if (canon.empty() || !is_ascii_alpha(canon.back())) {
+    std::string_view canon) noexcept {
+    if (canon.empty() || haystack.size() < canon.size()) {
         return false;
     }
-    std::string plural(canon);
-    plural.push_back('s');
-    if (contains_whole_word_ascii_ci(haystack, plural)) {
-        return true;
-    }
-    plural.assign(canon);
-    plural += "es";
-    if (contains_whole_word_ascii_ci(haystack, plural)) {
-        return true;
-    }
-
-    // Elongated vocalized shouts (`Taichiii`, `Mikiii`).
-    std::size_t i = 0U;
-    while (i < haystack.size()) {
-        if (!is_ascii_alnum(haystack[i])) {
-            ++i;
+    const bool check_left = is_ascii_alnum(canon.front());
+    const bool check_right = is_ascii_alnum(canon.back());
+    const std::size_t limit = haystack.size() - canon.size();
+    for (std::size_t pos = 0U; pos <= limit; ++pos) {
+        if (!detail::equals_ascii_ci(haystack.substr(pos, canon.size()),
+                                     canon)) {
             continue;
         }
-        const std::size_t start = i;
-        while (i < haystack.size() && is_ascii_alnum(haystack[i])) {
-            ++i;
+        if (check_left && pos > 0U && is_ascii_alnum(haystack[pos - 1U]) &&
+            !is_preceded_by_inline_linebreak_token(haystack, pos)) {
+            continue;
         }
-        if (equals_or_elongates_tail_ci(haystack.substr(start, i - start),
-                                        canon)) {
+        if (!check_right) {
+            return true;
+        }
+        std::size_t end = pos + canon.size();
+        while (end < haystack.size() && is_ascii_alnum(haystack[end])) {
+            ++end;
+        }
+        const std::string_view suffix =
+            haystack.substr(pos + canon.size(), end - (pos + canon.size()));
+        if (suffix.empty()) {
+            return true;
+        }
+        if (!is_ascii_alpha(canon.back())) {
+            continue;
+        }
+        const char expected = detail::to_lower_ascii_char(canon.back());
+        if (detail::equals_ascii_ci(suffix, "s") ||
+            detail::equals_ascii_ci(suffix, "es") ||
+            std::ranges::all_of(suffix, [expected](char ch) noexcept {
+                return detail::to_lower_ascii_char(ch) == expected;
+            })) {
             return true;
         }
     }
@@ -533,7 +508,7 @@ template <std::size_t N>
 
 [[nodiscard]] static bool is_rule_jp_present_outside_negative_guards(
     std::string_view jp,
-    const GlossaryGuardRule& rule) {
+    const GlossaryGuardRule& rule) noexcept {
     if (rule.jp.empty() || jp.find(rule.jp) == std::string_view::npos) {
         return false;
     }
@@ -542,43 +517,38 @@ template <std::size_t N>
     }
 
     for (const std::string_view neg : rule.negative_jp_guards) {
-        if (neg.empty()) {
-            continue;
-        }
         // Disjoint co-occurring guard (e.g. `遠矢` suppresses `Toya` ban when
         // `十夜` also appears in `jp`).
-        if (neg.find(rule.jp) == std::string_view::npos &&
+        if (!neg.empty() && neg.find(rule.jp) == std::string_view::npos &&
             jp.find(neg) != std::string_view::npos) {
             return false;
         }
     }
 
-    std::vector<unsigned char> masked(jp.size(), 0U);
-    for (const std::string_view neg : rule.negative_jp_guards) {
-        if (neg.empty() || neg.find(rule.jp) == std::string_view::npos) {
-            continue;
-        }
-        std::size_t pos = 0U;
-        while ((pos = jp.find(neg, pos)) != std::string_view::npos) {
-            std::fill_n(masked.begin() + static_cast<std::ptrdiff_t>(pos),
-                        neg.size(), static_cast<unsigned char>(1U));
-            pos += 1U;
-        }
-    }
-
-    std::size_t hit = 0U;
-    while ((hit = jp.find(rule.jp, hit)) != std::string_view::npos) {
-        bool all_covered = true;
+    for (std::size_t hit = 0U;
+         (hit = jp.find(rule.jp, hit)) != std::string_view::npos;
+         ++hit) {
         for (std::size_t k = 0U; k < rule.jp.size(); ++k) {
-            if (masked[hit + k] == 0U) {
-                all_covered = false;
-                break;
+            const std::size_t b = hit + k;
+            const bool covered = std::ranges::any_of(
+                rule.negative_jp_guards,
+                [jp, b, rule_jp = rule.jp](std::string_view neg) noexcept {
+                    if (neg.empty() ||
+                        neg.find(rule_jp) == std::string_view::npos) {
+                        return false;
+                    }
+                    const std::size_t lo =
+                        (b + 1U > neg.size()) ? (b + 1U - neg.size()) : 0U;
+                    const std::size_t hi =
+                        (jp.size() - b > neg.size()) ? (b + neg.size())
+                                                     : jp.size();
+                    return jp.substr(lo, hi - lo).find(neg) !=
+                           std::string_view::npos;
+                });
+            if (!covered) {
+                return true;
             }
         }
-        if (!all_covered) {
-            return true;
-        }
-        hit += 1U;
     }
     return false;
 }
@@ -680,7 +650,6 @@ static void collect_alpha_words(std::string_view phrase,
             }
         }
         if (is_token_in_fixed_table_ci(word, kStandardEnglishCapitalizedWords) ||
-            is_token_in_list_ci(word, known_words) ||
             std::ranges::any_of(known_words, [word](std::string_view kw) noexcept {
                 return equals_or_elongates_tail_ci(word, kw);
             }) ||
@@ -695,8 +664,8 @@ static void collect_alpha_words(std::string_view phrase,
     return {};
 }
 
-// Single-pass Mealy control-token & unescaped-quote scanner (`J_bypass == 0`
-// on quote escape tracking).
+// Single-pass Mealy control-token & unescaped-quote scanner driven by the
+// declarative `kFixedControlTokens` catalog (`J_bypass == 0` on quote escapes).
 [[nodiscard]] static ControlTokenProfile scan_control_profile(
     std::string_view text) {
     ControlTokenProfile profile;
@@ -705,112 +674,36 @@ static void collect_alpha_words(std::string_view phrase,
     for (std::size_t i = 0U; i < text.size(); ++i) {
         const char ch = text[i];
         const bool escaped_before = escaped;
-        if (ch == '\\') {
-            escaped = !escaped;
-        } else {
-            if (ch == '"' && !escaped) {
-                ++profile.unescaped_double_quotes;
-            }
-            escaped = false;
+        escaped = (ch == '\\') && !escaped_before;
+        if (ch == '"' && !escaped_before) {
+            ++profile.unescaped_double_quotes;
         }
 
         const std::string_view tail = text.substr(i);
-        switch (ch) {
-        case '%':
-            if (tail.size() >= kTwoCharControlTokenLength) {
-                if (tail[1U] == 'N') {
-                    profile.increment(FixedControlToken::PercentN);
-                } else if (tail[1U] == 's') {
-                    profile.increment(FixedControlToken::PercentS);
-                } else if (tail[1U] == 'd') {
-                    profile.increment(FixedControlToken::PercentD);
-                }
+        for (std::size_t tok_idx = 0U; tok_idx < kFixedControlTokens.size();
+             ++tok_idx) {
+            const FixedControlTokenSpec& spec = kFixedControlTokens[tok_idx];
+            if (ch == spec.pattern.front() &&
+                (!spec.require_unescaped_backslash || !escaped_before) &&
+                tail.starts_with(spec.pattern)) {
+                ++profile.counts[tok_idx];
+                break;
             }
-            break;
-        case '$':
-            if (tail.starts_with("$&")) {
-                profile.increment(FixedControlToken::DollarAmp);
-            } else if (tail.starts_with("$str") &&
-                       tail.size() > kFourCharControlTokenLength &&
-                       is_ascii_digit(tail[kFourCharControlTokenLength])) {
-                std::size_t len = kFourCharControlTokenLength;
-                while (len < tail.size() && is_ascii_digit(tail[len])) {
-                    ++len;
-                }
-                profile.dollar_str_vars.push_back(tail.substr(0U, len));
+        }
+
+        if (ch == '$' && tail.starts_with("$str") &&
+            tail.size() > kFourCharControlTokenLength &&
+            is_ascii_digit(tail[kFourCharControlTokenLength])) {
+            std::size_t len = kFourCharControlTokenLength;
+            while (len < tail.size() && is_ascii_digit(tail[len])) {
+                ++len;
             }
-            break;
-        case '[':
-            if (tail.starts_with("[r]")) {
-                profile.increment(FixedControlToken::TagR);
-            } else if (tail.starts_with("[p]")) {
-                profile.increment(FixedControlToken::TagP);
-            } else if (tail.starts_with("[l]")) {
-                profile.increment(FixedControlToken::TagL);
-            } else if (tail.starts_with("[np]")) {
-                profile.increment(FixedControlToken::TagNp);
-            }
-            break;
-        case '\n':
-            profile.increment(FixedControlToken::LineFeed);
-            break;
-        case '\\':
-            if (!escaped_before && tail.size() >= kTwoCharControlTokenLength) {
-                if (tail[1U] == 'n') {
-                    profile.increment(FixedControlToken::EscapedN);
-                } else if (tail[1U] == '@') {
-                    profile.increment(FixedControlToken::BackslashAt);
-                }
-            }
-            break;
-        case '<':
-            if (tail.starts_with("<N>")) {
-                profile.increment(FixedControlToken::AngleN);
-            }
-            break;
-        default:
-            if (tail.starts_with(kSiglusNamaeA)) {
-                profile.increment(FixedControlToken::SiglusNamaeA);
-            } else if (tail.starts_with(kSiglusNamaeB)) {
-                profile.increment(FixedControlToken::SiglusNamaeB);
-            }
-            break;
+            profile.dollar_str_vars.push_back(tail.substr(0U, len));
         }
     }
 
     std::ranges::sort(profile.dollar_str_vars);
     return profile;
-}
-
-[[nodiscard]] static bool is_token_check_enabled(
-    FixedControlToken tok,
-    const ControlQuoteParityOptions& opts) noexcept {
-    switch (tok) {
-    case FixedControlToken::PercentN:
-    case FixedControlToken::PercentS:
-    case FixedControlToken::PercentD:
-        return opts.check_percent_tokens;
-    case FixedControlToken::DollarAmp:
-        return opts.check_dollar_tokens;
-    case FixedControlToken::TagR:
-    case FixedControlToken::TagP:
-    case FixedControlToken::TagL:
-    case FixedControlToken::TagNp:
-        return opts.check_bracket_tags;
-    case FixedControlToken::LineFeed:
-    case FixedControlToken::EscapedN:
-        return opts.check_newline_parity;
-    case FixedControlToken::BackslashAt:
-        return opts.check_backslash_at;
-    case FixedControlToken::SiglusNamaeA:
-    case FixedControlToken::SiglusNamaeB:
-        return opts.check_siglus_namae;
-    case FixedControlToken::AngleN:
-        return opts.check_angle_n_token;
-    case FixedControlToken::Count:
-        break;
-    }
-    return false;
 }
 
 std::string_view reject_reason_name(PreCacheRejectReason reason) noexcept {
@@ -861,8 +754,10 @@ PreCacheVerdict check_romaji_or_note_leak(
                 std::string(note_hit) + "'");
     }
 
-    const bool metalinguistic_romaji =
-        jp.find(kMetalinguisticRomajiJp) != std::string_view::npos;
+    if (jp.find(kMetalinguisticRomajiJp) != std::string_view::npos) {
+        return PreCacheVerdict::accept();
+    }
+
     const bool jp_has_mineral_kou =
         jp.find(kMineralKouKanji) != std::string_view::npos;
     const bool jp_has_ore_pronoun =
@@ -881,8 +776,7 @@ PreCacheVerdict check_romaji_or_note_leak(
             ++i;
         }
 
-        // Check hyphenated kinship/honorific compounds (`onii-chan`, `ojou-sama`)
-        // as a single unit before falling back to single-word evaluation.
+        std::string_view token = en.substr(start, i - start);
         if (i + 1U < en.size() && en[i] == '-' && is_ascii_alnum(en[i + 1U])) {
             std::size_t compound_end = i + 1U;
             while (compound_end < en.size() &&
@@ -891,65 +785,59 @@ PreCacheVerdict check_romaji_or_note_leak(
             }
             const std::string_view compound =
                 en.substr(start, compound_end - start);
-            if (is_token_in_fixed_table_ci(compound, kHyphenatedKinshipRomaji)) {
-                if (!metalinguistic_romaji &&
-                    !is_kinship_in_list_ci(compound, allowed_romaji_tokens) &&
-                    !contains_whole_word_ascii_ci(jp, compound)) {
-                    return PreCacheVerdict::reject(
-                        PreCacheRejectReason::RomajiKinshipOrInterjection,
-                        "unwhitelisted romaji kinship/honorific leaked: '" +
-                            std::string(compound) + "'");
-                }
+            if (is_token_in_fixed_table_ci(compound,
+                                           kBannedKinshipAndInterjections)) {
+                token = compound;
                 i = compound_end;
-                continue;
             }
         }
 
-        const std::string_view word = en.substr(start, i - start);
-
-        if (is_token_in_fixed_table_ci(word, kUnconditionalRomajiPronouns)) {
-            if (!metalinguistic_romaji &&
-                !is_token_in_list_ci(word, allowed_romaji_tokens) &&
-                !contains_whole_word_ascii_ci(jp, word)) {
+        if (is_token_in_fixed_table_ci(token, kUnconditionalRomajiPronouns)) {
+            if (!is_token_in_list_ci(token, allowed_romaji_tokens) &&
+                !contains_whole_word_ascii_ci(jp, token)) {
                 return PreCacheVerdict::reject(
                     PreCacheRejectReason::RomajiPronoun,
                     "untranslated romaji pronoun leaked: '" +
-                        std::string(word) + "'");
+                        std::string(token) + "'");
             }
             continue;
         }
 
-        if (detail::equals_ascii_ci(word, "ore") && !metalinguistic_romaji &&
-            !jp_has_mineral_kou &&
-            !is_token_in_list_ci(word, allowed_romaji_tokens) &&
-            !contains_whole_word_ascii_ci(jp, word)) {
-            const bool is_possessive_ores =
-                (i + kPossessiveSuffixLength <= en.size()) &&
-                en[i] == '\'' &&
-                detail::to_lower_ascii_char(en[i + 1U]) == 's' &&
-                (i + kPossessiveSuffixLength == en.size() ||
-                 !is_ascii_alnum(en[i + kPossessiveSuffixLength]));
-            const bool is_mid_sentence_cap_ore =
-                word == "Ore" && !is_sentence_opening_position(en, start);
+        if (detail::equals_ascii_ci(token, "ore")) {
+            if (!jp_has_mineral_kou &&
+                !is_token_in_list_ci(token, allowed_romaji_tokens) &&
+                !contains_whole_word_ascii_ci(jp, token)) {
+                const bool is_possessive_ores =
+                    (i + kPossessiveSuffixLength <= en.size()) &&
+                    en[i] == '\'' &&
+                    detail::to_lower_ascii_char(en[i + 1U]) == 's' &&
+                    (i + kPossessiveSuffixLength == en.size() ||
+                     !is_ascii_alnum(en[i + kPossessiveSuffixLength]));
+                const bool is_mid_sentence_cap_ore =
+                    token == "Ore" &&
+                    !is_sentence_opening_position(en, start);
 
-            if (jp_has_ore_pronoun || is_possessive_ores ||
-                is_mid_sentence_cap_ore) {
-                return PreCacheVerdict::reject(
-                    PreCacheRejectReason::RomajiOreHomograph,
-                    "romaji first-person pronoun 'ore' leaked without '鉱' mineral context");
+                if (jp_has_ore_pronoun || is_possessive_ores ||
+                    is_mid_sentence_cap_ore) {
+                    return PreCacheVerdict::reject(
+                        PreCacheRejectReason::RomajiOreHomograph,
+                        "romaji first-person pronoun 'ore' leaked without '鉱' mineral context");
+                }
             }
             continue;
         }
 
-        if (is_token_in_fixed_table_ci(word, kSingleWordKinshipAndInterjections)) {
-            if (!metalinguistic_romaji &&
-                !is_kinship_in_list_ci(word, allowed_romaji_tokens) &&
-                !contains_whole_word_ascii_ci(jp, word)) {
-                return PreCacheVerdict::reject(
-                    PreCacheRejectReason::RomajiKinshipOrInterjection,
-                    "unwhitelisted romaji kinship/interjection leaked: '" +
-                        std::string(word) + "'");
-            }
+        if (std::ranges::any_of(
+                kBannedKinshipAndInterjections,
+                [token](std::string_view item) noexcept {
+                    return equals_romaji_ci_hyphen_agnostic(token, item);
+                }) &&
+            !is_kinship_in_list_ci(token, allowed_romaji_tokens) &&
+            !contains_whole_word_ascii_ci(jp, token)) {
+            return PreCacheVerdict::reject(
+                PreCacheRejectReason::RomajiKinshipOrInterjection,
+                "unwhitelisted romaji kinship/interjection leaked: '" +
+                    std::string(token) + "'");
         }
     }
 
@@ -967,7 +855,8 @@ bool has_leaked_japanese(std::string_view en,
 
 bool has_leaked_japanese(std::string_view en,
                          const LeakedJapaneseOptions& opts) noexcept {
-    return scan_leaked_japanese_detail(en, opts).leaked;
+    return !std::holds_alternative<std::monostate>(
+        scan_leaked_japanese_detail(en, opts));
 }
 
 PreCacheVerdict check_glossary_drift(
@@ -989,22 +878,7 @@ PreCacheVerdict check_glossary_drift(
         return PreCacheVerdict::accept();
     }
 
-    bool known_words_built = false;
-    std::vector<std::string_view> known_words;
-    auto ensure_known_words = [&]() {
-        if (known_words_built) {
-            return;
-        }
-        known_words_built = true;
-        for (std::size_t idx = 0U; idx < rule_count; ++idx) {
-            for (const std::string_view canon : rules[idx].canonical_en) {
-                collect_alpha_words(canon, known_words);
-            }
-        }
-        for (const std::string_view extra : extra_known_proper_nouns) {
-            collect_alpha_words(extra, known_words);
-        }
-    };
+    bool unknown_alias_checked = false;
 
     for (std::size_t idx = 0U; idx < rule_count; ++idx) {
         const GlossaryGuardRule& rule = rules[idx];
@@ -1046,15 +920,26 @@ PreCacheVerdict check_glossary_drift(
             continue;
         }
 
-        ensure_known_words();
-        const std::string_view unknown_alias =
-            find_unknown_non_clause_proper_noun(en, known_words);
-        if (!unknown_alias.empty()) {
-            return PreCacheVerdict::reject(
-                PreCacheRejectReason::GlossaryUnknownAlias,
-                "unknown proper-noun alias '" + std::string(unknown_alias) +
-                    "' appeared when canonical name for '" +
-                    std::string(rule.jp) + "' was absent");
+        if (!unknown_alias_checked) {
+            unknown_alias_checked = true;
+            std::vector<std::string_view> known_words;
+            for (std::size_t r_idx = 0U; r_idx < rule_count; ++r_idx) {
+                for (const std::string_view canon : rules[r_idx].canonical_en) {
+                    collect_alpha_words(canon, known_words);
+                }
+            }
+            for (const std::string_view extra : extra_known_proper_nouns) {
+                collect_alpha_words(extra, known_words);
+            }
+            const std::string_view unknown_alias =
+                find_unknown_non_clause_proper_noun(en, known_words);
+            if (!unknown_alias.empty()) {
+                return PreCacheVerdict::reject(
+                    PreCacheRejectReason::GlossaryUnknownAlias,
+                    "unknown proper-noun alias '" + std::string(unknown_alias) +
+                        "' appeared when canonical name for '" +
+                        std::string(rule.jp) + "' was absent");
+            }
         }
     }
 
@@ -1068,19 +953,18 @@ PreCacheVerdict check_control_and_quote_parity(
     const ControlTokenProfile jp_prof = scan_control_profile(jp);
     const ControlTokenProfile en_prof = scan_control_profile(en);
 
-    for (std::size_t idx = 0U; idx < kFixedControlTokenCount; ++idx) {
-        const auto tok = static_cast<FixedControlToken>(idx);
-        if (!is_token_check_enabled(tok, opts)) {
+    for (std::size_t idx = 0U; idx < kFixedControlTokens.size(); ++idx) {
+        const FixedControlTokenSpec& spec = kFixedControlTokens[idx];
+        if (!(opts.*(spec.enabled_option))) {
             continue;
         }
         if (jp_prof.counts[idx] != en_prof.counts[idx]) {
             return PreCacheVerdict::reject(
                 PreCacheRejectReason::ControlTokenMismatch,
-                "inline control token '" +
-                    std::string(kFixedControlTokenLabels[idx]) +
+                "inline control token '" + std::string(spec.label) +
                     "' count mismatch (jp=" +
-                    std::to_string(jp_prof.counts[idx]) +
-                    ", en=" + std::to_string(en_prof.counts[idx]) + ")");
+                    std::to_string(jp_prof.counts[idx]) + ", en=" +
+                    std::to_string(en_prof.counts[idx]) + ")");
         }
     }
 
@@ -1103,52 +987,29 @@ PreCacheVerdict check_control_and_quote_parity(
         const std::string_view jp_trim = trim_ascii_and_u3000(jp);
         const std::string_view en_trim = trim_ascii_and_u3000(en);
 
-        const bool jp_single_corner =
-            jp_trim.size() >=
-                kCornerQuoteSingleOpen.size() + kCornerQuoteSingleClose.size() &&
-            jp_trim.starts_with(kCornerQuoteSingleOpen) &&
-            jp_trim.ends_with(kCornerQuoteSingleClose);
-        const bool jp_double_corner =
-            jp_trim.size() >=
-                kCornerQuoteDoubleOpen.size() + kCornerQuoteDoubleClose.size() &&
-            jp_trim.starts_with(kCornerQuoteDoubleOpen) &&
-            jp_trim.ends_with(kCornerQuoteDoubleClose);
-
-        if (jp_single_corner) {
-            const bool en_double_quoted =
-                en_trim.size() >= kMinQuotedEnvelopeLength &&
-                en_trim.front() == '"' && en_trim.back() == '"';
-            const bool en_corner_kept =
-                opts.allow_outer_corner_quotes &&
-                en_trim.size() >= kCornerQuoteSingleOpen.size() +
-                                      kCornerQuoteSingleClose.size() &&
-                en_trim.starts_with(kCornerQuoteSingleOpen) &&
-                en_trim.ends_with(kCornerQuoteSingleClose);
-            if (!en_double_quoted && !en_corner_kept) {
+        if (has_outer_envelope(jp_trim, kCornerQuoteSingleOpen,
+                               kCornerQuoteSingleClose)) {
+            const bool valid_envelope =
+                has_outer_envelope(en_trim, "\"", "\"") ||
+                (opts.allow_outer_corner_quotes &&
+                 has_outer_envelope(en_trim, kCornerQuoteSingleOpen,
+                                    kCornerQuoteSingleClose));
+            if (!valid_envelope) {
                 return PreCacheVerdict::reject(
                     PreCacheRejectReason::OuterQuoteEnvelopeMismatch,
                     "jp wrapped in '「...」' requires outer '\"...\"' envelope in en");
             }
-        }
-
-        if (jp_double_corner) {
-            const bool en_double_quoted =
-                en_trim.size() >= kMinQuotedEnvelopeLength &&
-                en_trim.front() == '"' && en_trim.back() == '"';
-            const bool en_single_quoted =
-                en_trim.size() >= kMinQuotedEnvelopeLength &&
-                en_trim.front() == '\'' && en_trim.back() == '\'';
-            const bool en_corner_kept =
-                opts.allow_outer_corner_quotes &&
-                ((en_trim.size() >= kCornerQuoteDoubleOpen.size() +
-                                        kCornerQuoteDoubleClose.size() &&
-                  en_trim.starts_with(kCornerQuoteDoubleOpen) &&
-                  en_trim.ends_with(kCornerQuoteDoubleClose)) ||
-                 (en_trim.size() >= kCornerQuoteSingleOpen.size() +
-                                        kCornerQuoteSingleClose.size() &&
-                  en_trim.starts_with(kCornerQuoteSingleOpen) &&
-                  en_trim.ends_with(kCornerQuoteSingleClose)));
-            if (!en_double_quoted && !en_single_quoted && !en_corner_kept) {
+        } else if (has_outer_envelope(jp_trim, kCornerQuoteDoubleOpen,
+                                      kCornerQuoteDoubleClose)) {
+            const bool valid_envelope =
+                has_outer_envelope(en_trim, "\"", "\"") ||
+                has_outer_envelope(en_trim, "'", "'") ||
+                (opts.allow_outer_corner_quotes &&
+                 (has_outer_envelope(en_trim, kCornerQuoteDoubleOpen,
+                                     kCornerQuoteDoubleClose) ||
+                  has_outer_envelope(en_trim, kCornerQuoteSingleOpen,
+                                     kCornerQuoteSingleClose)));
+            if (!valid_envelope) {
                 return PreCacheVerdict::reject(
                     PreCacheRejectReason::OuterQuoteEnvelopeMismatch,
                     "jp wrapped in '『...』' requires outer '\"...\"' or \"'...'\" envelope in en");
@@ -1176,7 +1037,7 @@ PreCacheVerdict check_pre_cache_line(std::string_view jp,
             "empty or whitespace-only translation for non-empty source line");
     }
 
-    if ((en == jp || en_trim == jp_trim) &&
+    if (en_trim == jp_trim &&
         has_leaked_japanese(jp, /*allow_outer_corner_quotes=*/false,
                             /*reject_fullwidth_ascii=*/true)) {
         return PreCacheVerdict::reject(
@@ -1197,15 +1058,18 @@ PreCacheVerdict check_pre_cache_line(std::string_view jp,
          jp.find(kSiglusNamaeB) != std::string_view::npos);
     leaked_opts.reject_malformed_utf8 = true;
 
-    const LeakedScanHit leaked = scan_leaked_japanese_detail(en, leaked_opts);
-    if (leaked.leaked) {
+    const LeakedScanOutcome leaked =
+        scan_leaked_japanese_detail(en, leaked_opts);
+    if (std::holds_alternative<MalformedUtf8Hit>(leaked)) {
         return PreCacheVerdict::reject(
             PreCacheRejectReason::LeakedJapanese,
-            leaked.malformed_utf8
-                ? std::string("malformed UTF-8 byte sequence in translated text")
-                : ("leaked Japanese/CJK codepoint " +
-                   format_codepoint_hex(leaked.codepoint) +
-                   " in translated text"));
+            "malformed UTF-8 byte sequence in translated text");
+    }
+    if (const auto* leaked_cp = std::get_if<char32_t>(&leaked)) {
+        return PreCacheVerdict::reject(
+            PreCacheRejectReason::LeakedJapanese,
+            "leaked Japanese/CJK codepoint " +
+                format_codepoint_hex(*leaked_cp) + " in translated text");
     }
 
     PreCacheVerdict romaji_verdict =

@@ -22,9 +22,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <fstream>
-#include <sstream>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -77,7 +76,6 @@ namespace {
 // LZSS decompressor hook (in-place buffer patcher)
 constexpr DWORD  LZSS_RVA       = 0x45910;
 constexpr int    STOLEN_LEN     = 6;
-constexpr BYTE   EXPECTED[STOLEN_LEN] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x0C };
 
 constexpr DWORD  SN_BIN_DECOMPRESSED_SIZE = 5702000;
 
@@ -117,8 +115,9 @@ int g_jpTooLong         = 0;
 // (the imm32 of the A1 opcode at offset +474), handling ASLR relocation.
 
 constexpr DWORD  TEXT_RVA       = 0x2A7A0;
-constexpr int    TEXT_STLEN     = 6;
-constexpr BYTE   TEXT_EXPECTED[TEXT_STLEN] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24 };
+constexpr BYTE   TEXT_EXPECTED[6] = { 0x55, 0x8B, 0xEC, 0x83, 0xEC, 0x24 };
+constexpr int    TEXT_PRE_OFF   = 474;   // A1 78 2B D9 06  MOV EAX,[0x06D92B78]
+constexpr int    TEXT_POST_OFF  = 493;   // A3 78 2B D9 06  MOV [0x06D92B78],EAX
 
 // FUN_0083bcc0 — fullscreen/centered narration renderer (13 calls per session).
 // Same engine global [0x06D92B78], different prologue and different render-loop offsets.
@@ -144,7 +143,6 @@ constexpr DWORD CHOICE_FN_RVAS[] = { 0x260A0, 0x26500, 0x26AC0 };
 constexpr int   CHOICE_FN_COUNT  = 3;
 constexpr int   CHOICE_HOOK_OFF  = 3;
 constexpr int   CHOICE_STOLEN_LEN = 5;
-constexpr BYTE  CHOICE_STOLEN[CHOICE_STOLEN_LEN] = { 0xA1, 0x78, 0x2B, 0xD9, 0x06 };
 
 // FUN_0089a0e0 — centering helper; called right after FUN_0081d8c0 in the narration
 // renderer to compute the starting X for the first line.  At that call site it takes
@@ -265,25 +263,27 @@ bool LoadTranslations() {
 // wrap (at ~65 chars) never fires mid-word.
 static constexpr int WRAP_COLS = 72;
 
-static void WordWrap(const char* src, char* dst, std::size_t dst_size) {
+static void WordWrap(std::string_view src, char* dst, std::size_t dst_size) {
     std::size_t out = 0;
     int col = 0;
-    const char* p = src;
-    while (*p && out + 2 < dst_size) {
-        if (*p == ' ') {
-            const char* q = p + 1;
+    for (std::size_t i = 0; i < src.size() && out + 2 < dst_size; ++i) {
+        if (src[i] == ' ') {
             int wlen = 0;
-            while (*q && *q != ' ') { q++; wlen++; }
+            for (std::size_t q = i + 1; q < src.size() && src[q] != ' '; ++q) {
+                ++wlen;
+            }
             if (col + 1 + wlen > WRAP_COLS) {
-                dst[out++] = '%'; dst[out++] = 'N';  // engine newline
+                dst[out++] = '%';
+                dst[out++] = 'N';  // engine newline
                 col = 0;
             } else {
-                dst[out++] = ' '; col++;
+                dst[out++] = ' ';
+                ++col;
             }
-            p++;
             continue;
         }
-        dst[out++] = *p++; col++;
+        dst[out++] = src[i];
+        ++col;
     }
     dst[out] = '\0';
 }
@@ -349,11 +349,10 @@ static void DoTextSubstitution() {
     }
     const std::string& en = *enPtr;
     g_textJpNullPtr = jp_ptr + jp_len + 1;  // one past JP null terminator
-    char enBuf[4096];
-    std::size_t copy_len = en.size() < sizeof(enBuf) - 1 ? en.size() : sizeof(enBuf) - 1;
-    memcpy(enBuf, en.data(), copy_len);
-    enBuf[copy_len] = '\0';
-    WordWrap(enBuf, g_textRenderBuf, sizeof(g_textRenderBuf));
+    const std::size_t max_src_len =
+        strnlen(en.data(), std::min(en.size(), sizeof(g_textRenderBuf) - 1));
+    WordWrap(std::string_view(en.data(), max_src_len),
+             g_textRenderBuf, sizeof(g_textRenderBuf));
     *reinterpret_cast<BYTE**>(g_textPtrGlobal) = reinterpret_cast<BYTE*>(g_textRenderBuf);
     g_textSubstituted = true;
     g_textWrapRestorePos = nullptr;
@@ -627,8 +626,6 @@ extern "C" DWORD __cdecl SehReadDword(BYTE* p) {
     __except (EXCEPTION_EXECUTE_HANDLER) { return 0xFFFFFFFFu; }
 }
 
-extern "C" void PatchScriptBuffer(BYTE* outBuf, BYTE* inPtr);  // forward decl
-
 // Post-decompress patcher (called from PostHandler trampoline)
 extern "C" void __cdecl PatchScriptBuffer(BYTE* outBuf, BYTE* inPtr) {
     g_decompressCalls++;
@@ -707,7 +704,6 @@ static inline int ScaleFontH(int h) {
 // CreateFontA
 typedef HFONT (WINAPI* CreateFontA_t)(int,int,int,int,int,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPCSTR);
 static CreateFontA_t g_origCreateFontA = nullptr;
-static BYTE* g_createFontATramp = nullptr;
 static int g_createFontACalls = 0;
 
 static HFONT WINAPI Hook_CreateFontA(int cHeight, int cWidth, int cEscapement, int cOrientation,
@@ -730,7 +726,6 @@ static HFONT WINAPI Hook_CreateFontA(int cHeight, int cWidth, int cEscapement, i
 // CreateFontW
 typedef HFONT (WINAPI* CreateFontW_t)(int,int,int,int,int,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,DWORD,LPCWSTR);
 static CreateFontW_t g_origCreateFontW = nullptr;
-static BYTE* g_createFontWTramp = nullptr;
 static int g_createFontWCalls = 0;
 
 static HFONT WINAPI Hook_CreateFontW(int cHeight, int cWidth, int cEscapement, int cOrientation,
@@ -752,7 +747,6 @@ static HFONT WINAPI Hook_CreateFontW(int cHeight, int cWidth, int cEscapement, i
 // CreateFontIndirectA
 typedef HFONT (WINAPI* CreateFontIndirectA_t)(const LOGFONTA*);
 static CreateFontIndirectA_t g_origCreateFontIndirectA = nullptr;
-static BYTE* g_createFontIndirectATramp = nullptr;
 static int g_createFontIndirectACalls = 0;
 
 static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lf) {
@@ -771,7 +765,6 @@ static HFONT WINAPI Hook_CreateFontIndirectA(const LOGFONTA* lf) {
 // CreateFontIndirectW
 typedef HFONT (WINAPI* CreateFontIndirectW_t)(const LOGFONTW*);
 static CreateFontIndirectW_t g_origCreateFontIndirectW = nullptr;
-static BYTE* g_createFontIndirectWTramp = nullptr;
 static int g_createFontIndirectWCalls = 0;
 
 static HFONT WINAPI Hook_CreateFontIndirectW(const LOGFONTW* lf) {
@@ -787,9 +780,35 @@ static HFONT WINAPI Hook_CreateFontIndirectW(const LOGFONTW* lf) {
     return g_origCreateFontIndirectW(&mod);
 }
 
+static void EmitRel32Branch(BYTE*& cursor, BYTE opcode, const void* target) noexcept {
+    *cursor++ = opcode;
+    *reinterpret_cast<DWORD*>(cursor) =
+        reinterpret_cast<DWORD>(target) - reinterpret_cast<DWORD>(cursor + 4);
+    cursor += 4;
+}
+
+static bool WriteRel32Branch(BYTE* site,
+                             BYTE opcode,
+                             const void* target,
+                             std::size_t patchLen = 5) {
+    DWORD oldProt = 0;
+    if (!VirtualProtect(site, patchLen, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+    site[0] = opcode;
+    *reinterpret_cast<DWORD*>(site + 1) =
+        reinterpret_cast<DWORD>(target) - reinterpret_cast<DWORD>(site + 5);
+    for (std::size_t i = 5; i < patchLen; ++i) {
+        site[i] = 0x90;
+    }
+    DWORD tmp = 0;
+    VirtualProtect(site, patchLen, oldProt, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), site, patchLen);
+    return true;
+}
+
 // Generic inline-detour installer
 // Patches first 5 bytes of `procName` in gdi32.dll with JMP to `hookFn`.
-// Returns trampoline (stolen bytes + JMP back) via *outTramp; nullptr on failure.
 static BYTE* InstallInlineDetour(const char* procName, void* hookFn, const char* tag) {
     HMODULE hGdi32 = GetModuleHandleA("gdi32.dll");
     if (!hGdi32) { Log("%s: gdi32 not loaded", tag); return nullptr; }
@@ -801,44 +820,34 @@ static BYTE* InstallInlineDetour(const char* procName, void* hookFn, const char*
     if (!tramp) { Log("%s: VirtualAlloc failed", tag); return nullptr; }
 
     memcpy(tramp, proc, 5);
-    tramp[5] = 0xE9;
-    *reinterpret_cast<DWORD*>(tramp + 6) = (DWORD)(proc + 5) - (DWORD)(tramp + 10);
-
-    DWORD oldProt;
-    VirtualProtect(proc, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-    proc[0] = 0xE9;
-    *reinterpret_cast<DWORD*>(proc + 1) = (DWORD)hookFn - (DWORD)(proc + 5);
-    VirtualProtect(proc, 5, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), proc, 5);
+    BYTE* trampJump = tramp + 5;
+    EmitRel32Branch(trampJump, 0xE9, proc + 5);
+    if (!WriteRel32Branch(proc, 0xE9, hookFn)) {
+        Log("%s: VirtualProtect failed @ %p gle=%lu", tag, proc, GetLastError());
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        return nullptr;
+    }
 
     Log("%s: %s hooked (proc=%p tramp=%p)", tag, procName, proc, tramp);
     return tramp;
 }
 
 static void InstallCreateFontAHook() {
-    g_createFontATramp = InstallInlineDetour("CreateFontA", (void*)Hook_CreateFontA, "FONT-HOOK");
-    g_origCreateFontA = reinterpret_cast<CreateFontA_t>(g_createFontATramp);
-
-    g_createFontWTramp = InstallInlineDetour("CreateFontW", (void*)Hook_CreateFontW, "FONT-HOOK");
-    g_origCreateFontW = reinterpret_cast<CreateFontW_t>(g_createFontWTramp);
-
-    g_createFontIndirectATramp = InstallInlineDetour("CreateFontIndirectA", (void*)Hook_CreateFontIndirectA, "FONT-HOOK");
-    g_origCreateFontIndirectA = reinterpret_cast<CreateFontIndirectA_t>(g_createFontIndirectATramp);
-
-    g_createFontIndirectWTramp = InstallInlineDetour("CreateFontIndirectW", (void*)Hook_CreateFontIndirectW, "FONT-HOOK");
-    g_origCreateFontIndirectW = reinterpret_cast<CreateFontIndirectW_t>(g_createFontIndirectWTramp);
+    g_origCreateFontA = reinterpret_cast<CreateFontA_t>(
+        InstallInlineDetour("CreateFontA", reinterpret_cast<void*>(&Hook_CreateFontA), "FONT-HOOK"));
+    g_origCreateFontW = reinterpret_cast<CreateFontW_t>(
+        InstallInlineDetour("CreateFontW", reinterpret_cast<void*>(&Hook_CreateFontW), "FONT-HOOK"));
+    g_origCreateFontIndirectA = reinterpret_cast<CreateFontIndirectA_t>(
+        InstallInlineDetour("CreateFontIndirectA", reinterpret_cast<void*>(&Hook_CreateFontIndirectA), "FONT-HOOK"));
+    g_origCreateFontIndirectW = reinterpret_cast<CreateFontIndirectW_t>(
+        InstallInlineDetour("CreateFontIndirectW", reinterpret_cast<void*>(&Hook_CreateFontIndirectW), "FONT-HOOK"));
 }
 
 // GetGlyphOutline diagnostic hooks (logging only, no scaling)
-// If the engine rasterizes its own glyphs from system TTF data, it'll call
-// GetGlyphOutlineA/W per character. Hook + log both to find out.
-
 typedef DWORD (WINAPI* GetGlyphOutlineA_t)(HDC,UINT,UINT,LPGLYPHMETRICS,DWORD,LPVOID,const MAT2*);
 typedef DWORD (WINAPI* GetGlyphOutlineW_t)(HDC,UINT,UINT,LPGLYPHMETRICS,DWORD,LPVOID,const MAT2*);
 static GetGlyphOutlineA_t g_origGetGlyphOutlineA = nullptr;
 static GetGlyphOutlineW_t g_origGetGlyphOutlineW = nullptr;
-static BYTE* g_getGlyphOutlineATramp = nullptr;
-static BYTE* g_getGlyphOutlineWTramp = nullptr;
 static int g_getGlyphOutlineACalls = 0;
 static int g_getGlyphOutlineWCalls = 0;
 
@@ -863,10 +872,96 @@ static DWORD WINAPI Hook_GetGlyphOutlineW(HDC hdc, UINT uChar, UINT fuFormat,
 }
 
 static void InstallGlyphOutlineHooks() {
-    g_getGlyphOutlineATramp = InstallInlineDetour("GetGlyphOutlineA", (void*)Hook_GetGlyphOutlineA, "GLYPH-HOOK");
-    g_origGetGlyphOutlineA = reinterpret_cast<GetGlyphOutlineA_t>(g_getGlyphOutlineATramp);
-    g_getGlyphOutlineWTramp = InstallInlineDetour("GetGlyphOutlineW", (void*)Hook_GetGlyphOutlineW, "GLYPH-HOOK");
-    g_origGetGlyphOutlineW = reinterpret_cast<GetGlyphOutlineW_t>(g_getGlyphOutlineWTramp);
+    g_origGetGlyphOutlineA = reinterpret_cast<GetGlyphOutlineA_t>(
+        InstallInlineDetour("GetGlyphOutlineA", reinterpret_cast<void*>(&Hook_GetGlyphOutlineA), "GLYPH-HOOK"));
+    g_origGetGlyphOutlineW = reinterpret_cast<GetGlyphOutlineW_t>(
+        InstallInlineDetour("GetGlyphOutlineW", reinterpret_cast<void*>(&Hook_GetGlyphOutlineW), "GLYPH-HOOK"));
+}
+
+struct MidRenderHookSpec {
+    const char* tag;
+    DWORD fnRva;
+    const BYTE (&expectedPrologue)[6];
+    int preOff;
+    int postOff;
+    void (__cdecl* preHookFn)();
+};
+
+// Installs a WillPlus mid-function render-loop trampoline pair replacing the
+// 5-byte `A1 [g_textPtrGlobal]` pre-loop load and `A3 [g_textPtrGlobal]`
+// post-loop store inside `g_exeBase + spec.fnRva`.
+static void InstallMidFunctionRenderHook(const MidRenderHookSpec& spec) {
+    BYTE* const fnSite = g_exeBase + spec.fnRva;
+    BYTE probe[6] = {};
+    __try {
+        std::memcpy(probe, fnSite, sizeof(probe));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        Log("%s: AV reading prologue at %p — page not readable, skip",
+            spec.tag, fnSite);
+        return;
+    }
+    if (std::memcmp(probe, spec.expectedPrologue, sizeof(probe)) != 0) {
+        Log("%s: unexpected prologue %02X %02X %02X %02X %02X %02X at RVA 0x%X — skip",
+            spec.tag, probe[0], probe[1], probe[2], probe[3], probe[4], probe[5],
+            spec.fnRva);
+        return;
+    }
+    if (fnSite[spec.preOff] != 0xA1 || fnSite[spec.postOff] != 0xA3) {
+        Log("%s: unexpected opcodes at +%d=%02X +%d=%02X — skip",
+            spec.tag, spec.preOff, fnSite[spec.preOff],
+            spec.postOff, fnSite[spec.postOff]);
+        return;
+    }
+
+    const DWORD readGlobal =
+        *reinterpret_cast<const DWORD*>(fnSite + spec.preOff + 1);
+    if (!g_textPtrGlobal) {
+        g_textPtrGlobal = readGlobal;
+    }
+    Log("%s: g_textPtrGlobal=0x%08X (site reads 0x%08X)",
+        spec.tag, g_textPtrGlobal, readGlobal);
+
+    BYTE* const trampMem = reinterpret_cast<BYTE*>(VirtualAlloc(
+        nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+    if (!trampMem) {
+        Log("%s: VirtualAlloc failed gle=%lu", spec.tag, GetLastError());
+        return;
+    }
+
+    // PreLoopTramp (+0): pushad; call preHookFn; popad; mov eax,[g_textPtrGlobal]; ret
+    BYTE* pp = trampMem;
+    *pp++ = 0x60;
+    EmitRel32Branch(pp, 0xE8, reinterpret_cast<const void*>(spec.preHookFn));
+    *pp++ = 0x61;
+    *pp++ = 0xA1;
+    *reinterpret_cast<DWORD*>(pp) = g_textPtrGlobal;
+    pp += 4;
+    *pp++ = 0xC3;
+
+    // PostLoopTramp (+64): mov [g_postLoopEAX],eax; pushad; call C_PostLoopHook; popad; ret
+    BYTE* pq = trampMem + 64;
+    *pq++ = 0xA3;
+    *reinterpret_cast<DWORD*>(pq) = reinterpret_cast<DWORD>(&g_postLoopEAX);
+    pq += 4;
+    *pq++ = 0x60;
+    EmitRel32Branch(pq, 0xE8, reinterpret_cast<const void*>(&C_PostLoopHook));
+    *pq++ = 0x61;
+    *pq++ = 0xC3;
+
+    BYTE* const pPre = fnSite + spec.preOff;
+    BYTE* const pPost = fnSite + spec.postOff;
+    if (!WriteRel32Branch(pPre, 0xE8, trampMem)) {
+        Log("%s: VirtualProtect failed @ %p gle=%lu", spec.tag, pPre, GetLastError());
+        VirtualFree(trampMem, 0, MEM_RELEASE);
+        return;
+    }
+    if (!WriteRel32Branch(pPost, 0xE8, trampMem + 64)) {
+        Log("%s: VirtualProtect failed @ %p gle=%lu", spec.tag, pPost, GetLastError());
+        return;
+    }
+
+    Log("%s: mid-function hooks at RVA+%d=%p RVA+%d=%p tramp=%p",
+        spec.tag, spec.preOff, pPre, spec.postOff, pPost, trampMem);
 }
 
 // Hook installer
@@ -927,9 +1022,7 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
     *reinterpret_cast<DWORD*>(p) = (DWORD)&g_savedInPtr;   p += 4;          // mov [..], ecx
     memcpy(p, site, STOLEN_LEN);                                            // stolen prologue
     p += STOLEN_LEN;
-    *p++ = 0xE9;
-    *reinterpret_cast<DWORD*>(p) =
-        (DWORD)(site + STOLEN_LEN) - (DWORD)(p + 4); p += 4;                // jmp original+6
+    EmitRel32Branch(p, 0xE9, site + STOLEN_LEN);                            // jmp original+6
 
     // Build post-handler
     //   pushad
@@ -944,184 +1037,29 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
     *reinterpret_cast<DWORD*>(q) = (DWORD)&g_savedInPtr;  q += 4;           // push [g_savedInPtr]
     *q++ = 0xFF; *q++ = 0x35;
     *reinterpret_cast<DWORD*>(q) = (DWORD)&g_savedOutBuf; q += 4;           // push [g_savedOutBuf]
-    *q++ = 0xE8;
-    *reinterpret_cast<DWORD*>(q) =
-        (DWORD)(BYTE*)&PatchScriptBuffer - (DWORD)(q + 4); q += 4;          // call PatchScriptBuffer
+    EmitRel32Branch(q, 0xE8, reinterpret_cast<const void*>(&PatchScriptBuffer));
     *q++ = 0x83; *q++ = 0xC4; *q++ = 0x08;                                  // add esp, 8
     *q++ = 0x61;                                                            // popad
     *q++ = 0xFF; *q++ = 0x25;
     *reinterpret_cast<DWORD*>(q) = (DWORD)&g_savedRetAddr; q += 4;          // jmp [g_savedRetAddr]
 
     // Patch site → JMP dispatcher + NOP pad
-    DWORD oldProt;
-    VirtualProtect(site, STOLEN_LEN, PAGE_EXECUTE_READWRITE, &oldProt);
-    site[0] = 0xE9;
-    *reinterpret_cast<DWORD*>(site + 1) =
-        (DWORD)g_dispatcher - (DWORD)(site + 5);
-    site[5] = 0x90;
-    VirtualProtect(site, STOLEN_LEN, oldProt, &oldProt);
-    FlushInstructionCache(GetCurrentProcess(), site, STOLEN_LEN);
+    if (!WriteRel32Branch(site, 0xE9, g_dispatcher, STOLEN_LEN)) {
+        Log("HOOK: VirtualProtect failed @ %p gle=%lu", site, GetLastError());
+        VirtualFree(mem, 0, MEM_RELEASE);
+        g_dispatcher = nullptr;
+        g_postHandler = nullptr;
+        g_hookSite = nullptr;
+        return 0;
+    }
 
     Log("HOOK: LZSS hook installed at RVA 0x%X (site=%p disp=%p post=%p)",
         LZSS_RVA, site, g_dispatcher, g_postHandler);
 
-
-
-    // Install mid-function render hooks in FUN_0083a7a0
-    // We do NOT hook the function entry. Instead we patch two 5-byte instructions
-    // deep inside the function body:
-    //   tsite+474: A1 78 2B D9 06  MOV EAX,[0x06D92B78]  → CALL PreLoopTramp
-    //   tsite+493: A3 78 2B D9 06  MOV [0x06D92B78],EAX  → CALL PostLoopTramp
-    // Both instructions are exactly 5 bytes, same as a CALL rel32.
-    {
-        BYTE* tsite = g_exeBase + TEXT_RVA;
-        if (memcmp(tsite, TEXT_EXPECTED, TEXT_STLEN) != 0) {
-            Log("TEXT-HOOK: unexpected prologue at RVA 0x%X — skip", TEXT_RVA);
-        } else if (tsite[474] != 0xA1 || tsite[493] != 0xA3) {
-            Log("TEXT-HOOK: unexpected opcodes at +474=%02X +493=%02X — skip",
-                tsite[474], tsite[493]);
-        } else {
-            // Read relocated VA of [0x06D92B78] from the A1 instruction's imm32.
-            g_textPtrGlobal = *reinterpret_cast<DWORD*>(tsite + 475);
-            Log("TEXT-HOOK: g_textPtrGlobal=0x%08X (from tsite+475)", g_textPtrGlobal);
-
-            BYTE* midMem = reinterpret_cast<BYTE*>(VirtualAlloc(
-                nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-            if (!midMem) {
-                Log("TEXT-HOOK: VirtualAlloc failed gle=%lu", GetLastError());
-            } else {
-                // PreLoopTramp (replaces A1 at tsite+474)
-                //   pushad
-                //   call C_PreLoopHookText      ; may redirect [g_textPtrGlobal]
-                //   popad
-                //   mov eax, [g_textPtrGlobal]  ; re-execute original A1
-                //   ret
-                BYTE* pp = midMem;
-                *pp++ = 0x60;                                                    // pushad
-                *pp++ = 0xE8;
-                *reinterpret_cast<DWORD*>(pp) =
-                    (DWORD)(BYTE*)&C_PreLoopHookText - (DWORD)(pp+4); pp += 4;  // call
-                *pp++ = 0x61;                                                    // popad
-                *pp++ = 0xA1;
-                *reinterpret_cast<DWORD*>(pp) = g_textPtrGlobal; pp += 4;       // mov eax,[global]
-                *pp++ = 0xC3;                                                    // ret
-
-                // PostLoopTramp (replaces A3 at tsite+493)
-                //   mov [g_postLoopEAX], eax    ; save EAX before pushad clobbers it
-                //   pushad
-                //   call C_PostLoopHook         ; writes correct value to [global]
-                //   popad
-                //   ret                         ; original A3 NOT executed
-                BYTE* pq = midMem + 64;
-                *pq++ = 0xA3;
-                *reinterpret_cast<DWORD*>(pq) = (DWORD)&g_postLoopEAX; pq += 4; // mov [g_postLoopEAX],eax
-                *pq++ = 0x60;                                                    // pushad
-                *pq++ = 0xE8;
-                *reinterpret_cast<DWORD*>(pq) =
-                    (DWORD)(BYTE*)&C_PostLoopHook - (DWORD)(pq+4); pq += 4;     // call
-                *pq++ = 0x61;                                                    // popad
-                *pq++ = 0xC3;                                                    // ret
-
-                // Patch tsite+474 and tsite+493 → CALL trampolines
-                BYTE* p474 = tsite + 474;
-                BYTE* p493 = tsite + 493;
-                DWORD oldProt;
-
-                VirtualProtect(p474, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-                p474[0] = 0xE8;
-                *reinterpret_cast<DWORD*>(p474+1) = (DWORD)midMem - (DWORD)(p474+5);
-                VirtualProtect(p474, 5, oldProt, &oldProt);
-                FlushInstructionCache(GetCurrentProcess(), p474, 5);
-
-                VirtualProtect(p493, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-                p493[0] = 0xE8;
-                *reinterpret_cast<DWORD*>(p493+1) = (DWORD)(midMem+64) - (DWORD)(p493+5);
-                VirtualProtect(p493, 5, oldProt, &oldProt);
-                FlushInstructionCache(GetCurrentProcess(), p493, 5);
-
-                Log("TEXT-HOOK: mid-function hooks at RVA+474=%p RVA+493=%p tramp=%p",
-                    p474, p493, midMem);
-            }
-        }
-    }
-
-    // Install mid-function render hooks in FUN_0083bcc0 (fullscreen narration)
-    // Same engine global [0x06D92B78], same C hooks — different offsets.
-    {
-        BYTE* nsite = g_exeBase + NARR_RVA;
-        Log("NARR-HOOK: probing RVA 0x%X at %p", NARR_RVA, nsite);
-        BYTE probe[6] = {};
-        bool readable = false;
-        __try {
-            memcpy(probe, nsite, 6);
-            readable = true;
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-            Log("NARR-HOOK: AV reading prologue at %p — page not readable, skip", nsite);
-        }
-        if (!readable) {
-            // nothing — already logged above
-        } else if (memcmp(probe, NARR_EXPECTED, 6) != 0) {
-            Log("NARR-HOOK: unexpected prologue %02X %02X %02X %02X %02X %02X at RVA 0x%X — skip",
-                probe[0],probe[1],probe[2],probe[3],probe[4],probe[5], NARR_RVA);
-        } else if (nsite[NARR_PRE_OFF] != 0xA1 || nsite[NARR_POST_OFF] != 0xA3) {
-            Log("NARR-HOOK: unexpected opcodes at +%d=%02X +%d=%02X — skip",
-                NARR_PRE_OFF, nsite[NARR_PRE_OFF], NARR_POST_OFF, nsite[NARR_POST_OFF]);
-        } else {
-            // Grab the relocated VA from the A1 imm32 (should match TEXT_RVA's read).
-            DWORD narrGlobal = *reinterpret_cast<DWORD*>(nsite + NARR_PRE_OFF + 1);
-            if (!g_textPtrGlobal) g_textPtrGlobal = narrGlobal;
-            Log("NARR-HOOK: textPtrGlobal=0x%08X narr_reads=0x%08X",
-                g_textPtrGlobal, narrGlobal);
-
-            BYTE* narrMem = reinterpret_cast<BYTE*>(VirtualAlloc(
-                nullptr, 128, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-            if (!narrMem) {
-                Log("NARR-HOOK: VirtualAlloc failed gle=%lu", GetLastError());
-            } else {
-                // PreLoopTramp — same structure as TEXT-HOOK's, but calls the
-                // narration variant which truncates at first %N for centering.
-                BYTE* pp = narrMem;
-                *pp++ = 0x60;
-                *pp++ = 0xE8;
-                *reinterpret_cast<DWORD*>(pp) =
-                    (DWORD)(BYTE*)&C_PreLoopHookNarr - (DWORD)(pp+4); pp += 4;
-                *pp++ = 0x61;
-                *pp++ = 0xA1;
-                *reinterpret_cast<DWORD*>(pp) = g_textPtrGlobal; pp += 4;
-                *pp++ = 0xC3;
-
-                // PostLoopTramp
-                BYTE* pq = narrMem + 64;
-                *pq++ = 0xA3;
-                *reinterpret_cast<DWORD*>(pq) = (DWORD)&g_postLoopEAX; pq += 4;
-                *pq++ = 0x60;
-                *pq++ = 0xE8;
-                *reinterpret_cast<DWORD*>(pq) =
-                    (DWORD)(BYTE*)&C_PostLoopHook - (DWORD)(pq+4); pq += 4;
-                *pq++ = 0x61;
-                *pq++ = 0xC3;
-
-                BYTE* pPre  = nsite + NARR_PRE_OFF;
-                BYTE* pPost = nsite + NARR_POST_OFF;
-                DWORD oldProt;
-
-                VirtualProtect(pPre, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-                pPre[0] = 0xE8;
-                *reinterpret_cast<DWORD*>(pPre+1) = (DWORD)narrMem - (DWORD)(pPre+5);
-                VirtualProtect(pPre, 5, oldProt, &oldProt);
-                FlushInstructionCache(GetCurrentProcess(), pPre, 5);
-
-                VirtualProtect(pPost, 5, PAGE_EXECUTE_READWRITE, &oldProt);
-                pPost[0] = 0xE8;
-                *reinterpret_cast<DWORD*>(pPost+1) = (DWORD)(narrMem+64) - (DWORD)(pPost+5);
-                VirtualProtect(pPost, 5, oldProt, &oldProt);
-                FlushInstructionCache(GetCurrentProcess(), pPost, 5);
-
-                Log("NARR-HOOK: mid-function hooks at RVA+%d=%p RVA+%d=%p tramp=%p",
-                    NARR_PRE_OFF, pPre, NARR_POST_OFF, pPost, narrMem);
-            }
-        }
-    }
+    InstallMidFunctionRenderHook(MidRenderHookSpec{
+        "TEXT-HOOK", TEXT_RVA, TEXT_EXPECTED, TEXT_PRE_OFF, TEXT_POST_OFF, &C_PreLoopHookText});
+    InstallMidFunctionRenderHook(MidRenderHookSpec{
+        "NARR-HOOK", NARR_RVA, NARR_EXPECTED, NARR_PRE_OFF, NARR_POST_OFF, &C_PreLoopHookNarr});
 
     // Choice render hook: patch +3 of FUN_008360A0 / 00836500 / 00836AC0
     // Each function reads the script cursor at its prologue (`MOV EAX,
@@ -1139,6 +1077,9 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
         }
         if (!disp || !post) {
             Log("CHOICE-HOOK: VirtualAlloc failed gle=%lu", GetLastError());
+            if (disp) {
+                VirtualFree(disp, 0, MEM_RELEASE);
+            }
         } else {
             g_choicePostHandler = post;
 
@@ -1163,9 +1104,7 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
             *d++ = 0x60;                                                       // pushad
             *d++ = 0x9C;                                                       // pushfd
             *d++ = 0x55;                                                       // push ebp
-            *d++ = 0xE8;
-            *reinterpret_cast<DWORD*>(d) =
-                (DWORD)(BYTE*)&C_PreChoiceHook - (DWORD)(d + 4); d += 4;       // call pre
+            EmitRel32Branch(d, 0xE8, reinterpret_cast<const void*>(&C_PreChoiceHook));
             *d++ = 0x83; *d++ = 0xC4; *d++ = 0x04;                             // add esp,4
             *d++ = 0x9D;                                                       // popfd
             *d++ = 0x61;                                                       // popad
@@ -1180,39 +1119,32 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
             //   9D          popfd
             //   61          popad
             //   FF 25 imm32 jmp dword ptr [g_choiceSavedRetAddr]
-            BYTE* p = post;
-            *p++ = 0x60;
-            *p++ = 0x9C;
-            *p++ = 0xE8;
-            *reinterpret_cast<DWORD*>(p) =
-                (DWORD)(BYTE*)&C_PostChoiceHook - (DWORD)(p + 4); p += 4;
-            *p++ = 0x9D;
-            *p++ = 0x61;
-            *p++ = 0xFF; *p++ = 0x25;
-            *reinterpret_cast<DWORD*>(p) = (DWORD)&g_choiceSavedRetAddr; p += 4;
+            BYTE* postCur = post;
+            *postCur++ = 0x60;
+            *postCur++ = 0x9C;
+            EmitRel32Branch(postCur, 0xE8, reinterpret_cast<const void*>(&C_PostChoiceHook));
+            *postCur++ = 0x9D;
+            *postCur++ = 0x61;
+            *postCur++ = 0xFF; *postCur++ = 0x25;
+            *reinterpret_cast<DWORD*>(postCur) = (DWORD)&g_choiceSavedRetAddr; postCur += 4;
 
             // Patch each function's +3..+7 with a JMP into a small per-fn
             // thunk that calls the shared dispatcher then jumps to its fn+8.
             // We allocate the thunks at disp+128 (one shared page).
             BYTE* thunkBase = disp + 128;
-            int   thunkLen  = 11;     // call+jmp = 5+5 + slack
             int   thunksOk  = 0;
 
             for (int i = 0; i < CHOICE_FN_COUNT; ++i) {
-                BYTE* fn   = g_exeBase + CHOICE_FN_RVAS[i];
-                BYTE* site = fn + CHOICE_HOOK_OFF;
-                // Validate: opcode must be A1 (mov eax, [imm32]) and the
-                // imm32 must equal g_textPtrGlobal (the runtime-rebased
-                // address — the loader rewrote the instruction's operand
-                // when cc.exe was loaded at base 0x006A0000 instead of
-                // its preferred 0x00400000-or-whatever).
-                if (site[0] != 0xA1 ||
-                    *reinterpret_cast<DWORD*>(site + 1) != g_textPtrGlobal) {
+                BYTE* fn         = g_exeBase + CHOICE_FN_RVAS[i];
+                BYTE* choiceSite = fn + CHOICE_HOOK_OFF;
+                if (choiceSite[0] != 0xA1 ||
+                    *reinterpret_cast<DWORD*>(choiceSite + 1) != g_textPtrGlobal) {
                     Log("CHOICE-HOOK: unexpected bytes at RVA 0x%X+%d "
                         "(site=%p) got=%02X %02X %02X %02X %02X "
                         "(want A1 + imm32=0x%08X) — skip",
-                        CHOICE_FN_RVAS[i], CHOICE_HOOK_OFF, site,
-                        site[0], site[1], site[2], site[3], site[4],
+                        CHOICE_FN_RVAS[i], CHOICE_HOOK_OFF, choiceSite,
+                        choiceSite[0], choiceSite[1], choiceSite[2],
+                        choiceSite[3], choiceSite[4],
                         g_textPtrGlobal);
                     continue;
                 }
@@ -1220,33 +1152,24 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
                 // Per-fn thunk:
                 //   E8 imm32    call <shared dispatcher>   ; runs pre + stolen MOV EAX
                 //   E9 imm32    jmp  <fn + CHOICE_HOOK_OFF + CHOICE_STOLEN_LEN>
-                BYTE* t = thunkBase + i * 16;
-                *t++ = 0xE8;
-                *reinterpret_cast<DWORD*>(t) = (DWORD)disp - (DWORD)(t + 4); t += 4;
-                *t++ = 0xE9;
-                *reinterpret_cast<DWORD*>(t) =
-                    (DWORD)(fn + CHOICE_HOOK_OFF + CHOICE_STOLEN_LEN)
-                    - (DWORD)(t + 4); t += 4;
+                BYTE* thunk = thunkBase + i * 16;
+                BYTE* t = thunk;
+                EmitRel32Branch(t, 0xE8, disp);
+                EmitRel32Branch(t, 0xE9, fn + CHOICE_HOOK_OFF + CHOICE_STOLEN_LEN);
 
-                // Patch site with `JMP <thunk>`
-                BYTE patch[CHOICE_STOLEN_LEN];
-                patch[0] = 0xE9;
-                *reinterpret_cast<DWORD*>(patch + 1) =
-                    (DWORD)(thunkBase + i * 16) - (DWORD)(site + 5);
-                DWORD oldProt;
-                if (!VirtualProtect(site, CHOICE_STOLEN_LEN,
-                                     PAGE_EXECUTE_READWRITE, &oldProt)) {
+                if (!WriteRel32Branch(choiceSite, 0xE9, thunk, CHOICE_STOLEN_LEN)) {
                     Log("CHOICE-HOOK: VirtualProtect failed @ %p gle=%lu",
-                        site, GetLastError());
+                        choiceSite, GetLastError());
                     continue;
                 }
-                memcpy(site, patch, CHOICE_STOLEN_LEN);
-                DWORD tmp;
-                VirtualProtect(site, CHOICE_STOLEN_LEN, oldProt, &tmp);
-                FlushInstructionCache(GetCurrentProcess(), site, CHOICE_STOLEN_LEN);
                 ++thunksOk;
                 Log("CHOICE-HOOK: patched RVA 0x%X+%d -> thunk %p",
-                    CHOICE_FN_RVAS[i], CHOICE_HOOK_OFF, thunkBase + i * 16);
+                    CHOICE_FN_RVAS[i], CHOICE_HOOK_OFF, thunk);
+            }
+            if (thunksOk == 0) {
+                VirtualFree(disp, 0, MEM_RELEASE);
+                VirtualFree(post, 0, MEM_RELEASE);
+                g_choicePostHandler = nullptr;
             }
             Log("CHOICE-HOOK: %d/%d functions hooked (disp=%p post=%p)",
                 thunksOk, CHOICE_FN_COUNT, disp, post);
@@ -1302,13 +1225,12 @@ DWORD WINAPI HookInstallerThread(LPVOID) {
         }
 
         if (cenSite) {
-            DWORD newDisp = (DWORD)(BYTE*)&C_CenteringHook - (DWORD)(cenSite + 5);
-            DWORD oldProt;
-            VirtualProtect(cenSite + 1, 4, PAGE_EXECUTE_READWRITE, &oldProt);
-            *reinterpret_cast<DWORD*>(cenSite + 1) = newDisp;
-            VirtualProtect(cenSite + 1, 4, oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), cenSite, 5);
-            Log("NARR-CENTER: centering call patched → C_CenteringHook");
+            if (WriteRel32Branch(cenSite, 0xE8, reinterpret_cast<const void*>(&C_CenteringHook))) {
+                Log("NARR-CENTER: centering call patched → C_CenteringHook");
+            } else {
+                Log("NARR-CENTER: VirtualProtect failed @ %p gle=%lu",
+                    cenSite, GetLastError());
+            }
         } else {
             Log("NARR-CENTER: CALL FUN_0089a0e0 not found — centering not patched");
         }

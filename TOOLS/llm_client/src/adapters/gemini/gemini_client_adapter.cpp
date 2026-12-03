@@ -118,13 +118,14 @@ struct GeminiClientAdapter::Impl {
 
     [[nodiscard]] LlmResponse send_once(std::string_view target_path,
                                         std::string_view request_body) {
-        RawHttpResponse raw_resp;
         try {
-            raw_resp = active_transport().post_json(
+            const RawHttpResponse raw_resp = active_transport().post_json(
                 target_path,
                 request_body,
                 options.connect_timeout_seconds,
                 options.read_timeout_seconds);
+            return parse_gemini_response_json(raw_resp.body,
+                                              raw_resp.status_code);
         } catch (const LlmRateLimitError& ex) {
             throw LlmRateLimitError(
                 redact_secret(ex.what(), options.api_key),
@@ -142,29 +143,11 @@ struct GeminiClientAdapter::Impl {
                 "HTTPS transport error: " +
                 redact_secret(ex.what(), options.api_key));
         }
-
-        try {
-            return parse_gemini_response_json(raw_resp.body,
-                                              raw_resp.status_code);
-        } catch (const LlmRateLimitError& ex) {
-            throw LlmRateLimitError(
-                redact_secret(ex.what(), options.api_key),
-                ex.http_status());
-        } catch (const LlmTransientError& ex) {
-            throw LlmTransientError(
-                redact_secret(ex.what(), options.api_key),
-                ex.http_status());
-        } catch (const LlmError& ex) {
-            throw LlmError(
-                redact_secret(ex.what(), options.api_key),
-                ex.http_status());
-        }
     }
 
     [[nodiscard]] LlmResponse generate_single_attempt(
         std::string_view target_path,
-        const LlmRequest& attempt_request) {
-        const std::string request_body = build_gemini_request_json(attempt_request);
+        std::string_view request_body) {
         const ExponentialBackoffPolicy retry_policy{
             options.max_retries,
             options.initial_backoff,
@@ -192,7 +175,7 @@ struct GeminiClientAdapter::Impl {
                 "or HKCU\\Environment");
         }
 
-        (void)build_gemini_request_json(request);
+        const std::string initial_request_body = build_gemini_request_json(request);
         const std::string target_path =
             build_gemini_target_path(active_model, options.api_key);
 
@@ -207,14 +190,19 @@ struct GeminiClientAdapter::Impl {
                 ? options.initial_backoff
                 : kDefaultInitialBackoff;
 
+        std::string nudged_request_body;
         LlmTokenUsage prior_billed_usage;
         for (int zt_attempt = 0;; ++zt_attempt) {
-            LlmRequest attempt_req = request;
-            if (zt_attempt > 0) {
-                attempt_req.user_prompt.append(kInternalThinkingRetryNudge);
+            if (zt_attempt == 1) {
+                LlmRequest nudged_req = request;
+                nudged_req.user_prompt.append(kInternalThinkingRetryNudge);
+                nudged_request_body = build_gemini_request_json(nudged_req);
             }
+            const std::string_view attempt_body =
+                (zt_attempt == 0) ? std::string_view(initial_request_body)
+                                  : std::string_view(nudged_request_body);
 
-            LlmResponse resp = generate_single_attempt(target_path, attempt_req);
+            LlmResponse resp = generate_single_attempt(target_path, attempt_body);
             resp.usage.prompt_tokens = saturating_add_non_negative(
                 prior_billed_usage.prompt_tokens, resp.usage.prompt_tokens);
             resp.usage.cached_tokens = saturating_add_non_negative(

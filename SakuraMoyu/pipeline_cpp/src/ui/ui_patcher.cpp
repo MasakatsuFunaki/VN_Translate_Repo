@@ -19,6 +19,7 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
+#include <initializer_list>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -490,157 +491,84 @@ void Font::draw_text_vertical(fvp::NvsgImage& img, int center_x, int top_y,
 }
 
 void save_nvsg_png(const fvp::NvsgImage& img, const std::string& png_path) {
+    const size_t bpp =
+        (img.format == fvp::kNvsgFormatBgr24)   ? fvp::kBgr24BytesPerPixel
+        : (img.format == fvp::kNvsgFormatBgra32) ? fvp::kBgra32BytesPerPixel
+                                                 : 0u;
+    if (bpp == 0u) {
+        return;
+    }
     fs::create_directories(fs::u8path(png_path).parent_path());
     const int w = static_cast<int>(img.width);
     const int h = static_cast<int>(img.height);
     const size_t pixel_count = static_cast<size_t>(w) * static_cast<size_t>(h);
-    if (img.format == fvp::kNvsgFormatBgr24) {
-        std::vector<uint8_t> rgb(pixel_count * fvp::kBgr24BytesPerPixel);
-        for (size_t i = 0; i < pixel_count; ++i) {
-            const size_t base = i * fvp::kBgr24BytesPerPixel;
-            rgb[base + 0] = img.pixels[base + 2];
-            rgb[base + 1] = img.pixels[base + 1];
-            rgb[base + 2] = img.pixels[base + 0];
-        }
-        stbi_write_png(png_path.c_str(), w, h,
-                       static_cast<int>(fvp::kBgr24BytesPerPixel),
-                       rgb.data(),
-                       w * static_cast<int>(fvp::kBgr24BytesPerPixel));
-        return;
+    std::vector<uint8_t> out(img.pixels.begin(),
+                             img.pixels.begin() + static_cast<ptrdiff_t>(pixel_count * bpp));
+    for (size_t i = 0; i < pixel_count; ++i) {
+        const size_t base = i * bpp;
+        std::swap(out[base + 0], out[base + 2]);
     }
-    if (img.format == fvp::kNvsgFormatBgra32) {
-        std::vector<uint8_t> rgba(pixel_count * fvp::kBgra32BytesPerPixel);
-        for (size_t i = 0; i < pixel_count; ++i) {
-            const size_t base = i * fvp::kBgra32BytesPerPixel;
-            rgba[base + 0] = img.pixels[base + 2];
-            rgba[base + 1] = img.pixels[base + 1];
-            rgba[base + 2] = img.pixels[base + 0];
-            rgba[base + 3] = img.pixels[base + 3];
-        }
-        stbi_write_png(png_path.c_str(), w, h,
-                       static_cast<int>(fvp::kBgra32BytesPerPixel),
-                       rgba.data(),
-                       w * static_cast<int>(fvp::kBgra32BytesPerPixel));
-    }
+    stbi_write_png(png_path.c_str(), w, h, static_cast<int>(bpp), out.data(),
+                   w * static_cast<int>(bpp));
 }
 
 namespace {
 
-// Protocol class (GoF Strategy) for erasing baked Japanese typography and
-// reconstructing clean background artwork before rendering English text.
-class BackgroundRestoreStrategy {
-public:
-    // CREATORS
-    virtual ~BackgroundRestoreStrategy();
-
-    // ACCESSORS
-    virtual void restore(ImageCanvas& canvas, Rect region) const = 0;
-};
-
-BackgroundRestoreStrategy::~BackgroundRestoreStrategy() = default;
-
-class CrossSheetCopyStrategy final : public BackgroundRestoreStrategy {
-public:
-    // CREATORS
-    explicit CrossSheetCopyStrategy(const fvp::NvsgImage& reference_sheet) noexcept
-        : d_reference_sheet(reference_sheet) {}
-
-    // ACCESSORS
-    void restore(ImageCanvas& canvas, Rect region) const override {
-        canvas.copy_rect_from(d_reference_sheet, region);
-    }
-
-private:
-    // DATA
-    const fvp::NvsgImage& d_reference_sheet;
-};
-
-class HorizontalGradientRestoreStrategy final : public BackgroundRestoreStrategy {
-public:
-    // ACCESSORS
-    void restore(ImageCanvas& canvas, Rect region) const override {
-        canvas.interpolate_horizontal(region);
-    }
-};
-
-class VerticalGradientRestoreStrategy final : public BackgroundRestoreStrategy {
-public:
-    // ACCESSORS
-    void restore(ImageCanvas& canvas, Rect region) const override {
-        canvas.interpolate_vertical(region);
-    }
-};
-
 // Erases baked anti-aliased glyphs inside semi-transparent uniform-alpha boxes
 // (such as alpha == 77 utility buttons) by sampling nearest unoccluded neighbors.
-class UniformAlphaNeighborRestoreStrategy final : public BackgroundRestoreStrategy {
-public:
-    // CREATORS
-    UniformAlphaNeighborRestoreStrategy(const fvp::NvsgImage& original,
-                                        uint8_t target_alpha) noexcept
-        : d_original(original), d_target_alpha(target_alpha) {}
+void restore_uniform_alpha_region(ImageCanvas& canvas,
+                                  const fvp::NvsgImage& original,
+                                  Rect region, uint8_t target_alpha) {
+    constexpr int kBorderInsetX = 1;
+    constexpr int kBorderInsetY = 2;
+    constexpr int kNeighborMaxDy = 2;
+    constexpr size_t kAlphaChannelIndex = 3;
 
-    // ACCESSORS
-    void restore(ImageCanvas& canvas, Rect region) const override {
-        constexpr int kBorderInsetX = 1;
-        constexpr int kBorderInsetY = 2;
-        constexpr int kNeighborMaxDy = 2;
-        constexpr size_t kAlphaChannelIndex = 3;
+    const int x_min = region.x + kBorderInsetX;
+    const int x_max = region.right() - kBorderInsetX;
+    const int y_min = region.y + kBorderInsetY;
+    const int y_max = region.bottom() - kBorderInsetY;
 
-        fvp::NvsgImage& dst = canvas.image();
-        for (int y = region.y + kBorderInsetY; y < region.bottom() - kBorderInsetY; ++y) {
-            for (int x = region.x + kBorderInsetX; x < region.right() - kBorderInsetX; ++x) {
-                uint8_t* p = dst.pixel_ptr(x, y);
-                if (p[kAlphaChannelIndex] <= d_target_alpha) {
-                    continue;
-                }
-                copy_nearest_clean_pixel(p, region, x, y, kNeighborMaxDy);
+    fvp::NvsgImage& dst = canvas.image();
+    for (int y = y_min; y < y_max; ++y) {
+        for (int x = x_min; x < x_max; ++x) {
+            uint8_t* const p = dst.pixel_ptr(x, y);
+            if (p[kAlphaChannelIndex] <= target_alpha) {
+                continue;
             }
-        }
-    }
-
-private:
-    void copy_nearest_clean_pixel(uint8_t* dst_pixel, Rect region,
-                                  int x, int y, int max_dy) const {
-        constexpr int kBorderInsetX = 1;
-        constexpr int kBorderInsetY = 2;
-        constexpr size_t kAlphaChannelIndex = 3;
-
-        for (int r = 1; r < region.width; ++r) {
-            for (int dy = -max_dy; dy <= max_dy; ++dy) {
-                const int ny = y + dy;
-                if (ny < region.y + kBorderInsetY || ny >= region.bottom() - kBorderInsetY) {
-                    continue;
-                }
-                for (int dx : {-r, r}) {
-                    const int nx = x + dx;
-                    if (nx < region.x + kBorderInsetX || nx >= region.right() - kBorderInsetX) {
+            for (int r = 1; r < region.width; ++r) {
+                for (int dy = -kNeighborMaxDy; dy <= kNeighborMaxDy; ++dy) {
+                    const int ny = y + dy;
+                    if (ny < y_min || ny >= y_max) {
                         continue;
                     }
-                    const uint8_t* q = d_original.pixel_ptr(nx, ny);
-                    if (q[kAlphaChannelIndex] == d_target_alpha) {
-                        std::memcpy(dst_pixel, q, fvp::kBgra32BytesPerPixel);
-                        return;
+                    for (const int dx : {-r, r}) {
+                        const int nx = x + dx;
+                        if (nx >= x_min && nx < x_max) {
+                            const uint8_t* const q = original.pixel_ptr(nx, ny);
+                            if (q[kAlphaChannelIndex] == target_alpha) {
+                                std::memcpy(p, q, fvp::kBgra32BytesPerPixel);
+                                r = region.width;
+                                dy = kNeighborMaxDy + 1;
+                                break;
+                            }
+                        }
                     }
                 }
             }
         }
     }
-
-    // DATA
-    const fvp::NvsgImage& d_original;
-    uint8_t d_target_alpha;
-};
+}
 
 // Reconstructs a clean unselected sakura button background template by pooling
 // unoccluded background pixels (alpha == target_alpha) across multiple button origins.
-class MultiOriginButtonTemplate final : public BackgroundRestoreStrategy {
+class MultiOriginButtonTemplate {
 public:
-    // CREATORS
     MultiOriginButtonTemplate(const fvp::NvsgImage& original,
                               int width, int height,
                               uint8_t target_alpha,
-                              const std::vector<std::pair<int, int>>& origins)
+                              const std::pair<int, int>* origins,
+                              size_t origin_count)
         : d_width(width),
           d_height(height),
           d_pixels(static_cast<size_t>(width) * static_cast<size_t>(height) *
@@ -655,7 +583,8 @@ public:
                      static_cast<size_t>(dx)) *
                         fvp::kBgra32BytesPerPixel;
                 bool found = false;
-                for (const auto& [ox, oy] : origins) {
+                for (size_t i = 0; i < origin_count; ++i) {
+                    const auto [ox, oy] = origins[i];
                     const uint8_t* src = original.pixel_ptr(ox + dx, oy + dy);
                     const bool is_border =
                         (dy == 0 || dy == d_height - 1 || dx == 0 || dx == d_width - 1);
@@ -673,7 +602,6 @@ public:
         }
     }
 
-    // ACCESSORS
     void stamp_onto(ImageCanvas& canvas, int dst_x, int dst_y) const {
         fvp::NvsgImage& img = canvas.image();
         for (int dy = 0; dy < d_height; ++dy) {
@@ -692,29 +620,22 @@ public:
         }
     }
 
-    void restore(ImageCanvas& canvas, Rect region) const override {
-        stamp_onto(canvas, region.x, region.y);
-    }
-
 private:
-    // DATA
     int d_width;
     int d_height;
     std::vector<uint8_t> d_pixels;
 };
 
-// Receiver / context holding the source backup archive, shared Font renderer,
+// Context holding the source backup archive, shared Font renderer,
 // optional PNG preview directory, and staged binary entry replacements.
 class ArchivePatchSession {
 public:
-    // CREATORS
     ArchivePatchSession(std::string backup_bin_path, const Font& font,
                         std::string preview_dir)
         : d_backup_archive(std::move(backup_bin_path)),
           d_font(font),
           d_preview_dir(std::move(preview_dir)) {}
 
-    // MANIPULATORS
     void commit_image(const std::string& name, const fvp::NvsgImage& img) {
         d_replacements[name] = fvp::encode_nvsg(img);
         if (!d_preview_dir.empty()) {
@@ -722,7 +643,6 @@ public:
         }
     }
 
-    // ACCESSORS
     const Font& font() const noexcept { return d_font; }
 
     fvp::NvsgImage load_image(const std::string& name) const {
@@ -738,274 +658,210 @@ public:
     }
 
 private:
-    // DATA
     fvp::GraphArchive d_backup_archive;
     const Font& d_font;
     std::string d_preview_dir;
     std::unordered_map<std::string, std::vector<uint8_t>> d_replacements;
 };
 
-// Protocol class (GoF Command) representing a self-contained UI texture patching
-// operation executed against an ArchivePatchSession.
-class UiPatchCommand {
-public:
-    // CREATORS
-    virtual ~UiPatchCommand();
-
-    // ACCESSORS
-    virtual void execute(ArchivePatchSession& session) const = 0;
-};
-
-UiPatchCommand::~UiPatchCommand() = default;
-
-// Composite Command (GoF Composite + Command / MacroCommand) executing an
-// ordered sequence of child UiPatchCommand instances.
-class CompositeUiPatchCommand final : public UiPatchCommand {
-public:
-    // MANIPULATORS
-    void add(std::unique_ptr<UiPatchCommand> command) {
-        d_commands.push_back(std::move(command));
+void patch_centered_text_sprites(ArchivePatchSession& session,
+                                 const std::pair<const char*, const char*>* specs,
+                                 size_t count,
+                                 const TextStyle& style) {
+    const Font& font = session.font();
+    for (size_t i = 0; i < count; ++i) {
+        const auto [name, label] = specs[i];
+        auto img = session.load_image(name);
+        ImageCanvas canvas(img);
+        canvas.clear_transparent();
+        font.draw_centered(canvas, Rect{0, 0, canvas.width(), canvas.height()},
+                           label, style);
+        session.commit_image(name, img);
     }
-
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        for (const auto& cmd : d_commands) {
-            cmd->execute(session);
-        }
-    }
-
-private:
-    // DATA
-    std::vector<std::unique_ptr<UiPatchCommand>> d_commands;
-};
+}
 
 // Patches confirmation dialog frame (menu_bg), prompt messages (menu_*_mes),
 // and Yes/No button states (menu_yes_1..2, menu_no_1..2).
-class ConfirmationDialogPatchCommand final : public UiPatchCommand {
-public:
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        const Font& font = session.font();
+void patch_confirmation_dialogs(ArchivePatchSession& session) {
+    const Font& font = session.font();
 
-        auto menu_bg = session.load_image("menu_bg");
-        patch_menu_bg(menu_bg, font);
-        session.commit_image("menu_bg", menu_bg);
-
-        const std::pair<const char*, const char*> kPrompts[] = {
-            {"menu_exit_mes", "Exit the game?"},
-            {"menu_del_mes", "Delete save data?"},
-            {"menu_init_mes", "Reset settings to default?"},
-            {"menu_ow_mes", "Overwrite save data?"},
-            {"menu_qload_mes", "Quick load save data?"},
-            {"menu_title_mes", "Return to title screen?"},
-            {"menu_undo_mes", "Return to previous choice?"},
-        };
-        for (const auto& [name, label] : kPrompts) {
-            auto img = session.load_image(name);
-            patch_prompt_message(img, font, label);
-            session.commit_image(name, img);
-        }
-
-        const std::tuple<const char*, const char*, bool> kButtons[] = {
-            {"menu_yes_1", "Yes", false},
-            {"menu_yes_2", "Yes", true},
-            {"menu_no_1", "No", false},
-            {"menu_no_2", "No", true},
-        };
-        for (const auto& [name, label, hovered] : kButtons) {
-            auto img = session.load_image(name);
-            patch_yes_no_button(img, font, label, hovered);
-            session.commit_image(name, img);
-        }
-    }
-
-private:
-    static void patch_menu_bg(fvp::NvsgImage& img, const Font& font) {
+    {
         constexpr Rect kEraseRect{124, 96, 187, 20};
         constexpr int kCleanSourceDy = -20;
         constexpr Rect kLabelBox{126, 99, 0, 13};
         constexpr TextStyle kLabelStyle{
             13, true, Color::white(), {25, 15, 10, 210}, 1};
 
-        ImageCanvas canvas(img);
+        auto menu_bg = session.load_image("menu_bg");
+        ImageCanvas canvas(menu_bg);
         canvas.copy_vertical_offset(kEraseRect, kCleanSourceDy);
         font.draw_left(canvas, kLabelBox, "Show confirmation dialog", kLabelStyle);
+        session.commit_image("menu_bg", menu_bg);
     }
 
-    static void patch_prompt_message(fvp::NvsgImage& img, const Font& font,
-                                     const std::string& label) {
-        constexpr TextStyle kPromptStyle{
-            20, true, Color::white(), {30, 20, 15, 205}, 1};
+    constexpr TextStyle kPromptStyle{
+        20, true, Color::white(), {30, 20, 15, 205}, 1};
+    constexpr std::pair<const char*, const char*> kPrompts[] = {
+        {"menu_exit_mes", "Exit the game?"},
+        {"menu_del_mes", "Delete save data?"},
+        {"menu_init_mes", "Reset settings to default?"},
+        {"menu_ow_mes", "Overwrite save data?"},
+        {"menu_qload_mes", "Quick load save data?"},
+        {"menu_title_mes", "Return to title screen?"},
+        {"menu_undo_mes", "Return to previous choice?"},
+    };
+    patch_centered_text_sprites(session, kPrompts, std::size(kPrompts), kPromptStyle);
 
-        ImageCanvas canvas(img);
-        canvas.clear_transparent();
-        font.draw_centered(canvas, Rect{0, 0, canvas.width(), canvas.height()},
-                           label, kPromptStyle);
-    }
-
-    static void patch_yes_no_button(fvp::NvsgImage& img, const Font& font,
-                                    const std::string& label, bool hovered) {
-        constexpr int kUnderlineStartRow = 30;
-        constexpr int kTextTopOffset = 4;
-        constexpr TextStyle kNormalStyle{
-            19, true, Color::white(), {30, 20, 15, 195}, 1};
-        constexpr TextStyle kHoveredStyle{
-            19, true, Color::white(), {255, 230, 85, 220}, 2};
-
+    constexpr int kUnderlineStartRow = 30;
+    constexpr int kTextTopOffset = 4;
+    constexpr TextStyle kNormalStyle{
+        19, true, Color::white(), {30, 20, 15, 195}, 1};
+    constexpr TextStyle kHoveredStyle{
+        19, true, Color::white(), {255, 230, 85, 220}, 2};
+    constexpr std::tuple<const char*, const char*, bool> kButtons[] = {
+        {"menu_yes_1", "Yes", false},
+        {"menu_yes_2", "Yes", true},
+        {"menu_no_1", "No", false},
+        {"menu_no_2", "No", true},
+    };
+    for (const auto& [name, label, hovered] : kButtons) {
+        auto img = session.load_image(name);
         ImageCanvas canvas(img);
         const int clear_h = std::min(kUnderlineStartRow, canvas.height());
         canvas.clear_top_rows(clear_h);
         font.draw_centered(canvas,
                            Rect{0, kTextTopOffset, canvas.width(), clear_h - kTextTopOffset},
                            label, hovered ? kHoveredStyle : kNormalStyle);
+        session.commit_image(name, img);
     }
-};
+}
+
+constexpr int kOptRowCount = 6;
+constexpr int kOptRowY[kOptRowCount] = {106, 181, 256, 331, 406, 481};
+constexpr int kOptCol1X = 77;
+constexpr int kOptCol2X = 472;
+constexpr int kOptCol3X = 867;
+constexpr int kOptHeaderBoxHeight = 18;
+constexpr TextStyle kOptHeaderStyle{
+    15, true, Color::white(), {25, 15, 10, 215}, 1};
+
+void patch_option_sidebar_and_title(ImageCanvas& canvas, const Font& font,
+                                    const std::string& title) {
+    constexpr int kSidebarTopY = 196;
+    constexpr int kSidebarBottomY = 360;
+    constexpr int kBorderLineEdgeX = 11;
+    constexpr int kBorderLineCleanSrcX = 9;
+    constexpr int kInterpLeftRefX = 8;
+    constexpr int kInterpRightRefX = 37;
+    constexpr int kInterpStartX = 12;
+    constexpr int kInterpEndX = 36;
+    constexpr double kInterpSpan = 26.0;
+
+    constexpr int kSidebarTextCenterX = 24;
+    constexpr int kSidebarTextTopY = 202;
+    constexpr int kSidebarTextStepY = 18;
+    constexpr TextStyle kSidebarStyle{
+        15, true, Color::white(), {25, 15, 10, 210}, 1};
+
+    constexpr Rect kTitleEraseRect{450, 60, 380, 28};
+    constexpr Rect kTitleDrawRect{450, 62, 380, 24};
+    constexpr TextStyle kTitleStyle{
+        19, true, Color::white(), {25, 15, 10, 220}, 1};
+
+    fvp::NvsgImage& img = canvas.image();
+    for (int y = kSidebarTopY; y <= kSidebarBottomY; ++y) {
+        std::memcpy(img.pixel_ptr(kBorderLineEdgeX, y),
+                    img.pixel_ptr(kBorderLineCleanSrcX, y),
+                    fvp::kBgr24BytesPerPixel);
+        const uint8_t* lp = img.pixel_ptr(kInterpLeftRefX, y);
+        const uint8_t* rp = img.pixel_ptr(kInterpRightRefX, y);
+        for (int x = kInterpStartX; x <= kInterpEndX; ++x) {
+            const double t = static_cast<double>(x - kBorderLineEdgeX) / kInterpSpan;
+            uint8_t* p = img.pixel_ptr(x, y);
+            for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
+                p[c] = static_cast<uint8_t>(std::clamp(
+                    std::lround(lp[c] * (1.0 - t) + rp[c] * t),
+                    kChannelClampMin, kChannelClampMax));
+            }
+        }
+    }
+    font.draw_vertical(canvas, kSidebarTextCenterX, kSidebarTextTopY,
+                       kSidebarTextStepY, "SETTINGS", kSidebarStyle);
+
+    canvas.interpolate_horizontal(kTitleEraseRect);
+    font.draw_centered(canvas, kTitleDrawRect, title, kTitleStyle);
+}
+
+void smooth_horizontal_seams(fvp::NvsgImage& img, int x0, int x1,
+                             int seam_y0, int seam_y1) {
+    for (int y : {seam_y0, seam_y1}) {
+        for (int x = x0; x < x1; ++x) {
+            uint8_t* p = img.pixel_ptr(x, y);
+            const uint8_t* pa = img.pixel_ptr(x, y - 1);
+            const uint8_t* pb = img.pixel_ptr(x, y + 1);
+            for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
+                p[c] = static_cast<uint8_t>((pa[c] + pb[c]) / 2);
+            }
+        }
+    }
+}
+
+void erase_bright_glyph_pixels(fvp::NvsgImage& img, Rect region) {
+    constexpr int kBrightnessThreshold = 8;
+    const int top_ref_y = region.y - 1;
+    const int bot_ref_y = region.bottom();
+    const double span = static_cast<double>(bot_ref_y - top_ref_y);
+
+    for (int y = region.y; y < region.bottom(); ++y) {
+        const double t = static_cast<double>(y - top_ref_y) / span;
+        for (int x = region.x; x < region.right(); ++x) {
+            const uint8_t* tp = img.pixel_ptr(x, top_ref_y);
+            const uint8_t* bp = img.pixel_ptr(x, bot_ref_y);
+            uint8_t* p = img.pixel_ptr(x, y);
+            uint8_t bg[fvp::kBgr24BytesPerPixel]{};
+            for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
+                bg[c] = static_cast<uint8_t>(std::clamp(
+                    std::lround(tp[c] * (1.0 - t) + bp[c] * t),
+                    kChannelClampMin, kChannelClampMax));
+            }
+            if (p[0] > bg[0] + kBrightnessThreshold ||
+                p[1] > bg[1] + kBrightnessThreshold ||
+                p[2] > bg[2] + kBrightnessThreshold) {
+                std::memcpy(p, bg, fvp::kBgr24BytesPerPixel);
+            }
+        }
+    }
+}
 
 // Patches the three full-screen 1280x720 options background sheets (opt_sheet1,
 // opt_sheet2, opt_sheet3) using cross-sheet artwork restoration and gradient
 // interpolation.
-class OptionSheetPatchCommand final : public UiPatchCommand {
-public:
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        const Font& font = session.font();
-        auto s1 = session.load_image("opt_sheet1");
-        auto s2 = session.load_image("opt_sheet2");
-        auto s3 = session.load_image("opt_sheet3");
+void patch_option_sheets(ArchivePatchSession& session) {
+    const Font& font = session.font();
+    auto s1 = session.load_image("opt_sheet1");
+    auto s2 = session.load_image("opt_sheet2");
+    auto s3 = session.load_image("opt_sheet3");
 
-        const fvp::NvsgImage s1_orig = s1;
-        const fvp::NvsgImage s2_orig = s2;
-        const fvp::NvsgImage s3_orig = s3;
+    const fvp::NvsgImage s1_orig = s1;
+    const fvp::NvsgImage s2_orig = s2;
+    const fvp::NvsgImage s3_orig = s3;
 
-        patch_sheet1(s1, s2_orig, s3_orig, font);
-        patch_sheet2(s2, s3_orig, font);
-        patch_sheet3(s3, s1_orig, s2_orig, font);
-
-        session.commit_image("opt_sheet1", s1);
-        session.commit_image("opt_sheet2", s2);
-        session.commit_image("opt_sheet3", s3);
-    }
-
-private:
-    static constexpr int kRowCount = 6;
-    static constexpr int kRowY[kRowCount] = {106, 181, 256, 331, 406, 481};
-    static constexpr int kCol1X = 77;
-    static constexpr int kCol2X = 472;
-    static constexpr int kCol3X = 867;
-    static constexpr int kHeaderBoxHeight = 18;
-    static constexpr TextStyle kHeaderStyle{
-        15, true, Color::white(), {25, 15, 10, 215}, 1};
-
-    static void patch_sidebar_and_title(ImageCanvas& canvas, const Font& font,
-                                        const std::string& title) {
-        constexpr int kSidebarTopY = 196;
-        constexpr int kSidebarBottomY = 360;
-        constexpr int kBorderLineEdgeX = 11;
-        constexpr int kBorderLineCleanSrcX = 9;
-        constexpr int kInterpLeftRefX = 8;
-        constexpr int kInterpRightRefX = 37;
-        constexpr int kInterpStartX = 12;
-        constexpr int kInterpEndX = 36;
-        constexpr double kInterpSpan = 26.0;
-
-        constexpr int kSidebarTextCenterX = 24;
-        constexpr int kSidebarTextTopY = 202;
-        constexpr int kSidebarTextStepY = 18;
-        constexpr TextStyle kSidebarStyle{
-            15, true, Color::white(), {25, 15, 10, 210}, 1};
-
-        constexpr Rect kTitleEraseRect{450, 60, 380, 28};
-        constexpr Rect kTitleDrawRect{450, 62, 380, 24};
-        constexpr TextStyle kTitleStyle{
-            19, true, Color::white(), {25, 15, 10, 220}, 1};
-
-        fvp::NvsgImage& img = canvas.image();
-        for (int y = kSidebarTopY; y <= kSidebarBottomY; ++y) {
-            std::memcpy(img.pixel_ptr(kBorderLineEdgeX, y),
-                        img.pixel_ptr(kBorderLineCleanSrcX, y),
-                        fvp::kBgr24BytesPerPixel);
-            const uint8_t* lp = img.pixel_ptr(kInterpLeftRefX, y);
-            const uint8_t* rp = img.pixel_ptr(kInterpRightRefX, y);
-            for (int x = kInterpStartX; x <= kInterpEndX; ++x) {
-                const double t = static_cast<double>(x - kBorderLineEdgeX) / kInterpSpan;
-                uint8_t* p = img.pixel_ptr(x, y);
-                for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
-                    p[c] = static_cast<uint8_t>(std::clamp(
-                        std::lround(lp[c] * (1.0 - t) + rp[c] * t),
-                        kChannelClampMin, kChannelClampMax));
-                }
-            }
-        }
-        font.draw_vertical(canvas, kSidebarTextCenterX, kSidebarTextTopY,
-                           kSidebarTextStepY, "SETTINGS", kSidebarStyle);
-
-        const HorizontalGradientRestoreStrategy h_grad;
-        h_grad.restore(canvas, kTitleEraseRect);
-        font.draw_centered(canvas, kTitleDrawRect, title, kTitleStyle);
-    }
-
-    static void smooth_horizontal_seams(fvp::NvsgImage& img, int x0, int x1,
-                                        int seam_y0, int seam_y1) {
-        for (int y : {seam_y0, seam_y1}) {
-            for (int x = x0; x < x1; ++x) {
-                uint8_t* p = img.pixel_ptr(x, y);
-                const uint8_t* pa = img.pixel_ptr(x, y - 1);
-                const uint8_t* pb = img.pixel_ptr(x, y + 1);
-                for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
-                    p[c] = static_cast<uint8_t>((pa[c] + pb[c]) / 2);
-                }
-            }
-        }
-    }
-
-    static void erase_bright_glyph_pixels(fvp::NvsgImage& img, Rect region) {
-        constexpr int kBrightnessThreshold = 8;
-        const int top_ref_y = region.y - 1;
-        const int bot_ref_y = region.bottom();
-        const double span = static_cast<double>(bot_ref_y - top_ref_y);
-
-        for (int y = region.y; y < region.bottom(); ++y) {
-            const double t = static_cast<double>(y - top_ref_y) / span;
-            for (int x = region.x; x < region.right(); ++x) {
-                const uint8_t* tp = img.pixel_ptr(x, top_ref_y);
-                const uint8_t* bp = img.pixel_ptr(x, bot_ref_y);
-                uint8_t* p = img.pixel_ptr(x, y);
-                uint8_t bg[fvp::kBgr24BytesPerPixel]{};
-                for (size_t c = 0; c < fvp::kBgr24BytesPerPixel; ++c) {
-                    bg[c] = static_cast<uint8_t>(std::clamp(
-                        std::lround(tp[c] * (1.0 - t) + bp[c] * t),
-                        kChannelClampMin, kChannelClampMax));
-                }
-                if (p[0] > bg[0] + kBrightnessThreshold ||
-                    p[1] > bg[1] + kBrightnessThreshold ||
-                    p[2] > bg[2] + kBrightnessThreshold) {
-                    std::memcpy(p, bg, fvp::kBgr24BytesPerPixel);
-                }
-            }
-        }
-    }
-
-    static void patch_sheet1(fvp::NvsgImage& s1, const fvp::NvsgImage& s2_orig,
-                             const fvp::NvsgImage& s3_orig, const Font& font) {
+    {
         ImageCanvas canvas(s1);
-        const CrossSheetCopyStrategy from_s2(s2_orig);
-        const CrossSheetCopyStrategy from_s3(s3_orig);
-        const VerticalGradientRestoreStrategy v_grad;
-
-        from_s3.restore(canvas, Rect{70, 100, 1080, 345});
-        from_s2.restore(canvas, Rect{225, 480, 150, 20});
-        from_s3.restore(canvas, Rect{96, 480, 129, 20});
+        canvas.copy_rect_from(s3_orig, Rect{70, 100, 1080, 345});
+        canvas.copy_rect_from(s2_orig, Rect{225, 480, 150, 20});
+        canvas.copy_rect_from(s3_orig, Rect{96, 480, 129, 20});
         smooth_horizontal_seams(s1, 96, 225, 485, 499);
-        v_grad.restore(canvas, Rect{75, 480, 21, 20});
+        canvas.interpolate_vertical(Rect{75, 480, 21, 20});
         erase_bright_glyph_pixels(s1, Rect{470, 480, 172, 20});
 
-        from_s2.restore(canvas, Rect{918, 445, 150, 35});
-        from_s3.restore(canvas, Rect{918, 480, 150, 22});
-        from_s2.restore(canvas, Rect{918, 502, 150, 53});
+        canvas.copy_rect_from(s2_orig, Rect{918, 445, 150, 35});
+        canvas.copy_rect_from(s3_orig, Rect{918, 480, 150, 22});
+        canvas.copy_rect_from(s2_orig, Rect{918, 502, 150, 53});
 
-        patch_sidebar_and_title(canvas, font, "- System & Presentation Settings -");
+        patch_option_sidebar_and_title(canvas, font, "- System & Presentation Settings -");
 
-        const char* kCol1[kRowCount] = {
+        constexpr const char* kCol1[kOptRowCount] = {
             "* Display Mode",
             "* Right-Click Action",
             "* Auto-Move Mouse Cursor",
@@ -1013,7 +869,7 @@ private:
             "* Mouse Cursor Style",
             "* When Window is Inactive",
         };
-        const char* kCol2[kRowCount] = {
+        constexpr const char* kCol2[kOptRowCount] = {
             "* Window Transition Effect",
             "* Character Sprite Effect",
             "* Event & BG Transition Effect",
@@ -1022,29 +878,29 @@ private:
             "* Skip Effects on Advance",
         };
         constexpr int kCol3RowCount = 4;
-        const char* kCol3[kCol3RowCount] = {
+        constexpr const char* kCol3[kCol3RowCount] = {
             "* Weather & Nature Effects",
             "* Background Autofocus",
             "* Time-of-Day Filter Effect",
             "* Confirmation Dialogs",
         };
 
-        for (int r = 0; r < kRowCount; ++r) {
-            font.draw_left(canvas, Rect{kCol1X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol1[r], kHeaderStyle);
-            font.draw_left(canvas, Rect{kCol2X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol2[r], kHeaderStyle);
+        for (int r = 0; r < kOptRowCount; ++r) {
+            font.draw_left(canvas, Rect{kOptCol1X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol1[r], kOptHeaderStyle);
+            font.draw_left(canvas, Rect{kOptCol2X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol2[r], kOptHeaderStyle);
         }
         for (int r = 0; r < kCol3RowCount; ++r) {
-            font.draw_left(canvas, Rect{kCol3X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol3[r], kHeaderStyle);
+            font.draw_left(canvas, Rect{kOptCol3X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol3[r], kOptHeaderStyle);
         }
 
         constexpr int kCheckboxX = 920;
         constexpr int kCheckboxBoxHeight = 13;
         constexpr TextStyle kCheckboxStyle{
             13, true, Color::white(), {25, 15, 10, 215}, 1};
-        const std::pair<int, const char*> kCheckboxes[] = {
+        constexpr std::pair<int, const char*> kCheckboxes[] = {
             {360, "Quick Load"},
             {389, "Overwrite Save Data"},
             {418, "Delete Save Data"},
@@ -1059,24 +915,20 @@ private:
         }
     }
 
-    static void patch_sheet2(fvp::NvsgImage& s2, const fvp::NvsgImage& s3_orig,
-                             const Font& font) {
+    {
         ImageCanvas canvas(s2);
-        const CrossSheetCopyStrategy from_s3(s3_orig);
-        const VerticalGradientRestoreStrategy v_grad;
-
         constexpr int kUpperRowCount = 5;
         for (int r = 0; r < kUpperRowCount; ++r) {
-            from_s3.restore(canvas, Rect{75, kRowY[r] - 1, 1150, 20});
+            canvas.copy_rect_from(s3_orig, Rect{75, kOptRowY[r] - 1, 1150, 20});
         }
-        from_s3.restore(canvas, Rect{96, 480, 129, 20});
+        canvas.copy_rect_from(s3_orig, Rect{96, 480, 129, 20});
         smooth_horizontal_seams(s2, 96, 225, 485, 499);
-        v_grad.restore(canvas, Rect{75, 480, 21, 20});
-        from_s3.restore(canvas, Rect{865, 480, 210, 20});
+        canvas.interpolate_vertical(Rect{75, 480, 21, 20});
+        canvas.copy_rect_from(s3_orig, Rect{865, 480, 210, 20});
 
-        patch_sidebar_and_title(canvas, font, "- Volume & Message Settings -");
+        patch_option_sidebar_and_title(canvas, font, "- Volume & Message Settings -");
 
-        const char* kCol1[kRowCount] = {
+        constexpr const char* kCol1[kOptRowCount] = {
             "* Master Volume",
             "* BGM Volume",
             "* Voice Volume",
@@ -1084,14 +936,14 @@ private:
             "* Ambient Sound (BGV)",
             "* System Sound Volume",
         };
-        const char* kCol2[kUpperRowCount] = {
+        constexpr const char* kCol2[kUpperRowCount] = {
             "* Text Display Speed",
             "* Auto-Play Speed (Monologue)",
             "* Auto-Play Speed (Dialogue)",
             "* Message Font",
             "* Window Opacity",
         };
-        const char* kCol3[kRowCount] = {
+        constexpr const char* kCol3[kOptRowCount] = {
             "* Skip Mode",
             "* Ctrl Key Skip Mode",
             "* Effects on Read Text",
@@ -1100,74 +952,62 @@ private:
             "* Lower BGM During Voice",
         };
 
-        for (int r = 0; r < kRowCount; ++r) {
-            font.draw_left(canvas, Rect{kCol1X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol1[r], kHeaderStyle);
-            font.draw_left(canvas, Rect{kCol3X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol3[r], kHeaderStyle);
+        for (int r = 0; r < kOptRowCount; ++r) {
+            font.draw_left(canvas, Rect{kOptCol1X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol1[r], kOptHeaderStyle);
+            font.draw_left(canvas, Rect{kOptCol3X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol3[r], kOptHeaderStyle);
         }
         for (int r = 0; r < kUpperRowCount; ++r) {
-            font.draw_left(canvas, Rect{kCol2X, kRowY[r], 0, kHeaderBoxHeight},
-                           kCol2[r], kHeaderStyle);
+            font.draw_left(canvas, Rect{kOptCol2X, kOptRowY[r], 0, kOptHeaderBoxHeight},
+                           kCol2[r], kOptHeaderStyle);
         }
     }
 
-    static void patch_sheet3(fvp::NvsgImage& s3, const fvp::NvsgImage& s1_orig,
-                             const fvp::NvsgImage& s2_orig, const Font& font) {
+    {
         ImageCanvas canvas(s3);
-        const CrossSheetCopyStrategy from_s1(s1_orig);
-        const CrossSheetCopyStrategy from_s2(s2_orig);
+        canvas.copy_rect_from(s1_orig, Rect{75, 460, 280, 20});
+        canvas.copy_rect_from(s2_orig, Rect{865, 460, 245, 20});
 
-        from_s1.restore(canvas, Rect{75, 460, 280, 20});
-        from_s2.restore(canvas, Rect{865, 460, 245, 20});
-
-        patch_sidebar_and_title(canvas, font, "- Character Voice Volume Settings -");
+        patch_option_sidebar_and_title(canvas, font, "- Character Voice Volume Settings -");
 
         constexpr int kSheet3HeaderY = 461;
-        font.draw_left(canvas, Rect{kCol1X, kSheet3HeaderY, 0, kHeaderBoxHeight},
-                       "* Selected Character Text Color", kHeaderStyle);
-        font.draw_left(canvas, Rect{kCol3X, kSheet3HeaderY, 0, kHeaderBoxHeight},
-                       "* Selected Character Voice Volume", kHeaderStyle);
+        font.draw_left(canvas, Rect{kOptCol1X, kSheet3HeaderY, 0, kOptHeaderBoxHeight},
+                       "* Selected Character Text Color", kOptHeaderStyle);
+        font.draw_left(canvas, Rect{kOptCol3X, kSheet3HeaderY, 0, kOptHeaderBoxHeight},
+                       "* Selected Character Voice Volume", kOptHeaderStyle);
     }
-};
+
+    session.commit_image("opt_sheet1", s1);
+    session.commit_image("opt_sheet2", s2);
+    session.commit_image("opt_sheet3", s3);
+}
 
 // Patches the interactive option button sprite atlas (opt_parts) across all
 // three button states (Unselected sakura, Hovered peach, Selected white).
-class OptionPartsSpritePatchCommand final : public UiPatchCommand {
-public:
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        auto img = session.load_image("opt_parts");
-        const fvp::NvsgImage orig = img;
-        ImageCanvas canvas(img);
-        const Font& font = session.font();
+void patch_option_parts_sprites(ArchivePatchSession& session) {
+    constexpr uint8_t kUtilityButtonAlpha = 77;
+    constexpr uint8_t kSakuraButtonAlpha = 153;
+    constexpr int kButtonStates = 3;
+    constexpr int kStandardButtonHeight = 30;
+    constexpr int kButtonWidth2Opt = 190;
+    constexpr int kButtonWidth3Opt = 125;
+    constexpr int kButtonWidth4Opt = 93;
 
-        patch_top_page_tabs(canvas, font);
-
-        const UniformAlphaNeighborRestoreStrategy alpha77_restore(orig, kUtilityButtonAlpha);
-        patch_utility_buttons(canvas, alpha77_restore, font);
-        patch_standard_buttons(canvas, orig, font);
-
-        session.commit_image("opt_parts", img);
-    }
-
-private:
-    static constexpr uint8_t kUtilityButtonAlpha = 77;
-    static constexpr uint8_t kSakuraButtonAlpha = 153;
-    static constexpr int kButtonStates = 3;
-    static constexpr int kStandardButtonHeight = 30;
-    static constexpr int kButtonWidth2Opt = 190;
-    static constexpr int kButtonWidth3Opt = 125;
-    static constexpr int kButtonWidth4Opt = 93;
-
-    static constexpr Color kPeachFillColor{236, 204, 172, 255};
-    static constexpr Color kBrownTextColor{41, 24, 16, 255};
-    static constexpr TextStyle kUnselectedTextStyle{
+    constexpr Color kPeachFillColor{236, 204, 172, 255};
+    constexpr Color kBrownTextColor{41, 24, 16, 255};
+    constexpr TextStyle kUnselectedTextStyle{
         13, true, Color::white(), {25, 15, 10, 190}, 1};
-    static constexpr TextStyle kActiveTextStyle{
+    constexpr TextStyle kActiveTextStyle{
         13, true, kBrownTextColor, Color::transparent(), 0};
 
-    static void patch_top_page_tabs(ImageCanvas& canvas, const Font& font) {
+    auto img = session.load_image("opt_parts");
+    const fvp::NvsgImage orig = img;
+    ImageCanvas canvas(img);
+    const Font& font = session.font();
+
+    // 1. Top page tabs.
+    {
         constexpr int kTabWidth = 205;
         constexpr int kTabHeight = 20;
         constexpr int kTabIconWidth = 36;
@@ -1178,24 +1018,21 @@ private:
             {250, 250, 249, 122},
             Color::white(),
         };
-
         struct TabSpec {
             int x_base;
             int y0;
             const char* label;
         };
-        const TabSpec kTabs[] = {
+        constexpr TabSpec kTabs[] = {
             {0, 0, "System & Effects"},
             {615, 0, "Volume & Text"},
             {0, 20, "Character Voice"},
         };
-
         for (const auto& tab : kTabs) {
             for (int s = 0; s < kButtonStates; ++s) {
                 const int sx = tab.x_base + s * kTabWidth;
                 canvas.fill_rect(
-                    Rect{sx + kTabIconWidth, tab.y0 + 1,
-                         kTabLabelWidth, kTabHeight - 2},
+                    Rect{sx + kTabIconWidth, tab.y0 + 1, kTabLabelWidth, kTabHeight - 2},
                     kTabStateFill[s]);
                 font.draw_centered(
                     canvas,
@@ -1206,82 +1043,59 @@ private:
         }
     }
 
-    static void patch_utility_buttons(ImageCanvas& canvas,
-                                      const BackgroundRestoreStrategy& alpha77_restore,
-                                      const Font& font) {
-        constexpr Rect kResetState0Rect{0, 60, 150, 28};
-        constexpr Rect kResetState1Fill{151, 61, 148, 25};
-        constexpr Rect kResetState2Fill{301, 61, 148, 25};
-        alpha77_restore.restore(canvas, kResetState0Rect);
-        canvas.fill_rect(kResetState1Fill, kPeachFillColor);
-        canvas.fill_rect(kResetState2Fill, Color::white());
-        font.draw_centered(canvas, Rect{0, 60, 150, 28}, "Reset Defaults",
-                           kUnselectedTextStyle);
-        font.draw_centered(canvas, Rect{150, 60, 150, 28}, "Reset Defaults",
-                           kActiveTextStyle);
-        font.draw_centered(canvas, Rect{300, 60, 150, 28}, "Reset Defaults",
-                           kActiveTextStyle);
-
-        constexpr Rect kFontState0Rect{285, 534, 100, 30};
-        constexpr Rect kFontState1Fill{671, 535, 98, 28};
-        constexpr Rect kFontState2Fill{771, 535, 98, 28};
-        alpha77_restore.restore(canvas, kFontState0Rect);
-        canvas.fill_rect(kFontState1Fill, kPeachFillColor);
-        canvas.fill_rect(kFontState2Fill, Color::white());
-        font.draw_centered(canvas, Rect{285, 534, 100, 30}, "Select Font",
-                           kUnselectedTextStyle);
-        font.draw_centered(canvas, Rect{670, 534, 100, 30}, "Select Font",
-                           kActiveTextStyle);
-        font.draw_centered(canvas, Rect{770, 534, 100, 30}, "Select Font",
-                           kActiveTextStyle);
+    // 2. Utility buttons (alpha == 77 unselected background).
+    {
+        struct UtilityButtonSpec {
+            const char* label;
+            Rect state0_box;
+            int state1_x;
+            int state2_x;
+            int fill_height;
+        };
+        constexpr UtilityButtonSpec kUtilityButtons[] = {
+            {"Reset Defaults", Rect{0, 60, 150, 28}, 150, 300, 25},
+            {"Select Font", Rect{285, 534, 100, 30}, 670, 770, 28},
+        };
+        for (const auto& btn : kUtilityButtons) {
+            const int w = btn.state0_box.width;
+            const int h = btn.state0_box.height;
+            const int y0 = btn.state0_box.y;
+            restore_uniform_alpha_region(canvas, orig, btn.state0_box, kUtilityButtonAlpha);
+            canvas.fill_rect(Rect{btn.state1_x + 1, y0 + 1, w - 2, btn.fill_height},
+                             kPeachFillColor);
+            canvas.fill_rect(Rect{btn.state2_x + 1, y0 + 1, w - 2, btn.fill_height},
+                             Color::white());
+            font.draw_centered(canvas, btn.state0_box, btn.label, kUnselectedTextStyle);
+            font.draw_centered(canvas, Rect{btn.state1_x, y0, w, h}, btn.label, kActiveTextStyle);
+            font.draw_centered(canvas, Rect{btn.state2_x, y0, w, h}, btn.label, kActiveTextStyle);
+        }
     }
 
-    static void paint_three_state_button(ImageCanvas& canvas, const Font& font,
-                                         const MultiOriginButtonTemplate& tpl,
-                                         int x_base, int y0, int w,
-                                         const char* label) {
-        tpl.stamp_onto(canvas, x_base, y0);
-        canvas.fill_rect(Rect{x_base + w + 1, y0 + 1, w - 2, kStandardButtonHeight - 2},
-                         kPeachFillColor);
-        canvas.fill_rect(Rect{x_base + 2 * w + 1, y0 + 1, w - 2, kStandardButtonHeight - 2},
-                         Color::white());
-
-        font.draw_centered(canvas, Rect{x_base, y0, w, kStandardButtonHeight},
-                           label, kUnselectedTextStyle);
-        font.draw_centered(canvas, Rect{x_base + w, y0, w, kStandardButtonHeight},
-                           label, kActiveTextStyle);
-        font.draw_centered(canvas, Rect{x_base + 2 * w, y0, w, kStandardButtonHeight},
-                           label, kActiveTextStyle);
-    }
-
-    static void patch_standard_buttons(ImageCanvas& canvas,
-                                       const fvp::NvsgImage& orig,
-                                       const Font& font) {
-        std::vector<std::pair<int, int>> orig_190;
-        for (int y0 : {118, 148, 238, 358, 388, 418, 448}) {
-            orig_190.emplace_back(0, y0);
-            orig_190.emplace_back(570, y0);
-        }
-        std::vector<std::pair<int, int>> orig_125;
-        for (int y0 : {88, 208, 268, 328}) {
-            orig_125.emplace_back(0, y0);
-            orig_125.emplace_back(375, y0);
-            orig_125.emplace_back(750, y0);
-        }
-        std::vector<std::pair<int, int>> orig_93;
-        for (int y0 : {178, 298}) {
-            orig_93.emplace_back(0, y0);
-            orig_93.emplace_back(279, y0);
-            orig_93.emplace_back(558, y0);
-            orig_93.emplace_back(837, y0);
-        }
+    // 3. Standard 2/3/4-option sakura buttons.
+    {
+        constexpr std::pair<int, int> kOrigins190[] = {
+            {0, 118}, {570, 118}, {0, 148}, {570, 148}, {0, 238}, {570, 238},
+            {0, 358}, {570, 358}, {0, 388}, {570, 388}, {0, 418}, {570, 418},
+            {0, 448}, {570, 448},
+        };
+        constexpr std::pair<int, int> kOrigins125[] = {
+            {0, 88},  {375, 88},  {750, 88},  {0, 208}, {375, 208}, {750, 208},
+            {0, 268}, {375, 268}, {750, 268}, {0, 328}, {375, 328}, {750, 328},
+        };
+        constexpr std::pair<int, int> kOrigins93[] = {
+            {0, 178}, {279, 178}, {558, 178}, {837, 178},
+            {0, 298}, {279, 298}, {558, 298}, {837, 298},
+        };
 
         const MultiOriginButtonTemplate tpl_190(
-            orig, kButtonWidth2Opt, kStandardButtonHeight, kSakuraButtonAlpha, orig_190);
+            orig, kButtonWidth2Opt, kStandardButtonHeight, kSakuraButtonAlpha,
+            kOrigins190, std::size(kOrigins190));
         const MultiOriginButtonTemplate tpl_125(
-            orig, kButtonWidth3Opt, kStandardButtonHeight, kSakuraButtonAlpha, orig_125);
+            orig, kButtonWidth3Opt, kStandardButtonHeight, kSakuraButtonAlpha,
+            kOrigins125, std::size(kOrigins125));
         const MultiOriginButtonTemplate tpl_93(
-            orig, kButtonWidth4Opt, kStandardButtonHeight, kSakuraButtonAlpha, orig_93);
+            orig, kButtonWidth4Opt, kStandardButtonHeight, kSakuraButtonAlpha,
+            kOrigins93, std::size(kOrigins93));
 
         struct ButtonSpec {
             int x_base;
@@ -1289,7 +1103,7 @@ private:
             int width;
             const char* label;
         };
-        const ButtonSpec kSpecs[] = {
+        constexpr ButtonSpec kSpecs[] = {
             {0, 88, kButtonWidth3Opt, "Windowed"},
             {375, 88, kButtonWidth3Opt, "Full Screen"},
             {750, 88, kButtonWidth3Opt, "Fixed Aspect"},
@@ -1331,406 +1145,379 @@ private:
                 (spec.width == kButtonWidth2Opt)
                     ? tpl_190
                     : (spec.width == kButtonWidth3Opt) ? tpl_125 : tpl_93;
-            paint_three_state_button(canvas, font, tpl, spec.x_base, spec.y0,
-                                     spec.width, spec.label);
+            const int x_base = spec.x_base;
+            const int y0 = spec.y0;
+            const int w = spec.width;
+            tpl.stamp_onto(canvas, x_base, y0);
+            canvas.fill_rect(Rect{x_base + w + 1, y0 + 1, w - 2, kStandardButtonHeight - 2},
+                             kPeachFillColor);
+            canvas.fill_rect(Rect{x_base + 2 * w + 1, y0 + 1, w - 2, kStandardButtonHeight - 2},
+                             Color::white());
+            font.draw_centered(canvas, Rect{x_base, y0, w, kStandardButtonHeight},
+                               spec.label, kUnselectedTextStyle);
+            font.draw_centered(canvas, Rect{x_base + w, y0, w, kStandardButtonHeight},
+                               spec.label, kActiveTextStyle);
+            font.draw_centered(canvas, Rect{x_base + 2 * w, y0, w, kStandardButtonHeight},
+                               spec.label, kActiveTextStyle);
         }
     }
+
+    session.commit_image("opt_parts", img);
+}
+
+struct PortraitCellSpec {
+    int bx;
+    int by;
+    const char* name;
+    bool no_portrait;
 };
+
+void patch_portrait_sheet(fvp::NvsgImage& img, const Font& font,
+                          const PortraitCellSpec* cells, size_t cell_count) {
+    constexpr int kNameFontSizePx = 11;
+    constexpr int kGapPaddingPx = 5;
+    constexpr int kCellCenterX = 67;
+    constexpr int kMinGapX = 4;
+    constexpr int kMaxGapX = 130;
+    constexpr int kBlockStrideX = 270;
+    constexpr int kBlockStrideY = 330;
+    constexpr int kStateCount = 3;
+    constexpr int kStateOffsets[kStateCount][2] = {{0, 0}, {135, 0}, {0, 165}};
+
+    constexpr int kUpperGlyphEraseStartDy = 152;
+    constexpr int kUpperGlyphEraseEndDy = 157;
+    constexpr int kUpperGlyphEraseStartDx = 14;
+    constexpr int kUpperGlyphEraseEndDx = 121;
+    constexpr int kPortraitSampleDy = 151;
+
+    constexpr int kBarStartDy = 158;
+    constexpr int kBarEndDy = 164;
+    constexpr int kBarStartDx = 1;
+    constexpr int kBarEndDx = 133;
+    constexpr int kNameplateWidth = 135;
+    constexpr int kNameplateHeight = 13;
+
+    constexpr uint8_t kCutoutBgBgra[fvp::kBgra32BytesPerPixel] = {16, 24, 41, 3};
+    constexpr Color kSelectedFg{236, 204, 172, 255};
+    constexpr Color kNameOutline{41, 24, 16, 255};
+
+    ImageCanvas canvas(img);
+    for (size_t idx = 0; idx < cell_count; ++idx) {
+        const PortraitCellSpec& cell = cells[idx];
+        const int tw = font.measure_width(cell.name, kNameFontSizePx, true);
+        const int gap_half = tw / 2 + kGapPaddingPx;
+        const int gap_x0 = std::max(kMinGapX, kCellCenterX - gap_half);
+        const int gap_x1 = std::min(kMaxGapX, kCellCenterX + gap_half);
+
+        for (int s = 0; s < kStateCount; ++s) {
+            const int cx = cell.bx * kBlockStrideX + kStateOffsets[s][0];
+            const int cy = cell.by * kBlockStrideY + kStateOffsets[s][1];
+
+            for (int dy = kUpperGlyphEraseStartDy; dy <= kUpperGlyphEraseEndDy; ++dy) {
+                for (int dx = kUpperGlyphEraseStartDx; dx <= kUpperGlyphEraseEndDx; ++dx) {
+                    uint8_t* p = img.pixel_ptr(cx + dx, cy + dy);
+                    const uint8_t* src_px = cell.no_portrait
+                                                ? kCutoutBgBgra
+                                                : img.pixel_ptr(cx + dx, cy + kPortraitSampleDy);
+                    std::memcpy(p, src_px, fvp::kBgra32BytesPerPixel);
+                }
+            }
+
+            const uint8_t bar_px[fvp::kBgra32BytesPerPixel] = {
+                static_cast<uint8_t>(s == 1 ? 172 : 255),
+                static_cast<uint8_t>(s == 1 ? 204 : 255),
+                static_cast<uint8_t>(s == 1 ? 236 : 255),
+                255,
+            };
+            for (int dy = kBarStartDy; dy <= kBarEndDy; ++dy) {
+                for (int dx = kBarStartDx; dx <= kBarEndDx; ++dx) {
+                    uint8_t* p = img.pixel_ptr(cx + dx, cy + dy);
+                    const uint8_t* src_px =
+                        (dx >= gap_x0 && dx <= gap_x1) ? kCutoutBgBgra : bar_px;
+                    std::memcpy(p, src_px, fvp::kBgra32BytesPerPixel);
+                }
+            }
+
+            const TextStyle style{
+                kNameFontSizePx,
+                true,
+                (s == 1) ? kSelectedFg : Color::white(),
+                kNameOutline,
+                1,
+            };
+            font.draw_centered(
+                canvas,
+                Rect{cx, cy + kPortraitSampleDy, kNameplateWidth, kNameplateHeight},
+                cell.name, style);
+        }
+    }
+}
 
 // Patches the character voice portrait nameplate grids (opt_s_pts1..2,
 // opt_m_pts1..2, opt_o_pts1..2, opt_v_pts1..2).
-class CharacterPortraitGridPatchCommand final : public UiPatchCommand {
-public:
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        const Font& font = session.font();
-        const std::tuple<const char*, bool, bool> kPortraitSheets[] = {
-            {"opt_s_pts1", false, false},
-            {"opt_s_pts2", true, false},
-            {"opt_m_pts1", false, false},
-            {"opt_m_pts2", true, true},
-            {"opt_o_pts1", false, false},
-            {"opt_o_pts2", true, true},
-            {"opt_v_pts1", false, false},
-            {"opt_v_pts2", true, false},
-        };
-        for (const auto& [name, is_pts2, has_other] : kPortraitSheets) {
-            auto img = session.load_image(name);
-            patch_portrait_sheet(img, font, is_pts2, has_other);
-            session.commit_image(name, img);
-        }
-    }
+void patch_character_portrait_grids(ArchivePatchSession& session) {
+    static constexpr PortraitCellSpec kPts1Cells[] = {
+        {0, 0, "Kuro", false},
+        {1, 0, "Haru", false},
+        {2, 0, "Chiwa", false},
+        {3, 0, "Himeori", false},
+        {0, 1, "Mashiro", false},
+        {1, 1, "Toya", false},
+        {2, 1, "Asahi", false},
+        {3, 1, "Azusaki", false},
+    };
+    static constexpr PortraitCellSpec kPts2Cells[] = {
+        {0, 0, "Nana", false},
+        {1, 0, "Tomohito", false},
+        {2, 0, "Sol", false},
+        {3, 0, "Nacht", false},
+        {0, 1, "Taiga", false},
+        {1, 1, "Other Male", true},
+        {2, 1, "Other Female", true},
+    };
+    constexpr size_t kPts2VoiceOnlyCount = 5u;
 
-private:
-    struct CellName {
-        int bx;
-        int by;
-        const char* name;
-        bool no_portrait;
+    struct PortraitSheetSpec {
+        const char* archive_name;
+        const PortraitCellSpec* cells;
+        size_t cell_count;
+    };
+    static constexpr PortraitSheetSpec kPortraitSheets[] = {
+        {"opt_s_pts1", kPts1Cells, std::size(kPts1Cells)},
+        {"opt_s_pts2", kPts2Cells, kPts2VoiceOnlyCount},
+        {"opt_m_pts1", kPts1Cells, std::size(kPts1Cells)},
+        {"opt_m_pts2", kPts2Cells, std::size(kPts2Cells)},
+        {"opt_o_pts1", kPts1Cells, std::size(kPts1Cells)},
+        {"opt_o_pts2", kPts2Cells, std::size(kPts2Cells)},
+        {"opt_v_pts1", kPts1Cells, std::size(kPts1Cells)},
+        {"opt_v_pts2", kPts2Cells, kPts2VoiceOnlyCount},
     };
 
-    static std::vector<CellName> build_cell_roster(bool is_pts2, bool has_other_gender) {
-        if (!is_pts2) {
-            return {
-                {0, 0, "Kuro", false},
-                {1, 0, "Haru", false},
-                {2, 0, "Chiwa", false},
-                {3, 0, "Himeori", false},
-                {0, 1, "Mashiro", false},
-                {1, 1, "Toya", false},
-                {2, 1, "Asahi", false},
-                {3, 1, "Azusaki", false},
-            };
-        }
-        std::vector<CellName> cells = {
-            {0, 0, "Nana", false},
-            {1, 0, "Tomohito", false},
-            {2, 0, "Sol", false},
-            {3, 0, "Nacht", false},
-            {0, 1, "Taiga", false},
-        };
-        if (has_other_gender) {
-            cells.push_back({1, 1, "Other Male", true});
-            cells.push_back({2, 1, "Other Female", true});
-        }
-        return cells;
+    const Font& font = session.font();
+    for (const auto& sheet : kPortraitSheets) {
+        auto img = session.load_image(sheet.archive_name);
+        patch_portrait_sheet(img, font, sheet.cells, sheet.cell_count);
+        session.commit_image(sheet.archive_name, img);
     }
+}
 
-    static void patch_portrait_sheet(fvp::NvsgImage& img, const Font& font,
-                                     bool is_pts2, bool has_other_gender) {
-        constexpr int kNameFontSizePx = 11;
-        constexpr int kGapPaddingPx = 5;
-        constexpr int kCellCenterX = 67;
-        constexpr int kMinGapX = 4;
-        constexpr int kMaxGapX = 130;
-        constexpr int kBlockStrideX = 270;
-        constexpr int kBlockStrideY = 330;
-        constexpr int kStateCount = 3;
-        constexpr int kStateOffsets[kStateCount][2] = {{0, 0}, {135, 0}, {0, 165}};
+void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
+                             std::initializer_list<const char*> lines) {
+    constexpr int kMinLineHeight = 14;
+    constexpr int kMaxLineHeight = 20;
+    constexpr int kCompactLineThreshold = 16;
+    constexpr int kCompactFontSizePx = 12;
+    constexpr int kStandardFontSizePx = 13;
+    constexpr int kLeftMarginX = 2;
 
-        constexpr int kUpperGlyphEraseStartDy = 152;
-        constexpr int kUpperGlyphEraseEndDy = 157;
-        constexpr int kUpperGlyphEraseStartDx = 14;
-        constexpr int kUpperGlyphEraseEndDx = 121;
-        constexpr int kPortraitSampleDy = 151;
-
-        constexpr int kBarStartDy = 158;
-        constexpr int kBarEndDy = 164;
-        constexpr int kBarStartDx = 1;
-        constexpr int kBarEndDx = 133;
-        constexpr int kNameplateWidth = 135;
-        constexpr int kNameplateHeight = 13;
-
-        constexpr uint8_t kCutoutBgBgra[fvp::kBgra32BytesPerPixel] = {16, 24, 41, 3};
-        constexpr Color kSelectedFg{236, 204, 172, 255};
-        constexpr Color kNameOutline{41, 24, 16, 255};
-
-        ImageCanvas canvas(img);
-        const auto cells = build_cell_roster(is_pts2, has_other_gender);
-
-        for (const auto& cell : cells) {
-            const int tw = font.measure_width(cell.name, kNameFontSizePx, true);
-            const int gap_half = tw / 2 + kGapPaddingPx;
-            const int gap_x0 = std::max(kMinGapX, kCellCenterX - gap_half);
-            const int gap_x1 = std::min(kMaxGapX, kCellCenterX + gap_half);
-
-            for (int s = 0; s < kStateCount; ++s) {
-                const int cx = cell.bx * kBlockStrideX + kStateOffsets[s][0];
-                const int cy = cell.by * kBlockStrideY + kStateOffsets[s][1];
-
-                for (int dy = kUpperGlyphEraseStartDy; dy <= kUpperGlyphEraseEndDy; ++dy) {
-                    for (int dx = kUpperGlyphEraseStartDx; dx <= kUpperGlyphEraseEndDx; ++dx) {
-                        uint8_t* p = img.pixel_ptr(cx + dx, cy + dy);
-                        if (cell.no_portrait) {
-                            std::memcpy(p, kCutoutBgBgra, fvp::kBgra32BytesPerPixel);
-                        } else {
-                            const uint8_t* top_p =
-                                img.pixel_ptr(cx + dx, cy + kPortraitSampleDy);
-                            std::memcpy(p, top_p, fvp::kBgra32BytesPerPixel);
-                        }
-                    }
-                }
-
-                const uint8_t bar_px[fvp::kBgra32BytesPerPixel] = {
-                    static_cast<uint8_t>(s == 1 ? 172 : 255),
-                    static_cast<uint8_t>(s == 1 ? 204 : 255),
-                    static_cast<uint8_t>(s == 1 ? 236 : 255),
-                    255,
-                };
-                for (int dy = kBarStartDy; dy <= kBarEndDy; ++dy) {
-                    for (int dx = kBarStartDx; dx <= kBarEndDx; ++dx) {
-                        uint8_t* p = img.pixel_ptr(cx + dx, cy + dy);
-                        const uint8_t* src_px =
-                            (dx >= gap_x0 && dx <= gap_x1) ? kCutoutBgBgra : bar_px;
-                        std::memcpy(p, src_px, fvp::kBgra32BytesPerPixel);
-                    }
-                }
-
-                const TextStyle style{
-                    kNameFontSizePx,
-                    true,
-                    (s == 1) ? kSelectedFg : Color::white(),
-                    kNameOutline,
-                    1,
-                };
-                font.draw_centered(
-                    canvas,
-                    Rect{cx, cy + kPortraitSampleDy, kNameplateWidth, kNameplateHeight},
-                    cell.name, style);
-            }
-        }
+    ImageCanvas canvas(img);
+    canvas.clear_transparent();
+    const int n = static_cast<int>(lines.size());
+    if (n == 0) {
+        return;
     }
-};
+    const int line_h = std::min(
+        kMaxLineHeight, std::max(kMinLineHeight, canvas.height() / n));
+    const int px_size =
+        (line_h <= kCompactLineThreshold) ? kCompactFontSizePx : kStandardFontSizePx;
+    const TextStyle style{px_size, true, Color::white(), {25, 15, 10, 220}, 1};
+
+    int y = std::max(0, (canvas.height() - n * line_h) / 2);
+    for (const char* line : lines) {
+        if (line[0] != '\0') {
+            font.draw_left(canvas, Rect{kLeftMarginX, y, 0, line_h}, line, style);
+        }
+        y += line_h;
+    }
+}
 
 // Patches hover tooltip descriptions (opt_001..016, opt_101..117, opt_201),
 // floating control bar tooltips (fc_*_help), and system menu descriptions (sys_*_M).
-class TooltipAndSystemMenuPatchCommand final : public UiPatchCommand {
-public:
-    // ACCESSORS
-    void execute(ArchivePatchSession& session) const override {
-        const Font& font = session.font();
+void patch_tooltips_and_system_menus(ArchivePatchSession& session) {
+    const Font& font = session.font();
 
-        const std::pair<const char*, std::vector<std::string>> kOptTooltips[] = {
-            {"opt_001",
-             {"Display Mode",
-              "  Windowed     : Run the game in a desktop window.",
-              "  Full Screen  : Run in full screen (exits full screen when unfocused).",
-              "  Fixed Aspect : Run in full screen and remain full screen when unfocused."}},
-            {"opt_002",
-             {"Right-Click Action",
-              "  Hide Window : Temporarily hide the message window on right-click.",
-              "  Open Menu   : Open the system menu on right-click."}},
-            {"opt_003",
-             {"Auto-Move Mouse Cursor",
-              "  Off : Do not move the mouse cursor when choices or dialogs appear.",
-              "  On  : Automatically snap the cursor to choices and dialogs."}},
-            {"opt_004",
-             {"Auto-Hide Mouse Cursor",
-              "  Never  : Always keep the mouse cursor visible.",
-              "  5 Sec  : Hide the cursor after 5 seconds of inactivity.",
-              "  10 Sec : Hide the cursor after 10 seconds of inactivity.",
-              "  20 Sec : Hide the cursor after 20 seconds of inactivity."}},
-            {"opt_005",
-             {"Mouse Cursor Style",
-              "  System : Use the standard Windows mouse cursor.",
-              "  Type 1 : Use custom cursor design 1.",
-              "  Type 2 : Use custom cursor design 2."}},
-            {"opt_006",
-             {"When Window is Inactive",
-              "  Stop     : Pause the game while the window is unfocused.",
-              "  Continue : Keep the game running while unfocused."}},
-            {"opt_007",
-             {"Window Transition Effect",
-              "  Normal : Animate the message window at normal speed.",
-              "  Fast   : Animate the message window at fast speed.",
-              "  Off    : Show and hide the message window instantly."}},
-            {"opt_008",
-             {"Character Sprite Effect",
-              "  Normal : Animate character sprites at normal speed.",
-              "  Fast   : Animate character sprites at fast speed.",
-              "  Off    : Switch character sprites instantly."}},
-            {"opt_009",
-             {"Event & BG Transition Effect",
-              "  Normal : Animate CGs and backgrounds at normal speed.",
-              "  Fast   : Animate CGs and backgrounds at fast speed.",
-              "  Off    : Switch CGs and backgrounds instantly."}},
-            {"opt_010",
-             {"Camera Viewpoint Effect",
-              "  Normal : Play camera pan and perspective effects at normal speed.",
-              "  Fast   : Play camera effects at fast speed.",
-              "  Off    : Disable camera viewpoint effects."}},
-            {"opt_011",
-             {"FVP Zoom Effect",
-              "  All      : Enable dynamic zoom effects in all scenes.",
-              "  Events   : Enable dynamic zoom effects in normal events only.",
-              "  H-Scenes : Enable dynamic zoom effects in H-scenes only.",
-              "  Off      : Disable dynamic zoom effects."}},
-            {"opt_012",
-             {"Skip Effects on Advance",
-              "  Space Only : Only skip active effects when pressing Space.",
-              "  All Inputs : Skip active effects on any click or key press.",
-              "  Off        : Do not skip active effects when advancing."}},
-            {"opt_013",
-             {"Weather & Nature Effects",
-              "  On  : Enable animated weather and nature effects.",
-              "  Off : Disable weather and nature effects."}},
-            {"opt_014",
-             {"Background Autofocus",
-              "  On  : Enable background depth-of-field blur effects.",
-              "  Off : Disable background autofocus blur."}},
-            {"opt_015",
-             {"Time-of-Day Filter Effect",
-              "  On  : Apply evening/night lighting filters to character sprites.",
-              "  Off : Disable time-of-day sprite lighting filters."}},
-            {"opt_016",
-             {"Confirmation Dialogs",
-              "  Checked   : Show a confirmation prompt for this action.",
-              "  Unchecked : Perform the action immediately without asking."}},
-            {"opt_101",
-             {"Master Volume",
-              "  0 - 100% : Adjust overall game audio volume."}},
-            {"opt_102",
-             {"BGM Volume",
-              "  0 - 100% : Adjust background music volume."}},
-            {"opt_103",
-             {"Voice Volume",
-              "  0 - 100% : Adjust character voice volume."}},
-            {"opt_104",
-             {"Sound Effects (SE)",
-              "  0 - 100% : Adjust sound effect volume."}},
-            {"opt_105",
-             {"Ambient Sound (BGV)",
-              "  0 - 100% : Adjust ambient background sound volume."}},
-            {"opt_106",
-             {"System Sound Volume",
-              "  0 - 100% : Adjust system UI sound effect volume."}},
-            {"opt_107",
-             {"Text Display Speed",
-              "  1 - 10 spd : Adjust message text display speed."}},
-            {"opt_108",
-             {"Auto-Play Speed (Monologue)",
-              "  1 - 10 spd : Adjust auto-advance speed for narration."}},
-            {"opt_109",
-             {"Auto-Play Speed (Dialogue)",
-              "  1 - 10 spd : Adjust auto-advance speed for voiced lines."}},
-            {"opt_110",
-             {"Message Font",
-              "  Select Font : Change the font used for game text."}},
-            {"opt_111",
-             {"Window Opacity",
-              "  0 - 255 : Adjust the opacity of the message window."}},
-            {"opt_112",
-             {"Skip Mode",
-              "  Read Text Only : Only skip previously read scenes.",
-              "  All Text       : Skip both read and unread text."}},
-            {"opt_113",
-             {"Ctrl Key Skip Mode",
-              "  Read Text Only : Holding Ctrl only skips previously read text.",
-              "  All Text       : Holding Ctrl skips all text including unread lines."}},
-            {"opt_114",
-             {"Effects on Read Text",
-              "  Play Effects : Play screen transitions normally on read text.",
-              "  Skip Effects : Omit transition effects on previously read text."}},
-            {"opt_115",
-             {"Cancel Skip/Auto at Choices",
-              "  Keep Active      : Continue Skip or Auto-Play after picking a choice.",
-              "  Cancel at Choice : Stop Skip and Auto-Play when a choice appears."}},
-            {"opt_116",
-             {"Stop Voice on Advance",
-              "  Stop     : Stop current voice line when advancing text.",
-              "  Continue : Let voice playback finish after advancing text."}},
-            {"opt_117",
-             {"Lower BGM During Voice",
-              "  Lower BGM : Reduce BGM volume while a character is speaking.",
-              "  Keep BGM  : Keep BGM at normal volume during voice playback."}},
-            {"opt_201",
-             {"Selected Character Text Color & Voice Volume",
-              "  R (0 - 255) : Adjust red component of character's dialogue text.",
-              "  G (0 - 255) : Adjust green component of character's dialogue text.",
-              "  B (0 - 255) : Adjust blue component of character's dialogue text.",
-              "  0 - 100%    : Adjust voice playback volume for the selected character."}},
-        };
-        for (const auto& [name, lines] : kOptTooltips) {
-            auto img = session.load_image(name);
-            patch_multiline_tooltip(img, font, lines);
-            session.commit_image(name, img);
-        }
-
-        const std::pair<const char*, const char*> kFcHelps[] = {
-            {"fc_back_help", "Backlog"},
-            {"fc_load_help", "Load"},
-            {"fc_lock_help", "Lock Bar"},
-            {"fc_play_help", "Auto-Play"},
-            {"fc_qload_help", "Quick Load"},
-            {"fc_qsave_help", "Quick Save"},
-            {"fc_save_help", "Save"},
-            {"fc_skip_help", "Skip"},
-            {"fc_system_help", "System Menu"},
-            {"fc_voice_help", "Replay Voice"},
-            {"fc_wincls_help", "Hide Window"},
-        };
-        for (const auto& [name, label] : kFcHelps) {
-            auto img = session.load_image(name);
-            patch_centered_banner(img, font, label, kFcHelpStyle);
-            session.commit_image(name, img);
-        }
-
-        const std::pair<const char*, const char*> kSysDescriptions[] = {
-            {"sys_config_M", "- Change settings -"},
-            {"sys_exit_M", "- Exit the game -"},
-            {"sys_hidewin_M", "- Hide message window -"},
-            {"sys_load_M", "- Load save data -"},
-            {"sys_return_M", "- Return to game -"},
-            {"sys_save_M", "- Save progress -"},
-            {"sys_title_M", "- Return to title -"},
-            {"sys_undo_M", "- Return to previous scene -"},
-        };
-        for (const auto& [name, label] : kSysDescriptions) {
-            auto img = session.load_image(name);
-            patch_centered_banner(img, font, label, kSysDescriptionStyle);
-            session.commit_image(name, img);
-        }
+    const std::pair<const char*, std::initializer_list<const char*>> kOptTooltips[] = {
+        {"opt_001",
+         {"Display Mode",
+          "  Windowed     : Run the game in a desktop window.",
+          "  Full Screen  : Run in full screen (exits full screen when unfocused).",
+          "  Fixed Aspect : Run in full screen and remain full screen when unfocused."}},
+        {"opt_002",
+         {"Right-Click Action",
+          "  Hide Window : Temporarily hide the message window on right-click.",
+          "  Open Menu   : Open the system menu on right-click."}},
+        {"opt_003",
+         {"Auto-Move Mouse Cursor",
+          "  Off : Do not move the mouse cursor when choices or dialogs appear.",
+          "  On  : Automatically snap the cursor to choices and dialogs."}},
+        {"opt_004",
+         {"Auto-Hide Mouse Cursor",
+          "  Never  : Always keep the mouse cursor visible.",
+          "  5 Sec  : Hide the cursor after 5 seconds of inactivity.",
+          "  10 Sec : Hide the cursor after 10 seconds of inactivity.",
+          "  20 Sec : Hide the cursor after 20 seconds of inactivity."}},
+        {"opt_005",
+         {"Mouse Cursor Style",
+          "  System : Use the standard Windows mouse cursor.",
+          "  Type 1 : Use custom cursor design 1.",
+          "  Type 2 : Use custom cursor design 2."}},
+        {"opt_006",
+         {"When Window is Inactive",
+          "  Stop     : Pause the game while the window is unfocused.",
+          "  Continue : Keep the game running while unfocused."}},
+        {"opt_007",
+         {"Window Transition Effect",
+          "  Normal : Animate the message window at normal speed.",
+          "  Fast   : Animate the message window at fast speed.",
+          "  Off    : Show and hide the message window instantly."}},
+        {"opt_008",
+         {"Character Sprite Effect",
+          "  Normal : Animate character sprites at normal speed.",
+          "  Fast   : Animate character sprites at fast speed.",
+          "  Off    : Switch character sprites instantly."}},
+        {"opt_009",
+         {"Event & BG Transition Effect",
+          "  Normal : Animate CGs and backgrounds at normal speed.",
+          "  Fast   : Animate CGs and backgrounds at fast speed.",
+          "  Off    : Switch CGs and backgrounds instantly."}},
+        {"opt_010",
+         {"Camera Viewpoint Effect",
+          "  Normal : Play camera pan and perspective effects at normal speed.",
+          "  Fast   : Play camera effects at fast speed.",
+          "  Off    : Disable camera viewpoint effects."}},
+        {"opt_011",
+         {"FVP Zoom Effect",
+          "  All      : Enable dynamic zoom effects in all scenes.",
+          "  Events   : Enable dynamic zoom effects in normal events only.",
+          "  H-Scenes : Enable dynamic zoom effects in H-scenes only.",
+          "  Off      : Disable dynamic zoom effects."}},
+        {"opt_012",
+         {"Skip Effects on Advance",
+          "  Space Only : Only skip active effects when pressing Space.",
+          "  All Inputs : Skip active effects on any click or key press.",
+          "  Off        : Do not skip active effects when advancing."}},
+        {"opt_013",
+         {"Weather & Nature Effects",
+          "  On  : Enable animated weather and nature effects.",
+          "  Off : Disable weather and nature effects."}},
+        {"opt_014",
+         {"Background Autofocus",
+          "  On  : Enable background depth-of-field blur effects.",
+          "  Off : Disable background autofocus blur."}},
+        {"opt_015",
+         {"Time-of-Day Filter Effect",
+          "  On  : Apply evening/night lighting filters to character sprites.",
+          "  Off : Disable time-of-day sprite lighting filters."}},
+        {"opt_016",
+         {"Confirmation Dialogs",
+          "  Checked   : Show a confirmation prompt for this action.",
+          "  Unchecked : Perform the action immediately without asking."}},
+        {"opt_101",
+         {"Master Volume",
+          "  0 - 100% : Adjust overall game audio volume."}},
+        {"opt_102",
+         {"BGM Volume",
+          "  0 - 100% : Adjust background music volume."}},
+        {"opt_103",
+         {"Voice Volume",
+          "  0 - 100% : Adjust character voice volume."}},
+        {"opt_104",
+         {"Sound Effects (SE)",
+          "  0 - 100% : Adjust sound effect volume."}},
+        {"opt_105",
+         {"Ambient Sound (BGV)",
+          "  0 - 100% : Adjust ambient background sound volume."}},
+        {"opt_106",
+         {"System Sound Volume",
+          "  0 - 100% : Adjust system UI sound effect volume."}},
+        {"opt_107",
+         {"Text Display Speed",
+          "  1 - 10 spd : Adjust message text display speed."}},
+        {"opt_108",
+         {"Auto-Play Speed (Monologue)",
+          "  1 - 10 spd : Adjust auto-advance speed for narration."}},
+        {"opt_109",
+         {"Auto-Play Speed (Dialogue)",
+          "  1 - 10 spd : Adjust auto-advance speed for voiced lines."}},
+        {"opt_110",
+         {"Message Font",
+          "  Select Font : Change the font used for game text."}},
+        {"opt_111",
+         {"Window Opacity",
+          "  0 - 255 : Adjust the opacity of the message window."}},
+        {"opt_112",
+         {"Skip Mode",
+          "  Read Text Only : Only skip previously read scenes.",
+          "  All Text       : Skip both read and unread text."}},
+        {"opt_113",
+         {"Ctrl Key Skip Mode",
+          "  Read Text Only : Holding Ctrl only skips previously read text.",
+          "  All Text       : Holding Ctrl skips all text including unread lines."}},
+        {"opt_114",
+         {"Effects on Read Text",
+          "  Play Effects : Play screen transitions normally on read text.",
+          "  Skip Effects : Omit transition effects on previously read text."}},
+        {"opt_115",
+         {"Cancel Skip/Auto at Choices",
+          "  Keep Active      : Continue Skip or Auto-Play after picking a choice.",
+          "  Cancel at Choice : Stop Skip and Auto-Play when a choice appears."}},
+        {"opt_116",
+         {"Stop Voice on Advance",
+          "  Stop     : Stop current voice line when advancing text.",
+          "  Continue : Let voice playback finish after advancing text."}},
+        {"opt_117",
+         {"Lower BGM During Voice",
+          "  Lower BGM : Reduce BGM volume while a character is speaking.",
+          "  Keep BGM  : Keep BGM at normal volume during voice playback."}},
+        {"opt_201",
+         {"Selected Character Text Color & Voice Volume",
+          "  R (0 - 255) : Adjust red component of character's dialogue text.",
+          "  G (0 - 255) : Adjust green component of character's dialogue text.",
+          "  B (0 - 255) : Adjust blue component of character's dialogue text.",
+          "  0 - 100%    : Adjust voice playback volume for the selected character."}},
+    };
+    for (const auto& [name, lines] : kOptTooltips) {
+        auto img = session.load_image(name);
+        patch_multiline_tooltip(img, font, lines);
+        session.commit_image(name, img);
     }
 
-private:
-    static constexpr TextStyle kFcHelpStyle{
+    constexpr TextStyle kFcHelpStyle{
         13, true, Color::white(), {25, 15, 10, 210}, 1};
-    static constexpr TextStyle kSysDescriptionStyle{
+    constexpr std::pair<const char*, const char*> kFcHelps[] = {
+        {"fc_back_help", "Backlog"},
+        {"fc_load_help", "Load"},
+        {"fc_lock_help", "Lock Bar"},
+        {"fc_play_help", "Auto-Play"},
+        {"fc_qload_help", "Quick Load"},
+        {"fc_qsave_help", "Quick Save"},
+        {"fc_save_help", "Save"},
+        {"fc_skip_help", "Skip"},
+        {"fc_system_help", "System Menu"},
+        {"fc_voice_help", "Replay Voice"},
+        {"fc_wincls_help", "Hide Window"},
+    };
+    patch_centered_text_sprites(session, kFcHelps, std::size(kFcHelps), kFcHelpStyle);
+
+    constexpr TextStyle kSysDescriptionStyle{
         18, true, Color::white(), {41, 24, 16, 220}, 2};
-
-    static void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
-                                        const std::vector<std::string>& lines) {
-        constexpr int kMinLineHeight = 14;
-        constexpr int kMaxLineHeight = 20;
-        constexpr int kCompactLineThreshold = 16;
-        constexpr int kCompactFontSizePx = 12;
-        constexpr int kStandardFontSizePx = 13;
-        constexpr int kLeftMarginX = 2;
-
-        ImageCanvas canvas(img);
-        canvas.clear_transparent();
-        const int n = static_cast<int>(lines.size());
-        if (n == 0) {
-            return;
-        }
-        const int line_h = std::min(
-            kMaxLineHeight, std::max(kMinLineHeight, canvas.height() / n));
-        const int px_size =
-            (line_h <= kCompactLineThreshold) ? kCompactFontSizePx : kStandardFontSizePx;
-        const TextStyle style{px_size, true, Color::white(), {25, 15, 10, 220}, 1};
-
-        int y = std::max(0, (canvas.height() - n * line_h) / 2);
-        for (const auto& line : lines) {
-            if (!line.empty()) {
-                font.draw_left(canvas, Rect{kLeftMarginX, y, 0, line_h}, line, style);
-            }
-            y += line_h;
-        }
-    }
-
-    static void patch_centered_banner(fvp::NvsgImage& img, const Font& font,
-                                      const std::string& label,
-                                      const TextStyle& style) {
-        ImageCanvas canvas(img);
-        canvas.clear_transparent();
-        font.draw_centered(canvas, Rect{0, 0, canvas.width(), canvas.height()},
-                           label, style);
-    }
-};
+    constexpr std::pair<const char*, const char*> kSysDescriptions[] = {
+        {"sys_config_M", "- Change settings -"},
+        {"sys_exit_M", "- Exit the game -"},
+        {"sys_hidewin_M", "- Hide message window -"},
+        {"sys_load_M", "- Load save data -"},
+        {"sys_return_M", "- Return to game -"},
+        {"sys_save_M", "- Save progress -"},
+        {"sys_title_M", "- Return to title -"},
+        {"sys_undo_M", "- Return to previous scene -"},
+    };
+    patch_centered_text_sprites(session, kSysDescriptions, std::size(kSysDescriptions),
+                                kSysDescriptionStyle);
+}
 
 }  // namespace
 
-struct UiPatcher::Impl {
-    CompositeUiPatchCommand d_pipeline;
-
-    Impl() {
-        d_pipeline.add(std::make_unique<ConfirmationDialogPatchCommand>());
-        d_pipeline.add(std::make_unique<OptionSheetPatchCommand>());
-        d_pipeline.add(std::make_unique<OptionPartsSpritePatchCommand>());
-        d_pipeline.add(std::make_unique<CharacterPortraitGridPatchCommand>());
-        d_pipeline.add(std::make_unique<TooltipAndSystemMenuPatchCommand>());
-    }
-};
+struct UiPatcher::Impl {};
 
 UiPatcher::UiPatcher() : d_impl(std::make_unique<Impl>()) {}
 UiPatcher::UiPatcher(UiPatcher&&) noexcept = default;
@@ -1758,7 +1545,11 @@ int UiPatcher::patch_archive(const PatchUiOptions& opts) const {
 
     const Font font;
     ArchivePatchSession session(backup_path, font, opts.preview_dir);
-    d_impl->d_pipeline.execute(session);
+    patch_confirmation_dialogs(session);
+    patch_option_sheets(session);
+    patch_option_parts_sprites(session);
+    patch_character_portrait_grids(session);
+    patch_tooltips_and_system_menus(session);
 
     log_info("Repacking " + std::to_string(session.replacement_count()) +
              " patched UI textures into " + bin_path + " ...");

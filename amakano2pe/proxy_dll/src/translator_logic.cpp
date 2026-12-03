@@ -325,6 +325,34 @@ std::size_t ConsumeIdEscapeLength(std::string_view s,
     return end - slash_pos;
 }
 
+EscapeToken ZeroWidthUintOrFixed(std::string_view s,
+                                 std::size_t slash_pos,
+                                 std::size_t arg_offset) noexcept {
+    const std::size_t arg_end = ConsumeUintArg(s, slash_pos + arg_offset);
+    return {EscapeKind::kZeroWidthControl,
+            (arg_end > 0) ? (arg_end - slash_pos) : arg_offset, '\0'};
+}
+
+EscapeToken ZeroWidthResetSubtag(std::string_view s,
+                                 std::size_t slash_pos) noexcept {
+    const std::size_t arg_start = slash_pos + kControlThreeCharLen;
+    const std::size_t arg_end = ConsumeUintArg(s, arg_start);
+    if (arg_end > 0) {
+        return {EscapeKind::kZeroWidthControl, arg_end - slash_pos, '\0'};
+    }
+    return {EscapeKind::kZeroWidthControl,
+            ConsumeResetSubtagWithoutDigits(s, slash_pos, arg_start), '\0'};
+}
+
+EscapeToken ZeroWidthUintOrOptionalSemi(std::string_view s,
+                                        std::size_t slash_pos) noexcept {
+    const std::size_t arg_start = slash_pos + kSubtagOffset1;
+    const std::size_t arg_end = ConsumeUintArg(s, arg_start);
+    const std::size_t end =
+        (arg_end > 0) ? arg_end : ConsumeOptionalSemicolon(s, arg_start);
+    return {EscapeKind::kZeroWidthControl, end - slash_pos, '\0'};
+}
+
 // Parses a CatSystem2 STRING8/STRING16 backslash sequence starting at
 // `slash_pos` (precondition: `s[slash_pos] == '\\'`). Matches
 // `STRING8::ParseTokens` (`0x0062629E`), `STRING16::ParseOneEscape`
@@ -353,10 +381,10 @@ EscapeToken ConsumeCatSystem2Escape(std::string_view s,
             return {EscapeKind::kZeroWidthControl, kSingleByteLen, '\0'};
         }
         const char align = ToAsciiLower(s[slash_pos + kSubtagOffset1]);
-        if (align == 'l' || align == 'c' || align == 'r') {
-            return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
-        }
-        return {EscapeKind::kZeroWidthControl, kControlEscapeMinLen, '\0'};
+        const std::size_t len = (align == 'l' || align == 'c' || align == 'r')
+                                    ? kControlThreeCharLen
+                                    : kControlEscapeMinLen;
+        return {EscapeKind::kZeroWidthControl, len, '\0'};
     }
     if (lower_tag == 'f') {
         if (slash_pos + kSubtagOffset1 == s.size()) {
@@ -381,33 +409,12 @@ EscapeToken ConsumeCatSystem2Escape(std::string_view s,
             return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
         }
         if (sub == 'r') {
-            const std::size_t arg_start = slash_pos + kControlThreeCharLen;
-            const std::size_t arg_end = ConsumeUintArg(s, arg_start);
-            if (arg_end > 0) {
-                return {EscapeKind::kZeroWidthControl,
-                        arg_end - slash_pos, '\0'};
-            }
-            return {EscapeKind::kZeroWidthControl,
-                    ConsumeResetSubtagWithoutDigits(s, slash_pos, arg_start),
-                    '\0'};
+            return ZeroWidthResetSubtag(s, slash_pos);
         }
         if (sub == '+' || sub == '-') {
-            const std::size_t arg_end =
-                ConsumeUintArg(s, slash_pos + kControlThreeCharLen);
-            if (arg_end > 0) {
-                return {EscapeKind::kZeroWidthControl,
-                        arg_end - slash_pos, '\0'};
-            }
-            return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
+            return ZeroWidthUintOrFixed(s, slash_pos, kControlThreeCharLen);
         }
-        const std::size_t arg_end =
-            ConsumeUintArg(s, slash_pos + kSubtagOffset1);
-        if (arg_end > 0) {
-            return {EscapeKind::kZeroWidthControl, arg_end - slash_pos, '\0'};
-        }
-        const std::size_t end =
-            ConsumeOptionalSemicolon(s, slash_pos + kSubtagOffset1);
-        return {EscapeKind::kZeroWidthControl, end - slash_pos, '\0'};
+        return ZeroWidthUintOrOptionalSemi(s, slash_pos);
     }
     if (lower_tag == 'w') {
         if (slash_pos + kSubtagOffset1 == s.size()) {
@@ -415,65 +422,27 @@ EscapeToken ConsumeCatSystem2Escape(std::string_view s,
         }
         const char sub = ToAsciiLower(s[slash_pos + kSubtagOffset1]);
         if (sub == 'f') {
-            const std::size_t arg_end =
-                ConsumeUintArg(s, slash_pos + kControlThreeCharLen);
-            if (arg_end > 0) {
-                return {EscapeKind::kZeroWidthControl,
-                        arg_end - slash_pos, '\0'};
-            }
-            return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
+            return ZeroWidthUintOrFixed(s, slash_pos, kControlThreeCharLen);
         }
         if (sub == 'r') {
             return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
         }
-        const std::size_t arg_end =
-            ConsumeUintArg(s, slash_pos + kSubtagOffset1);
-        if (arg_end > 0) {
-            return {EscapeKind::kZeroWidthControl, arg_end - slash_pos, '\0'};
-        }
-        return {EscapeKind::kZeroWidthControl, kControlEscapeMinLen, '\0'};
+        return ZeroWidthUintOrFixed(s, slash_pos, kSubtagOffset1);
     }
     if (lower_tag == 'c') {
         if (slash_pos + kSubtagOffset1 < s.size()) {
             const char sub = ToAsciiLower(s[slash_pos + kSubtagOffset1]);
             if (sub == 'r') {
-                const std::size_t arg_start = slash_pos + kControlThreeCharLen;
-                const std::size_t arg_end = ConsumeUintArg(s, arg_start);
-                if (arg_end > 0) {
-                    return {EscapeKind::kZeroWidthControl,
-                            arg_end - slash_pos, '\0'};
-                }
-                return {
-                    EscapeKind::kZeroWidthControl,
-                    ConsumeResetSubtagWithoutDigits(s, slash_pos, arg_start),
-                    '\0'};
+                return ZeroWidthResetSubtag(s, slash_pos);
             }
             if (sub == 's' || sub == 'd') {
-                const std::size_t arg_end =
-                    ConsumeUintArg(s, slash_pos + kControlThreeCharLen);
-                if (arg_end > 0) {
-                    return {EscapeKind::kZeroWidthControl,
-                            arg_end - slash_pos, '\0'};
-                }
-                return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
+                return ZeroWidthUintOrFixed(s, slash_pos, kControlThreeCharLen);
             }
         }
-        const std::size_t arg_end =
-            ConsumeUintArg(s, slash_pos + kSubtagOffset1);
-        if (arg_end > 0) {
-            return {EscapeKind::kZeroWidthControl, arg_end - slash_pos, '\0'};
-        }
-        const std::size_t end =
-            ConsumeOptionalSemicolon(s, slash_pos + kSubtagOffset1);
-        return {EscapeKind::kZeroWidthControl, end - slash_pos, '\0'};
+        return ZeroWidthUintOrOptionalSemi(s, slash_pos);
     }
     if (lower_tag == 'x' || lower_tag == 'y') {
-        const std::size_t end =
-            ConsumeUintArg(s, slash_pos + kSubtagOffset1);
-        if (end > 0) {
-            return {EscapeKind::kZeroWidthControl, end - slash_pos, '\0'};
-        }
-        return {EscapeKind::kZeroWidthControl, kControlEscapeMinLen, '\0'};
+        return ZeroWidthUintOrFixed(s, slash_pos, kSubtagOffset1);
     }
     if (lower_tag == 'i') {
         if (slash_pos + kSubtagOffset1 < s.size() &&
@@ -502,13 +471,7 @@ EscapeToken ConsumeCatSystem2Escape(std::string_view s,
     if (lower_tag == 'u') {
         if (slash_pos + kSubtagOffset1 < s.size() &&
             ToAsciiLower(s[slash_pos + kSubtagOffset1]) == 'i') {
-            const std::size_t arg_end =
-                ConsumeUintArg(s, slash_pos + kControlThreeCharLen);
-            if (arg_end > 0) {
-                return {EscapeKind::kZeroWidthControl, arg_end - slash_pos,
-                        '\0'};
-            }
-            return {EscapeKind::kZeroWidthControl, kControlThreeCharLen, '\0'};
+            return ZeroWidthUintOrFixed(s, slash_pos, kControlThreeCharLen);
         }
         return {EscapeKind::kZeroWidthControl, kControlEscapeMinLen, '\0'};
     }
@@ -1206,14 +1169,20 @@ TranslationResult DialogueTranslationSession::Translate(
         }
     }
 
+    auto assign_truncated_text =
+        [max_bytes = impl_->config.max_output_bytes, max_wchars, &result](
+            std::string_view text) {
+            const std::size_t keep =
+                Utf8SafeTruncateForWideLimit(text, max_bytes, max_wchars);
+            result.translated = true;
+            result.truncated = keep < text.size();
+            result.text.assign(text.data(), keep);
+            StripDanglingTrailingBackslash(result.text);
+        };
+
     if (const auto ui_en = LookupStatelessUiText(src); ui_en.has_value()) {
-        const std::size_t keep = Utf8SafeTruncateForWideLimit(
-            *ui_en, impl_->config.max_output_bytes, max_wchars);
-        result.translated = true;
         result.is_ui_text = true;
-        result.truncated = keep < ui_en->size();
-        result.text.assign(ui_en->data(), keep);
-        StripDanglingTrailingBackslash(result.text);
+        assign_truncated_text(*ui_en);
         return result;
     }
 
@@ -1235,17 +1204,11 @@ TranslationResult DialogueTranslationSession::Translate(
     // current_width a second time.
     if (!impl_->last_dialogue_src_key.empty() &&
         src == impl_->last_dialogue_src_key) {
-        const std::size_t keep = Utf8SafeTruncateForWideLimit(
-            impl_->last_dialogue_wrapped, impl_->config.max_output_bytes,
-            max_wchars);
-        result.translated = true;
         result.deduplicated = true;
         result.is_continuation = impl_->last_is_continuation;
         result.start_width = impl_->last_start_width;
         result.end_width = impl_->current_width;
-        result.truncated = keep < impl_->last_dialogue_wrapped.size();
-        result.text.assign(impl_->last_dialogue_wrapped.data(), keep);
-        StripDanglingTrailingBackslash(result.text);
+        assign_truncated_text(impl_->last_dialogue_wrapped);
         return result;
     }
 
@@ -1266,18 +1229,16 @@ TranslationResult DialogueTranslationSession::Translate(
     }
 
     const char first_vis = FirstVisibleChar(wrapped);
-    if (stripped_leading_nl && impl_->current_width > 0 &&
-        first_vis != '\0' && first_vis != ' ' && wrapped[0] != ' ' &&
-        !IsHardBreakAt(wrapped, 0)) {
-        wrapped.insert(0, kSingleByteLen, ' ');
-    }
-    if (!stripped_leading_nl && impl_->prev_ended_with_inline_wait &&
+    const bool can_prepend_space =
         impl_->current_width > 0 && first_vis != '\0' && first_vis != ' ' &&
-        wrapped[0] != ' ' && !IsHardBreakAt(wrapped, 0)) {
-        if (IsClauseOrSentencePunctuation(impl_->prev_last_visible_char) &&
-            IsAsciiAlphaNum(first_vis)) {
-            wrapped.insert(0, kSingleByteLen, ' ');
-        }
+        wrapped[0] != ' ' && !IsHardBreakAt(wrapped, 0);
+    const bool needs_inline_wait_space =
+        impl_->prev_ended_with_inline_wait &&
+        IsClauseOrSentencePunctuation(impl_->prev_last_visible_char) &&
+        IsAsciiAlphaNum(first_vis);
+    if (can_prepend_space &&
+        (stripped_leading_nl || needs_inline_wait_space)) {
+        wrapped.insert(0, kSingleByteLen, ' ');
     }
 
     const std::size_t start_width = impl_->current_width;
@@ -1294,15 +1255,10 @@ TranslationResult DialogueTranslationSession::Translate(
     impl_->last_start_width = start_width;
     impl_->last_is_continuation = is_continuation;
 
-    const std::size_t keep = Utf8SafeTruncateForWideLimit(
-        wrapped, impl_->config.max_output_bytes, max_wchars);
-    result.translated = true;
     result.is_continuation = is_continuation;
     result.start_width = start_width;
     result.end_width = impl_->current_width;
-    result.truncated = keep < wrapped.size();
-    result.text.assign(wrapped.data(), keep);
-    StripDanglingTrailingBackslash(result.text);
+    assign_truncated_text(wrapped);
     return result;
 }
 

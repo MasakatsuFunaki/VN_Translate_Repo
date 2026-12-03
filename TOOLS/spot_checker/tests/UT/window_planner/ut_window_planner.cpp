@@ -215,6 +215,23 @@ TEST(WindowPlannerTest, ComputesEditableIdsWithScoreThresholdBanterPartnersAndLo
         &h_scene_mask);
     const std::set<int> expected_review_all_skip_h = {1, 2, 3, 4, 7};
     EXPECT_EQ(review_all_skip_h, expected_review_all_skip_h);
+
+    // Extra Radar suspect global_index unlocks row 1 + unlocked neighbor 2 (on top
+    // of score suspects {3, 4, 7}), while passthrough row 5, H-masked row 6,
+    // repaired row 8, and silence row 9 remain locked even when listed.
+    const std::unordered_set<std::size_t> radar_suspects = {
+        10U, 14U, 15U, 17U, 18U,
+    };
+    const std::set<int> suspect_with_radar = compute_editable_ids(
+        slice,
+        scores,
+        /*review_all_in_window=*/false,
+        /*skip_h_scenes=*/true,
+        repaired,
+        &h_scene_mask,
+        &radar_suspects);
+    const std::set<int> expected_suspect_with_radar = {1, 2, 3, 4, 7};
+    EXPECT_EQ(suspect_with_radar, expected_suspect_with_radar);
 }
 
 }  // namespace

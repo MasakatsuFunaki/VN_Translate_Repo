@@ -24,17 +24,86 @@ constexpr std::size_t kFormatSampleBytes = 16384;
 constexpr int kDefaultIndentSpaces = 2;
 constexpr int kMinDetectedIndent = 1;
 constexpr int kMaxDetectedIndent = 8;
-constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
 
-std::string_view strip_utf8_bom(std::string_view text) noexcept {
-    if (text.size() >= kUtf8Bom.size() &&
-        text.substr(0, kUtf8Bom.size()) == kUtf8Bom) {
-        text.remove_prefix(kUtf8Bom.size());
+void append_pretty_json_value(const bj::value& val,
+                              std::size_t indent_spaces,
+                              std::size_t depth,
+                              std::string_view nl,
+                              std::string& out) {
+    const std::size_t pad = indent_spaces * depth;
+    const std::size_t child_pad = pad + indent_spaces;
+
+    switch (val.kind()) {
+    case bj::kind::object: {
+        const bj::object& obj = val.get_object();
+        if (obj.empty()) {
+            out += "{}";
+            return;
+        }
+        out += '{';
+        out.append(nl);
+        bool first = true;
+        for (const auto& kv : obj) {
+            if (!first) {
+                out += ',';
+                out.append(nl);
+            }
+            first = false;
+            out.append(child_pad, ' ');
+            out += bj::serialize(bj::value(kv.key()));
+            out += ": ";
+            append_pretty_json_value(
+                kv.value(), indent_spaces, depth + 1U, nl, out);
+        }
+        out.append(nl);
+        out.append(pad, ' ');
+        out += '}';
+        return;
     }
-    return text;
+    case bj::kind::array: {
+        const bj::array& arr = val.get_array();
+        if (arr.empty()) {
+            out += "[]";
+            return;
+        }
+        out += '[';
+        out.append(nl);
+        for (std::size_t i = 0; i < arr.size(); ++i) {
+            if (i > 0U) {
+                out += ',';
+                out.append(nl);
+            }
+            out.append(child_pad, ' ');
+            append_pretty_json_value(arr[i], indent_spaces, depth + 1U, nl, out);
+        }
+        out.append(nl);
+        out.append(pad, ' ');
+        out += ']';
+        return;
+    }
+    default:
+        out += bj::serialize(val);
+        return;
+    }
 }
 
 }  // namespace
+
+std::string serialize_json_value(const bj::value& val,
+                                 const JsonFormatStyle& style) {
+    const std::string_view nl = style.use_crlf ? "\r\n" : "\n";
+    std::string out;
+    if (style.indent_spaces <= 0) {
+        out = bj::serialize(val);
+    } else {
+        append_pretty_json_value(
+            val, static_cast<std::size_t>(style.indent_spaces), 0U, nl, out);
+    }
+    if (style.trailing_newline) {
+        out.append(nl);
+    }
+    return out;
+}
 
 JsonFormatStyle detect_json_format_style(std::string_view raw_json) noexcept {
     JsonFormatStyle style;

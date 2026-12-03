@@ -9,7 +9,9 @@
 
 #include "common/status.h"
 
+#include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -71,6 +73,66 @@ public:
     Status write_text_atomic(const std::filesystem::path& path,
                              std::string_view content) override;
     Status remove_file(const std::filesystem::path& path) override;
+};
+
+// Defunctionalized all-or-nothing multi-file atomic write plan over `IFileStore`.
+// Snapshots pre-images (`std::optional<std::string>`) before mutating `store`;
+// on mid-batch write failure or explicit post-commit `rollback`, restores
+// pre-existing files via `write_text_atomic` and removes newly created files
+// via `remove_file` in strict LIFO reverse order.
+class TransactionalFilePlan {
+public:
+    TransactionalFilePlan() = default;
+
+    // Pre-allocates storage for `count` staged file writes without altering
+    // `empty()` or `size()`.
+    void reserve(std::size_t count);
+    bool empty() const noexcept { return entries_.empty(); }
+    std::size_t size() const noexcept { return entries_.size(); }
+
+    // Snapshots the current on-disk pre-image of `path` via `store.exists(path)`
+    // and (when present) `store.read_text(path)`, then appends `(path, content)`.
+    // - Error/Postcondition: if `store.exists(path)` is true and `read_text`
+    //   fails, returns that `Status` (`ErrorCode::IoError`) without mutating
+    //   staged entries (`empty()` and `size()` remain unchanged).
+    Status stage(const IFileStore& store,
+                 std::filesystem::path path,
+                 std::string content);
+
+    // Appends `(path, content)` with a caller-supplied `pre_image`
+    // (`std::nullopt` when `path` did not exist prior to this transaction;
+    // non-null bytes when `path` already existed), performing zero `store` I/O.
+    void stage_with_pre_image(std::filesystem::path path,
+                              std::optional<std::string> pre_image,
+                              std::string content);
+
+    // Executes all staged writes `[0, size())` in FIFO order via
+    // `store.write_text_atomic`.
+    // - Postcondition on success: returns `Status::ok()` with all `size()`
+    //   entries committed and armed for optional post-commit `rollback()`.
+    // - Postcondition on failure at index `k`: automatically rolls back
+    //   `[0, k)` in strict LIFO reverse order (`k - 1` down to `0`, so
+    //   duplicate paths restore their earliest pre-image last), resets the
+    //   committed count to `0`, and returns the failing `Status`.
+    Status commit(IFileStore& store);
+
+    // Rolls back all currently committed entries (`[0, committed_count_)`) in
+    // strict LIFO reverse order (`write_text_atomic(*pre_image)` if pre-existing,
+    // `remove_file(path)` if newly created) and resets `committed_count_` to `0`
+    // so repeat `rollback()` calls are idempotent no-ops.
+    void rollback(IFileStore& store);
+
+private:
+    struct StagedWrite {
+        std::filesystem::path path;
+        std::optional<std::string> pre_image;
+        std::string content;
+    };
+
+    void rollback_prefix(IFileStore& store, std::size_t count);
+
+    std::vector<StagedWrite> entries_;
+    std::size_t committed_count_ = 0;
 };
 
 }  // namespace spot_checker

@@ -91,8 +91,10 @@ PreparedLine prepare_line(const ScriptEntry& entry);
 // - Uses unbiased `sample_count - 2` degrees of freedom for residual `sigma`,
 //   clamping `beta` to `[kOlsBetaMin, kOlsBetaMax]` and `sigma` to
 //   `[kOlsSigmaMin, kOlsSigmaMax]`.
-OlsModel fit_length_regression(const std::vector<ScriptEntry>& entries,
-                               bool skip_h_scenes);
+OlsModel fit_length_regression(
+    const std::vector<ScriptEntry>& entries,
+    bool skip_h_scenes,
+    const std::vector<bool>* precomputed_h_mask = nullptr);
 
 // Computes deterministic single-line weakness signals on `entry`:
 // - When `apply_h_skip == true` and `is_h_scene_entry` holds, returns score
@@ -127,6 +129,7 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
 std::vector<LineWeaknessScore> score_corpus_lines(
     const std::vector<ScriptEntry>& entries,
     const OlsModel& ols_model,
-    const HotspotConfig& cfg);
+    const HotspotConfig& cfg,
+    const std::vector<bool>* precomputed_h_mask = nullptr);
 
 }  // namespace spot_checker

@@ -48,7 +48,8 @@ public:
     // distortion on line 0, line N-1, and short scripts where `N < window_size`).
     std::vector<LineWeaknessScore> score_entries(
         const std::vector<ScriptEntry>& entries,
-        OlsModel* out_model = nullptr) const;
+        OlsModel* out_model = nullptr,
+        const std::vector<bool>* precomputed_h_mask = nullptr) const;
 
     // Ranks non-overlapping candidate windows of length
     // `effective_w = min(config.window_size, segment_len)`:
@@ -65,7 +66,9 @@ public:
     // - Caps returned windows at `config.max_windows` when `config.max_windows > 0`.
     std::vector<HotspotWindow> select_hotspots(
         const std::vector<ScriptEntry>& entries,
-        std::vector<LineWeaknessScore>* out_scores = nullptr) const;
+        std::vector<LineWeaknessScore>* out_scores = nullptr,
+        OlsModel* out_model = nullptr,
+        const std::vector<bool>* precomputed_h_mask = nullptr) const;
 
     // Evaluates whether accepted improvements inside `[window_offset,
     // window_offset + window_len)` warrant expanding to immediate left and/or

@@ -24,12 +24,32 @@ inline constexpr std::string_view kRedactedSecretPlaceholder = "<redacted>";
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
+[[nodiscard]] constexpr bool is_ascii_upper(char ch) noexcept {
+    return ch >= 'A' && ch <= 'Z';
+}
+
+[[nodiscard]] constexpr bool is_ascii_lower(char ch) noexcept {
+    return ch >= 'a' && ch <= 'z';
+}
+
+[[nodiscard]] constexpr bool is_ascii_alpha(char ch) noexcept {
+    return is_ascii_lower(ch) || is_ascii_upper(ch);
+}
+
+[[nodiscard]] constexpr bool is_ascii_digit(char ch) noexcept {
+    return ch >= '0' && ch <= '9';
+}
+
+[[nodiscard]] constexpr bool is_ascii_alnum(char ch) noexcept {
+    return is_ascii_alpha(ch) || is_ascii_digit(ch);
+}
+
 [[nodiscard]] constexpr char to_lower_ascii_char(char ch) noexcept {
-    return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+    return is_ascii_upper(ch) ? static_cast<char>(ch - 'A' + 'a') : ch;
 }
 
 [[nodiscard]] constexpr char to_upper_ascii_char(char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
+    return is_ascii_lower(ch) ? static_cast<char>(ch - 'a' + 'A') : ch;
 }
 
 [[nodiscard]] inline std::string_view trim_ascii_view(

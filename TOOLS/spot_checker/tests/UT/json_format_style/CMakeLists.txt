@@ -3,6 +3,7 @@ include(GoogleTest)
 add_executable(ut_json_format_style ut_json_format_style.cpp)
 target_link_libraries(ut_json_format_style PRIVATE
     spot_checker_foundation
+    Boost::json
     GTest::gtest
     GTest::gtest_main
 )
