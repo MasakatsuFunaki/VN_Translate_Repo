@@ -16,10 +16,10 @@
 #include <stb_image_write.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <initializer_list>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_map>
@@ -514,6 +514,35 @@ void save_nvsg_png(const fvp::NvsgImage& img, const std::string& png_path) {
 
 namespace {
 
+const uint8_t* find_nearest_clean_pixel(const fvp::NvsgImage& original,
+                                        int region_width,
+                                        int x, int y,
+                                        int x_min, int x_max,
+                                        int y_min, int y_max,
+                                        uint8_t target_alpha) {
+    constexpr int kNeighborMaxDy = 2;
+    constexpr size_t kAlphaChannelIndex = 3;
+
+    for (int r = 1; r < region_width; ++r) {
+        for (int dy = -kNeighborMaxDy; dy <= kNeighborMaxDy; ++dy) {
+            const int ny = y + dy;
+            if (ny < y_min || ny >= y_max) {
+                continue;
+            }
+            for (const int dx : {-r, r}) {
+                const int nx = x + dx;
+                if (nx >= x_min && nx < x_max) {
+                    const uint8_t* const q = original.pixel_ptr(nx, ny);
+                    if (q[kAlphaChannelIndex] == target_alpha) {
+                        return q;
+                    }
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
 // Erases baked anti-aliased glyphs inside semi-transparent uniform-alpha boxes
 // (such as alpha == 77 utility buttons) by sampling nearest unoccluded neighbors.
 void restore_uniform_alpha_region(ImageCanvas& canvas,
@@ -521,7 +550,6 @@ void restore_uniform_alpha_region(ImageCanvas& canvas,
                                   Rect region, uint8_t target_alpha) {
     constexpr int kBorderInsetX = 1;
     constexpr int kBorderInsetY = 2;
-    constexpr int kNeighborMaxDy = 2;
     constexpr size_t kAlphaChannelIndex = 3;
 
     const int x_min = region.x + kBorderInsetX;
@@ -536,25 +564,11 @@ void restore_uniform_alpha_region(ImageCanvas& canvas,
             if (p[kAlphaChannelIndex] <= target_alpha) {
                 continue;
             }
-            for (int r = 1; r < region.width; ++r) {
-                for (int dy = -kNeighborMaxDy; dy <= kNeighborMaxDy; ++dy) {
-                    const int ny = y + dy;
-                    if (ny < y_min || ny >= y_max) {
-                        continue;
-                    }
-                    for (const int dx : {-r, r}) {
-                        const int nx = x + dx;
-                        if (nx >= x_min && nx < x_max) {
-                            const uint8_t* const q = original.pixel_ptr(nx, ny);
-                            if (q[kAlphaChannelIndex] == target_alpha) {
-                                std::memcpy(p, q, fvp::kBgra32BytesPerPixel);
-                                r = region.width;
-                                dy = kNeighborMaxDy + 1;
-                                break;
-                            }
-                        }
-                    }
-                }
+            if (const uint8_t* const q = find_nearest_clean_pixel(
+                    original, region.width, x, y, x_min, x_max, y_min, y_max,
+                    target_alpha);
+                q != nullptr) {
+                std::memcpy(p, q, fvp::kBgra32BytesPerPixel);
             }
         }
     }
@@ -1301,8 +1315,16 @@ void patch_character_portrait_grids(ArchivePatchSession& session) {
     }
 }
 
-void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
-                             std::initializer_list<const char*> lines) {
+constexpr size_t kMaxTooltipLines = 5;
+
+struct MultilineTooltipSpec {
+    const char* name;
+    std::array<const char*, kMaxTooltipLines> lines;
+};
+
+void patch_multiline_tooltip(
+    fvp::NvsgImage& img, const Font& font,
+    const std::array<const char*, kMaxTooltipLines>& lines) {
     constexpr int kMinLineHeight = 14;
     constexpr int kMaxLineHeight = 20;
     constexpr int kCompactLineThreshold = 16;
@@ -1312,7 +1334,13 @@ void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
 
     ImageCanvas canvas(img);
     canvas.clear_transparent();
-    const int n = static_cast<int>(lines.size());
+    int n = 0;
+    for (const char* line : lines) {
+        if (line == nullptr) {
+            break;
+        }
+        ++n;
+    }
     if (n == 0) {
         return;
     }
@@ -1323,7 +1351,8 @@ void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
     const TextStyle style{px_size, true, Color::white(), {25, 15, 10, 220}, 1};
 
     int y = std::max(0, (canvas.height() - n * line_h) / 2);
-    for (const char* line : lines) {
+    for (int i = 0; i < n; ++i) {
+        const char* const line = lines[static_cast<size_t>(i)];
         if (line[0] != '\0') {
             font.draw_left(canvas, Rect{kLeftMarginX, y, 0, line_h}, line, style);
         }
@@ -1336,7 +1365,7 @@ void patch_multiline_tooltip(fvp::NvsgImage& img, const Font& font,
 void patch_tooltips_and_system_menus(ArchivePatchSession& session) {
     const Font& font = session.font();
 
-    const std::pair<const char*, std::initializer_list<const char*>> kOptTooltips[] = {
+    static constexpr MultilineTooltipSpec kOptTooltips[] = {
         {"opt_001",
          {"Display Mode",
           "  Windowed     : Run the game in a desktop window.",
@@ -1476,10 +1505,10 @@ void patch_tooltips_and_system_menus(ArchivePatchSession& session) {
           "  B (0 - 255) : Adjust blue component of character's dialogue text.",
           "  0 - 100%    : Adjust voice playback volume for the selected character."}},
     };
-    for (const auto& [name, lines] : kOptTooltips) {
-        auto img = session.load_image(name);
-        patch_multiline_tooltip(img, font, lines);
-        session.commit_image(name, img);
+    for (const auto& spec : kOptTooltips) {
+        auto img = session.load_image(spec.name);
+        patch_multiline_tooltip(img, font, spec.lines);
+        session.commit_image(spec.name, img);
     }
 
     constexpr TextStyle kFcHelpStyle{

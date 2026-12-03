@@ -257,6 +257,21 @@ std::vector<LineWeaknessScore> score_entries_with_mask(
     return scores;
 }
 
+const std::vector<bool>& resolve_active_h_mask(
+    const std::vector<ScriptEntry>& entries,
+    bool skip_h_scenes,
+    const std::vector<bool>* precomputed_h_mask,
+    std::vector<bool>& owned_h_mask) {
+    if (!skip_h_scenes || entries.empty()) {
+        return owned_h_mask;
+    }
+    if (precomputed_h_mask != nullptr) {
+        return *precomputed_h_mask;
+    }
+    owned_h_mask = compute_h_scene_line_mask(entries);
+    return owned_h_mask;
+}
+
 }  // namespace
 
 struct HotspotDetector::Impl {
@@ -292,13 +307,8 @@ std::vector<LineWeaknessScore> HotspotDetector::score_entries(
     OlsModel* out_model,
     const std::vector<bool>* precomputed_h_mask) const {
     std::vector<bool> owned_h_mask;
-    const std::vector<bool>* h_mask_ptr = precomputed_h_mask;
-    if (impl_->config.skip_h_scenes && !entries.empty() && h_mask_ptr == nullptr) {
-        owned_h_mask = compute_h_scene_line_mask(entries);
-        h_mask_ptr = &owned_h_mask;
-    }
-    const std::vector<bool>& active_mask =
-        (h_mask_ptr != nullptr) ? *h_mask_ptr : owned_h_mask;
+    const std::vector<bool>& active_mask = resolve_active_h_mask(
+        entries, impl_->config.skip_h_scenes, precomputed_h_mask, owned_h_mask);
     return score_entries_with_mask(
         entries, impl_->config, active_mask, out_model);
 }
@@ -309,13 +319,8 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
     OlsModel* out_model,
     const std::vector<bool>* precomputed_h_mask) const {
     std::vector<bool> owned_h_mask;
-    const std::vector<bool>* h_mask_ptr = precomputed_h_mask;
-    if (impl_->config.skip_h_scenes && !entries.empty() && h_mask_ptr == nullptr) {
-        owned_h_mask = compute_h_scene_line_mask(entries);
-        h_mask_ptr = &owned_h_mask;
-    }
-    const std::vector<bool>& h_mask =
-        (h_mask_ptr != nullptr) ? *h_mask_ptr : owned_h_mask;
+    const std::vector<bool>& h_mask = resolve_active_h_mask(
+        entries, impl_->config.skip_h_scenes, precomputed_h_mask, owned_h_mask);
     std::vector<LineWeaknessScore> scores =
         score_entries_with_mask(entries, impl_->config, h_mask, out_model);
     if (entries.empty()) {

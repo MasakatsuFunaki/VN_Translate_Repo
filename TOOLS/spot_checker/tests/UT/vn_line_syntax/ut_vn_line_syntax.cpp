@@ -709,6 +709,12 @@ TEST(VnLineSyntax, EscapesPromptNewlinesSymmetricallyAndClassifiesScriptEntryCue
     wrapped_vocal_entry.current_en = "Misaki\r\n\"Nngh... *slurp*\"";
     EXPECT_EQ(classify_entry_h_scene_cue(wrapped_vocal_entry),
               HSceneCueTier::EroticVocalOrSfx);
+
+    ScriptEntry plain_entry;
+    plain_entry.speaker = "Misaki";
+    plain_entry.jp_text = "Misaki\r\n「明日は図書館で勉強しよう。」";
+    plain_entry.current_en = "Misaki\r\n\"Let's study at the library tomorrow.\"";
+    EXPECT_EQ(classify_entry_h_scene_cue(plain_entry), HSceneCueTier::None);
 }
 
 }  // namespace

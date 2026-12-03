@@ -731,5 +731,79 @@ TEST(WeaknessSignalsTest,
     EXPECT_GE(trauma_scores[14].total_score, kDroppedFirstPersonPenalty);
 }
 
+TEST(WeaknessSignalsTest, PrecomputedHMaskRespectsSkipFlagAndShortMaskBounds) {
+    // 1. fit_length_regression: 10 clean lines (5 short + 5 long) + 4 shifted lines.
+    std::vector<ScriptEntry> entries;
+    entries.reserve(14U);
+    for (std::size_t i = 0U; i < 10U; ++i) {
+        const bool is_long = (i % 2U == 1U);
+        entries.push_back(make_entry(
+            i, "sc_reg", "NARRATION",
+            is_long ? "静かな夕暮れの廊下をゆっくりと歩いて、窓の外の赤い空を見上げた。"
+                    : "風が吹いた。",
+            is_long ? "Walking slowly down the quiet dusk hall, I gazed at the red sky."
+                    : "The wind blew."));
+    }
+    for (std::size_t i = 10U; i < 14U; ++i) {
+        entries.push_back(make_entry(
+            i, "sc_reg", "NARRATION", "風が吹いた。",
+            "An unusually elongated translated sentence far beyond normal length for this brief clause."));
+    }
+
+    std::vector<bool> tail_mask(14U, false);
+    for (std::size_t i = 10U; i < 14U; ++i) {
+        tail_mask[i] = true;
+    }
+
+    const OlsModel masked_ols = fit_length_regression(entries, true, &tail_mask);
+    EXPECT_TRUE(masked_ols.valid);
+    EXPECT_EQ(masked_ols.sample_count, 10U);
+
+    // skip_h_scenes == false MUST ignore precomputed_h_mask.
+    const OlsModel ignored_mask_ols = fit_length_regression(entries, false, &tail_mask);
+    EXPECT_TRUE(ignored_mask_ols.valid);
+    EXPECT_EQ(ignored_mask_ols.sample_count, 14U);
+
+    // Short mask (size 2 < 14): masks only indices [0, 2); trailing [2, 14) remain unmasked.
+    const std::vector<bool> short_reg_mask = {true, true};
+    const OlsModel short_mask_ols = fit_length_regression(entries, true, &short_reg_mask);
+    EXPECT_TRUE(short_mask_ols.valid);
+    EXPECT_EQ(short_mask_ols.sample_count, 12U);
+
+    // 2. score_corpus_lines: short mask & skip_h_scenes == false interaction.
+    const std::vector<ScriptEntry> defect_rows = {
+        make_entry(0U, "sc_score", "Kenji", "「もう帰ろう。」", "\"Let's head 帰宅 home.\""),
+        make_entry(1U, "sc_score", "Yui", "「そうだね。」", "\"Yeah, let's go.\""),
+        make_entry(2U, "sc_score", "Kenji", "「雨が降ってきた。」", "\"The 雨天 rain started.\""),
+        make_entry(3U, "sc_score", "Yui", "「傘を出そう。」", "\"Let's open an umbrella.\""),
+        make_entry(4U, "sc_score", "Kenji", "「急ごう。」", "\"Hurry toward 駅舎 now.\""),
+        make_entry(5U, "sc_score", "Yui", "「うん。」", "\"Right.\""),
+    };
+    const OlsModel pinned = make_pinned_ols(0.0, 2.0, 15.0);
+    const std::vector<bool> short_score_mask = {true, false, true};
+
+    HotspotConfig skip_cfg;
+    skip_cfg.skip_h_scenes = true;
+    const auto short_scores =
+        score_corpus_lines(defect_rows, pinned, skip_cfg, &short_score_mask);
+    ASSERT_EQ(short_scores.size(), 6U);
+    EXPECT_NEAR(short_scores[0].total_score, 0.0, kFloatTol);
+    EXPECT_EQ(short_scores[0].dominant_signal, "clean");
+    EXPECT_NEAR(short_scores[2].total_score, 0.0, kFloatTol);
+    EXPECT_EQ(short_scores[2].dominant_signal, "clean");
+    // Index 4 is beyond short_score_mask.size() == 3, so it stays unmasked.
+    EXPECT_GE(short_scores[4].total_score, kLeakedJpInEnPenalty);
+
+    HotspotConfig keep_cfg;
+    keep_cfg.skip_h_scenes = false;
+    const std::vector<bool> all_true(defect_rows.size(), true);
+    const auto keep_scores =
+        score_corpus_lines(defect_rows, pinned, keep_cfg, &all_true);
+    ASSERT_EQ(keep_scores.size(), 6U);
+    EXPECT_GE(keep_scores[0].total_score, kLeakedJpInEnPenalty);
+    EXPECT_GE(keep_scores[2].total_score, kLeakedJpInEnPenalty);
+    EXPECT_GE(keep_scores[4].total_score, kLeakedJpInEnPenalty);
+}
+
 }  // namespace
 }  // namespace spot_checker

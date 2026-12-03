@@ -1142,6 +1142,38 @@ TEST(TransactionalFilePlanTest, RollsBackExistingPreImagesAndRemovesNewFilesOnMi
         EXPECT_EQ(store.raw_file(existing_a), "subsequent_external_write");
         EXPECT_EQ(store.raw_file(new_b), "subsequent_new_b");
     }
+
+    // 4. Valid -> Failing -> Valid reuse seam & stage_with_pre_image(std::nullopt) removal.
+    {
+        InMemoryFileStore store;
+        store.put_file(existing_a, "orig_a");
+
+        TransactionalFilePlan plan;
+        ASSERT_TRUE(plan.stage(store, existing_a, "step1_a").is_ok());
+        plan.stage_with_pre_image(new_b, std::nullopt, "step1_b");
+        ASSERT_TRUE(plan.commit(store).is_ok());
+        EXPECT_EQ(store.raw_file(existing_a), "step1_a");
+        EXPECT_EQ(store.raw_file(new_b), "step1_b");
+
+        // Roll back removes new_b (staged with std::nullopt pre-image) and restores orig_a.
+        plan.rollback(store);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+
+        // Failing re-commit on 2nd write rolls back 1st write and leaves plan clean.
+        store.fail_on_write_number(2U);
+        const Status fail_st = plan.commit(store);
+        EXPECT_FALSE(fail_st.is_ok());
+        EXPECT_EQ(fail_st.code, ErrorCode::IoError);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+
+        // Subsequent valid commit succeeds cleanly after prior failure.
+        store.clear_faults();
+        ASSERT_TRUE(plan.commit(store).is_ok());
+        EXPECT_EQ(store.raw_file(existing_a), "step1_a");
+        EXPECT_EQ(store.raw_file(new_b), "step1_b");
+    }
 }
 
 }  // namespace

@@ -1219,7 +1219,7 @@ OlsModel fit_length_regression(const std::vector<ScriptEntry>& entries,
                                bool skip_h_scenes,
                                const std::vector<bool>* precomputed_h_mask) {
     std::vector<bool> owned_h_mask;
-    const std::vector<bool>* h_mask = precomputed_h_mask;
+    const std::vector<bool>* h_mask = skip_h_scenes ? precomputed_h_mask : nullptr;
     if (skip_h_scenes && h_mask == nullptr) {
         owned_h_mask = compute_h_scene_line_mask(entries);
         h_mask = &owned_h_mask;
@@ -1296,7 +1296,8 @@ std::vector<LineWeaknessScore> score_corpus_lines(
     preps.reserve(entries.size());
 
     std::vector<bool> owned_h_mask;
-    const std::vector<bool>* h_mask = precomputed_h_mask;
+    const std::vector<bool>* h_mask =
+        cfg.skip_h_scenes ? precomputed_h_mask : nullptr;
     if (cfg.skip_h_scenes && h_mask == nullptr) {
         owned_h_mask = compute_h_scene_line_mask(entries);
         h_mask = &owned_h_mask;
