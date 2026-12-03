@@ -8,6 +8,7 @@
 #include "checker/spot_check_checkpoint.h"
 
 #include "common/utf8_text.h"
+#include "storage/json_format_style.h"
 
 #include <boost/json.hpp>
 #include <boost/system/error_code.hpp>
@@ -26,7 +27,6 @@ namespace {
 
 namespace bj = boost::json;
 
-constexpr int kJsonIndentSpaces = 2;
 constexpr std::size_t kSpanTupleSize = 2;
 constexpr std::string_view kDefaultMode = "hotspot";
 constexpr std::string_view kDefaultDominantSignal = "clean";
@@ -39,61 +39,6 @@ bj::string_view to_bj_sv(std::string_view sv) noexcept {
 
 double sanitize_json_double(double value) noexcept {
     return std::isfinite(value) ? value : 0.0;
-}
-
-void append_indent(std::string& out, int depth) {
-    const int count = depth * kJsonIndentSpaces;
-    if (count > 0) {
-        out.append(static_cast<std::size_t>(count), ' ');
-    }
-}
-
-void pretty_format_json_value(const bj::value& val, int depth, std::string& out) {
-    if (val.is_object()) {
-        const bj::object& obj = val.as_object();
-        if (obj.empty()) {
-            out += "{}";
-            return;
-        }
-        out += "{\n";
-        std::size_t idx = 0;
-        for (const auto& kv : obj) {
-            append_indent(out, depth + 1);
-            out += bj::serialize(bj::value(kv.key()));
-            out += ": ";
-            pretty_format_json_value(kv.value(), depth + 1, out);
-            ++idx;
-            if (idx < obj.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back('}');
-        return;
-    }
-
-    if (val.is_array()) {
-        const bj::array& arr = val.as_array();
-        if (arr.empty()) {
-            out += "[]";
-            return;
-        }
-        out += "[\n";
-        for (std::size_t i = 0; i < arr.size(); ++i) {
-            append_indent(out, depth + 1);
-            pretty_format_json_value(arr[i], depth + 1, out);
-            if (i + 1 < arr.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back(']');
-        return;
-    }
-
-    out += bj::serialize(val);
 }
 
 bool read_non_negative_size(const bj::value& val, std::size_t& out) noexcept {
@@ -178,87 +123,136 @@ bool read_finite_double(const bj::value& val, double& out) noexcept {
     return false;
 }
 
-Status parse_optional_string_field(const bj::object& obj,
-                                   std::string_view key,
-                                   std::string& target,
-                                   bool keep_default_when_empty = false) {
-    const bj::value* v = obj.if_contains(to_bj_sv(key));
-    if (v == nullptr || v->is_null()) {
-        return Status::ok();
-    }
-    if (!v->is_string()) {
-        return Status::error(ErrorCode::CorruptCheckpoint,
-                             "Checkpoint field '" + std::string(key) +
-                                 "' must be a string");
-    }
-    const bj::string& s = v->as_string();
-    if (keep_default_when_empty && s.empty()) {
-        return Status::ok();
-    }
-    target.assign(s.c_str(), s.size());
-    return Status::ok();
-}
+class CheckpointObjectReader {
+public:
+    explicit CheckpointObjectReader(const bj::object& obj) noexcept
+        : obj_(obj) {}
 
-Status parse_optional_size_field(const bj::object& obj,
-                                 std::string_view key,
-                                 std::size_t& target) {
-    const bj::value* v = obj.if_contains(to_bj_sv(key));
-    if (v == nullptr || v->is_null()) {
-        return Status::ok();
-    }
-    if (!read_non_negative_size(*v, target)) {
-        return Status::error(ErrorCode::CorruptCheckpoint,
-                             "Checkpoint field '" + std::string(key) +
-                                 "' must be a non-negative integer");
-    }
-    return Status::ok();
-}
+    bool ok() const noexcept { return status_.is_ok(); }
 
-Status parse_optional_int64_field(const bj::object& obj,
-                                  std::string_view key,
-                                  std::int64_t& target) {
-    const bj::value* v = obj.if_contains(to_bj_sv(key));
-    if (v == nullptr || v->is_null()) {
-        return Status::ok();
+    void optional_string(std::string_view key,
+                         std::string& target,
+                         bool keep_default_when_empty = false) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!v->is_string()) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Checkpoint field '" + std::string(key) +
+                                        "' must be a string");
+            return;
+        }
+        const bj::string& s = v->as_string();
+        if (keep_default_when_empty && s.empty()) {
+            return;
+        }
+        target.assign(s.c_str(), s.size());
     }
-    if (!read_non_negative_int64(*v, target)) {
-        return Status::error(ErrorCode::CorruptCheckpoint,
-                             "Checkpoint field '" + std::string(key) +
-                                 "' must be a non-negative integer");
-    }
-    return Status::ok();
-}
 
-Status parse_optional_double_field(const bj::object& obj,
-                                   std::string_view key,
-                                   double& target) {
-    const bj::value* v = obj.if_contains(to_bj_sv(key));
-    if (v == nullptr || v->is_null()) {
-        return Status::ok();
+    void optional_string_with_fallback(std::string_view primary_key,
+                                       std::string_view fallback_key,
+                                       std::string& target) {
+        optional_string(primary_key, target);
+        if (status_.is_ok() && target.empty()) {
+            optional_string(fallback_key, target);
+        }
     }
-    if (!read_finite_double(*v, target)) {
-        return Status::error(ErrorCode::CorruptCheckpoint,
-                             "Checkpoint field '" + std::string(key) +
-                                 "' must be a finite number");
-    }
-    return Status::ok();
-}
 
-Status parse_optional_bool_field(const bj::object& obj,
-                                 std::string_view key,
-                                 bool& target) {
-    const bj::value* v = obj.if_contains(to_bj_sv(key));
-    if (v == nullptr || v->is_null()) {
-        return Status::ok();
+    void optional_size(std::string_view key, std::size_t& target) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!read_non_negative_size(*v, target)) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Checkpoint field '" + std::string(key) +
+                                        "' must be a non-negative integer");
+        }
     }
-    if (!v->is_bool()) {
-        return Status::error(ErrorCode::CorruptCheckpoint,
-                             "Checkpoint field '" + std::string(key) +
-                                 "' must be a boolean");
+
+    void optional_int64(std::string_view key, std::int64_t& target) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!read_non_negative_int64(*v, target)) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Checkpoint field '" + std::string(key) +
+                                        "' must be a non-negative integer");
+        }
     }
-    target = v->as_bool();
-    return Status::ok();
-}
+
+    void optional_double(std::string_view key, double& target) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!read_finite_double(*v, target)) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Checkpoint field '" + std::string(key) +
+                                        "' must be a finite number");
+        }
+    }
+
+    void optional_bool(std::string_view key, bool& target) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!v->is_bool()) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Checkpoint field '" + std::string(key) +
+                                        "' must be a boolean");
+            return;
+        }
+        target = v->as_bool();
+    }
+
+    void optional_exact_int(std::string_view key,
+                            int& target,
+                            std::string_view context_name) {
+        if (!status_.is_ok()) {
+            return;
+        }
+        const bj::value* v = obj_.if_contains(to_bj_sv(key));
+        if (v == nullptr || v->is_null()) {
+            return;
+        }
+        if (!read_exact_int(*v, target)) {
+            status_ = Status::error(ErrorCode::CorruptCheckpoint,
+                                    "Invalid '" + std::string(key) + "' in '" +
+                                        std::string(context_name) + "'");
+        }
+    }
+
+    void run(Status step_status) {
+        if (status_.is_ok() && !step_status.is_ok()) {
+            status_ = std::move(step_status);
+        }
+    }
+
+    Status finish() { return std::move(status_); }
+
+private:
+    const bj::object& obj_;
+    Status status_ = Status::ok();
+};
 
 Status parse_token_usage(const bj::object& root, TokenUsageSummary& out) {
     const bj::value* v = root.if_contains("token_usage");
@@ -269,29 +263,14 @@ Status parse_token_usage(const bj::object& root, TokenUsageSummary& out) {
         return Status::error(ErrorCode::CorruptCheckpoint,
                              "Checkpoint field 'token_usage' must be an object");
     }
-    const bj::object& obj = v->as_object();
-    Status st = parse_optional_size_field(obj, "api_calls", out.api_calls);
-    if (!st.is_ok()) {
-        return st;
-    }
-    st = parse_optional_size_field(obj, "radar_calls_made", out.radar_calls_made);
-    if (!st.is_ok()) {
-        return st;
-    }
-    st = parse_optional_size_field(
-        obj, "repair_calls_made", out.repair_calls_made);
-    if (!st.is_ok()) {
-        return st;
-    }
-    st = parse_optional_int64_field(obj, "prompt_tokens", out.prompt_tokens);
-    if (!st.is_ok()) {
-        return st;
-    }
-    st = parse_optional_int64_field(obj, "output_tokens", out.output_tokens);
-    if (!st.is_ok()) {
-        return st;
-    }
-    return parse_optional_int64_field(obj, "thought_tokens", out.thought_tokens);
+    CheckpointObjectReader reader(v->as_object());
+    reader.optional_size("api_calls", out.api_calls);
+    reader.optional_size("radar_calls_made", out.radar_calls_made);
+    reader.optional_size("repair_calls_made", out.repair_calls_made);
+    reader.optional_int64("prompt_tokens", out.prompt_tokens);
+    reader.optional_int64("output_tokens", out.output_tokens);
+    reader.optional_int64("thought_tokens", out.thought_tokens);
+    return reader.finish();
 }
 
 Status parse_offset_array(const bj::object& root,
@@ -442,35 +421,19 @@ Status parse_radar_results(const bj::object& root,
         }
         const bj::object& obj = elem.as_object();
         RadarPassageResult rpr;
-        if (const bj::value* pv = obj.if_contains("passage_id");
-            pv != nullptr && !pv->is_null() && !read_exact_int(*pv, rpr.passage_id)) {
-            return Status::error(ErrorCode::CorruptCheckpoint,
-                                 "Invalid 'passage_id' in 'radar_results'");
-        }
-        Status st = parse_optional_size_field(obj, "offset", rpr.offset);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_size_field(obj, "length", rpr.length);
-        if (!st.is_ok()) {
-            return st;
-        }
-        if (const bj::value* cv = obj.if_contains("critical_count");
-            cv != nullptr && !cv->is_null() && !read_exact_int(*cv, rpr.critical_count)) {
-            return Status::error(ErrorCode::CorruptCheckpoint,
-                                 "Invalid 'critical_count' in 'radar_results'");
-        }
-        if (const bj::value* mv = obj.if_contains("major_count");
-            mv != nullptr && !mv->is_null() && !read_exact_int(*mv, rpr.major_count)) {
-            return Status::error(ErrorCode::CorruptCheckpoint,
-                                 "Invalid 'major_count' in 'radar_results'");
-        }
-        if (const bj::value* mnv = obj.if_contains("minor_count");
-            mnv != nullptr && !mnv->is_null() && !read_exact_int(*mnv, rpr.minor_count)) {
-            return Status::error(ErrorCode::CorruptCheckpoint,
-                                 "Invalid 'minor_count' in 'radar_results'");
-        }
-        st = parse_optional_double_field(obj, "mqm_score", rpr.mqm_score);
+        CheckpointObjectReader reader(obj);
+        reader.optional_exact_int(
+            "passage_id", rpr.passage_id, "radar_results");
+        reader.optional_size("offset", rpr.offset);
+        reader.optional_size("length", rpr.length);
+        reader.optional_exact_int(
+            "critical_count", rpr.critical_count, "radar_results");
+        reader.optional_exact_int(
+            "major_count", rpr.major_count, "radar_results");
+        reader.optional_exact_int(
+            "minor_count", rpr.minor_count, "radar_results");
+        reader.optional_double("mqm_score", rpr.mqm_score);
+        Status st = reader.finish();
         if (!st.is_ok()) {
             return st;
         }
@@ -515,39 +478,17 @@ Status parse_ranked_hotspots(const bj::object& root,
                 ErrorCode::CorruptCheckpoint,
                 "Element inside 'ranked_hotspots' must be an object");
         }
-        const bj::object& obj = elem.as_object();
         HotspotWindow hw;
-        Status st = parse_optional_size_field(obj, "offset", hw.offset);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_size_field(obj, "length", hw.length);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_size_field(obj, "peak_index", hw.peak_index);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_double_field(obj, "energy", hw.energy);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_double_field(obj, "cusum_peak", hw.cusum_peak);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_double_field(obj, "z_score", hw.z_score);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_double_field(
-            obj, "peak_line_score", hw.peak_line_score);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(
-            obj, "dominant_signal", hw.dominant_signal, true);
+        CheckpointObjectReader reader(elem.as_object());
+        reader.optional_size("offset", hw.offset);
+        reader.optional_size("length", hw.length);
+        reader.optional_size("peak_index", hw.peak_index);
+        reader.optional_double("energy", hw.energy);
+        reader.optional_double("cusum_peak", hw.cusum_peak);
+        reader.optional_double("z_score", hw.z_score);
+        reader.optional_double("peak_line_score", hw.peak_line_score);
+        reader.optional_string("dominant_signal", hw.dominant_signal, true);
+        Status st = reader.finish();
         if (!st.is_ok()) {
             return st;
         }
@@ -575,80 +516,24 @@ Status parse_improvements(const bj::object& root,
                 ErrorCode::CorruptCheckpoint,
                 "Element inside 'improvements' must be an object");
         }
-        const bj::object& obj = elem.as_object();
         Improvement imp;
-        Status st = parse_optional_size_field(
-            obj, "global_index", imp.global_index);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_size_field(obj, "entry_index", imp.entry_index);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "script", imp.script_name);
-        if (!st.is_ok()) {
-            return st;
-        }
-        if (imp.script_name.empty()) {
-            st = parse_optional_string_field(
-                obj, "script_name", imp.script_name);
-            if (!st.is_ok()) {
-                return st;
-            }
-        }
-        st = parse_optional_string_field(obj, "speaker", imp.speaker);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "jp", imp.jp_text);
-        if (!st.is_ok()) {
-            return st;
-        }
-        if (imp.jp_text.empty()) {
-            st = parse_optional_string_field(obj, "jp_text", imp.jp_text);
-            if (!st.is_ok()) {
-                return st;
-            }
-        }
-        st = parse_optional_string_field(obj, "old_en", imp.old_en);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "new_en", imp.improved_en);
-        if (!st.is_ok()) {
-            return st;
-        }
-        if (imp.improved_en.empty()) {
-            st = parse_optional_string_field(
-                obj, "improved_en", imp.improved_en);
-            if (!st.is_ok()) {
-                return st;
-            }
-        }
-        st = parse_optional_string_field(
-            obj, "category", imp.category, true);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(
-            obj, "severity", imp.severity, true);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "error_span", imp.error_span);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "fix_span", imp.fix_span);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_double_field(obj, "confidence", imp.confidence);
-        if (!st.is_ok()) {
-            return st;
-        }
-        st = parse_optional_string_field(obj, "reason", imp.reason);
+        CheckpointObjectReader reader(elem.as_object());
+        reader.optional_size("global_index", imp.global_index);
+        reader.optional_size("entry_index", imp.entry_index);
+        reader.optional_string_with_fallback(
+            "script", "script_name", imp.script_name);
+        reader.optional_string("speaker", imp.speaker);
+        reader.optional_string_with_fallback("jp", "jp_text", imp.jp_text);
+        reader.optional_string("old_en", imp.old_en);
+        reader.optional_string_with_fallback(
+            "new_en", "improved_en", imp.improved_en);
+        reader.optional_string("category", imp.category, true);
+        reader.optional_string("severity", imp.severity, true);
+        reader.optional_string("error_span", imp.error_span);
+        reader.optional_string("fix_span", imp.fix_span);
+        reader.optional_double("confidence", imp.confidence);
+        reader.optional_string("reason", imp.reason);
+        Status st = reader.finish();
         if (!st.is_ok()) {
             return st;
         }
@@ -685,19 +570,11 @@ Result<CheckpointState> parse_checkpoint_json(std::string_view raw_json,
 
     const bj::object& root = parsed.as_object();
     CheckpointState state;
+    CheckpointObjectReader reader(root);
 
-    Status st = parse_optional_string_field(root, "game_dir", state.game_dir);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_optional_string_field(root, "model", state.model, true);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_optional_string_field(root, "mode", state.mode, true);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
+    reader.optional_string("game_dir", state.game_dir);
+    reader.optional_string("model", state.model, true);
+    reader.optional_string("mode", state.mode, true);
 
     std::size_t ignored_improvements_count = 0;
     const std::pair<std::string_view, std::size_t*> size_fields[] = {
@@ -719,71 +596,39 @@ Result<CheckpointState> parse_checkpoint_json(std::string_view raw_json,
         {"cache_entries_updated", &state.cache_entries_updated},
     };
     for (const auto& [key, field_ptr] : size_fields) {
-        st = parse_optional_size_field(root, key, *field_ptr);
-        if (!st.is_ok()) {
-            return Result<CheckpointState>::failure(std::move(st));
-        }
+        reader.optional_size(key, *field_ptr);
     }
 
-    st = parse_optional_double_field(root, "ols_slope", state.ols_slope);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_optional_double_field(
-        root, "ols_intercept", state.ols_intercept);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_optional_double_field(root, "ols_sigma", state.ols_sigma);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_optional_bool_field(root, "ols_valid", state.ols_valid);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
+    reader.optional_double("ols_slope", state.ols_slope);
+    reader.optional_double("ols_intercept", state.ols_intercept);
+    reader.optional_double("ols_sigma", state.ols_sigma);
+    reader.optional_bool("ols_valid", state.ols_valid);
 
-    st = parse_token_usage(root, state.token_usage);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
+    reader.run(parse_token_usage(root, state.token_usage));
+    reader.run(parse_offset_array(root, "checked_offsets", state.checked_offsets));
+    if (reader.ok()) {
+        reader.run(parse_span_array(root,
+                                    "checked_spans",
+                                    state.checked_offsets,
+                                    default_window_size,
+                                    state.checked_spans));
     }
-    st = parse_offset_array(root, "checked_offsets", state.checked_offsets);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
+    reader.run(parse_offset_array(root, "blocked_offsets", state.blocked_offsets));
+    if (reader.ok()) {
+        reader.run(parse_span_array(root,
+                                    "blocked_spans",
+                                    state.blocked_offsets,
+                                    default_window_size,
+                                    state.blocked_spans));
     }
-    st = parse_span_array(root,
-                          "checked_spans",
-                          state.checked_offsets,
-                          default_window_size,
-                          state.checked_spans);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_offset_array(root, "blocked_offsets", state.blocked_offsets);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_span_array(root,
-                          "blocked_spans",
-                          state.blocked_offsets,
-                          default_window_size,
-                          state.blocked_spans);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_radar_results(root, state.radar_results);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_ranked_hotspots(root, state.ranked_hotspots);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
-    st = parse_improvements(root, state.improvements);
-    if (!st.is_ok()) {
-        return Result<CheckpointState>::failure(std::move(st));
-    }
+    reader.run(parse_radar_results(root, state.radar_results));
+    reader.run(parse_ranked_hotspots(root, state.ranked_hotspots));
+    reader.run(parse_improvements(root, state.improvements));
 
+    Status st = reader.finish();
+    if (!st.is_ok()) {
+        return Result<CheckpointState>::failure(std::move(st));
+    }
     return Result<CheckpointState>::success(std::move(state));
 }
 
@@ -938,10 +783,7 @@ std::string serialize_checkpoint_json(const CheckpointState& state) {
     }
     root["improvements"] = std::move(imp_arr);
 
-    std::string formatted;
-    pretty_format_json_value(bj::value(std::move(root)), 0, formatted);
-    formatted.push_back('\n');
-    return formatted;
+    return serialize_json_value(bj::value(std::move(root)));
 }
 
 Result<std::optional<CheckpointState>> load_checkpoint_if_exists(

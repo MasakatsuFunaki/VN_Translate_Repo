@@ -7,6 +7,7 @@
 
 #include "storage/json_format_style.h"
 
+#include <boost/json.hpp>
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -139,6 +140,52 @@ TEST(JsonFormatStyle, RejectsCorruptAndNonObjectJsonWithSourceLabel) {
         EXPECT_NE(res.error_message().find("broken_cache.json"),
                   std::string::npos);
     }
+}
+
+TEST(JsonFormatStyle, SerializesNestedJsonValueAcrossIndentLineEndingAndEmptyContainers) {
+    boost::json::object doc;
+    doc["empty_obj"] = boost::json::object{};
+    doc["empty_arr"] = boost::json::array{};
+    boost::json::array items;
+    boost::json::object child;
+    child["jp"] = "おはよう";
+    child["id"] = 7;
+    items.push_back(std::move(child));
+    doc["items"] = std::move(items);
+
+    const std::string default_pretty = serialize_json_value(doc);
+    EXPECT_EQ(default_pretty,
+              "{\n"
+              "  \"empty_obj\": {},\n"
+              "  \"empty_arr\": [],\n"
+              "  \"items\": [\n"
+              "    {\n"
+              "      \"jp\": \"おはよう\",\n"
+              "      \"id\": 7\n"
+              "    }\n"
+              "  ]\n"
+              "}\n");
+
+    const JsonFormatStyle crlf_4{4, true, false};
+    EXPECT_EQ(serialize_json_value(doc, crlf_4),
+              "{\r\n"
+              "    \"empty_obj\": {},\r\n"
+              "    \"empty_arr\": [],\r\n"
+              "    \"items\": [\r\n"
+              "        {\r\n"
+              "            \"jp\": \"おはよう\",\r\n"
+              "            \"id\": 7\r\n"
+              "        }\r\n"
+              "    ]\r\n"
+              "}");
+
+    const JsonFormatStyle compact{0, false, true};
+    EXPECT_EQ(serialize_json_value(doc, compact),
+              "{\"empty_obj\":{},\"empty_arr\":[],\"items\":[{\"jp\":\"おはよう\",\"id\":7}]}\n");
+
+    const JsonFormatStyle negative_indent{-1, false, false};
+    EXPECT_EQ(serialize_json_value(doc, negative_indent),
+              "{\"empty_obj\":{},\"empty_arr\":[],\"items\":[{\"jp\":\"おはよう\",\"id\":7}]}");
 }
 
 }  // namespace

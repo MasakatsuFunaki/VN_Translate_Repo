@@ -64,9 +64,16 @@ public:
         write_calls_ = 0U;
     }
 
+    void fail_on_read_number(std::size_t call_index) noexcept {
+        fail_read_call_ = call_index;
+        read_calls_ = 0U;
+    }
+
     void clear_faults() noexcept {
         fail_write_call_ = 0U;
         write_calls_ = 0U;
+        fail_read_call_ = 0U;
+        read_calls_ = 0U;
     }
 
     std::string raw_file(const std::filesystem::path& path) const {
@@ -111,6 +118,11 @@ public:
 
     Result<std::string> read_text(
         const std::filesystem::path& path) const override {
+        ++read_calls_;
+        if (fail_read_call_ != 0U && read_calls_ == fail_read_call_) {
+            return Result<std::string>::failure(ErrorCode::IoError,
+                                                "injected read_text fault");
+        }
         const auto it = files_.find(normalize_key(path));
         if (it == files_.end()) {
             return Result<std::string>::failure(ErrorCode::IoError,
@@ -146,6 +158,8 @@ private:
     std::set<std::string> dirs_;
     std::size_t write_calls_ = 0U;
     std::size_t fail_write_call_ = 0U;
+    mutable std::size_t read_calls_ = 0U;
+    std::size_t fail_read_call_ = 0U;
 };
 
 class ProgrammableCryptSync final : public ICryptSync {
@@ -1049,6 +1063,117 @@ TEST(DiskFileStoreTest, RemoveFileEnforcesEmptyDirectoryMissingAndRegularFileCon
     EXPECT_TRUE(store.remove_file(target_file).is_ok());
     EXPECT_FALSE(store.exists(target_file));
     EXPECT_TRUE(store.remove_file(target_file).is_ok());
+}
+
+TEST(TransactionalFilePlanTest, RollsBackExistingPreImagesAndRemovesNewFilesOnMidBatchOrPostCommitFailure) {
+    const std::filesystem::path existing_a = "tx/existing_a.json";
+    const std::filesystem::path new_b = "tx/new_b.json";
+    const std::filesystem::path existing_c = "tx/existing_c.json";
+
+    // 1. Empty plan invariants, reserve() non-mutation, and stage() read-fault strong guarantee.
+    {
+        InMemoryFileStore store;
+        store.put_file(existing_a, "orig_a");
+
+        TransactionalFilePlan plan;
+        EXPECT_TRUE(plan.empty());
+        EXPECT_EQ(plan.size(), 0U);
+        plan.reserve(4U);
+        EXPECT_TRUE(plan.empty());
+        EXPECT_EQ(plan.size(), 0U);
+        EXPECT_TRUE(plan.commit(store).is_ok());
+        plan.rollback(store);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+
+        store.fail_on_read_number(1U);
+        const Status read_err = plan.stage(store, existing_a, "never_staged");
+        EXPECT_FALSE(read_err.is_ok());
+        EXPECT_EQ(read_err.code, ErrorCode::IoError);
+        EXPECT_TRUE(plan.empty());
+        EXPECT_EQ(plan.size(), 0U);
+    }
+
+    // 2. Mid-batch write fault on 3rd file restores existing_a and removes new_b.
+    {
+        InMemoryFileStore store;
+        store.put_file(existing_a, "orig_a");
+        store.put_file(existing_c, "orig_c");
+
+        TransactionalFilePlan plan;
+        ASSERT_TRUE(plan.stage(store, existing_a, "updated_a").is_ok());
+        ASSERT_TRUE(plan.stage(store, new_b, "created_b").is_ok());
+        plan.stage_with_pre_image(existing_c, "orig_c", "updated_c");
+        EXPECT_FALSE(plan.empty());
+        EXPECT_EQ(plan.size(), 3U);
+
+        store.fail_on_write_number(3U);
+        const Status st = plan.commit(store);
+        EXPECT_FALSE(st.is_ok());
+        EXPECT_EQ(st.code, ErrorCode::IoError);
+
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+        EXPECT_EQ(store.raw_file(existing_c), "orig_c");
+    }
+
+    // 3. Duplicate-path LIFO rollback + back-to-back rollback() idempotency.
+    {
+        InMemoryFileStore store;
+        store.put_file(existing_a, "orig_a");
+
+        TransactionalFilePlan plan;
+        ASSERT_TRUE(plan.stage(store, existing_a, "v1_a").is_ok());
+        plan.stage_with_pre_image(existing_a, "v1_a", "v2_a");
+        ASSERT_TRUE(plan.stage(store, new_b, "created_b").is_ok());
+
+        ASSERT_TRUE(plan.commit(store).is_ok());
+        EXPECT_EQ(store.raw_file(existing_a), "v2_a");
+        EXPECT_EQ(store.raw_file(new_b), "created_b");
+
+        // First rollback walks [2 -> 1 -> 0]: removes new_b, writes v1_a, then writes orig_a.
+        plan.rollback(store);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+
+        // Second rollback must be an idempotent no-op (committed_count_ == 0).
+        store.put_file(existing_a, "subsequent_external_write");
+        store.put_file(new_b, "subsequent_new_b");
+        plan.rollback(store);
+        EXPECT_EQ(store.raw_file(existing_a), "subsequent_external_write");
+        EXPECT_EQ(store.raw_file(new_b), "subsequent_new_b");
+    }
+
+    // 4. Valid -> Failing -> Valid reuse seam & stage_with_pre_image(std::nullopt) removal.
+    {
+        InMemoryFileStore store;
+        store.put_file(existing_a, "orig_a");
+
+        TransactionalFilePlan plan;
+        ASSERT_TRUE(plan.stage(store, existing_a, "step1_a").is_ok());
+        plan.stage_with_pre_image(new_b, std::nullopt, "step1_b");
+        ASSERT_TRUE(plan.commit(store).is_ok());
+        EXPECT_EQ(store.raw_file(existing_a), "step1_a");
+        EXPECT_EQ(store.raw_file(new_b), "step1_b");
+
+        // Roll back removes new_b (staged with std::nullopt pre-image) and restores orig_a.
+        plan.rollback(store);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+
+        // Failing re-commit on 2nd write rolls back 1st write and leaves plan clean.
+        store.fail_on_write_number(2U);
+        const Status fail_st = plan.commit(store);
+        EXPECT_FALSE(fail_st.is_ok());
+        EXPECT_EQ(fail_st.code, ErrorCode::IoError);
+        EXPECT_EQ(store.raw_file(existing_a), "orig_a");
+        EXPECT_FALSE(store.exists(new_b));
+
+        // Subsequent valid commit succeeds cleanly after prior failure.
+        store.clear_faults();
+        ASSERT_TRUE(plan.commit(store).is_ok());
+        EXPECT_EQ(store.raw_file(existing_a), "step1_a");
+        EXPECT_EQ(store.raw_file(new_b), "step1_b");
+    }
 }
 
 }  // namespace

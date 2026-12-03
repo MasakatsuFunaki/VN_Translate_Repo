@@ -32,6 +32,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -113,6 +114,69 @@ std::vector<std::pair<std::size_t, std::size_t>> extract_uncovered_spans(
         uncovered.emplace_back(cur, span_end - cur);
     }
     return uncovered;
+}
+
+void prepend_spans_to_work_queue(
+    std::deque<WorkItem>& work_queue,
+    const std::vector<std::pair<std::size_t, std::size_t>>& spans,
+    std::size_t start_index,
+    bool force_no_context) {
+    for (std::size_t u = spans.size(); u > start_index; --u) {
+        work_queue.push_front(WorkItem{
+            spans[u - 1U].first,
+            spans[u - 1U].second,
+            force_no_context});
+    }
+}
+
+std::optional<WorkItem> pop_next_eligible_work_item(
+    std::deque<WorkItem>& work_queue,
+    std::size_t corpus_size,
+    bool skip_h_scenes,
+    IntervalTracker& skip_tracker,
+    const IntervalTracker& h_scene_tracker,
+    std::size_t& h_windows_skipped) {
+    while (!work_queue.empty()) {
+        const WorkItem cand = work_queue.front();
+        work_queue.pop_front();
+
+        const auto uncovered =
+            extract_uncovered_spans(skip_tracker, cand.offset, cand.length);
+        if (uncovered.empty()) {
+            continue;
+        }
+        prepend_spans_to_work_queue(
+            work_queue, uncovered, 1U, cand.force_no_context);
+
+        auto [off, len] = uncovered.front();
+        if (off >= corpus_size) {
+            continue;
+        }
+        len = std::min(len, corpus_size - off);
+        if (len == 0U) {
+            continue;
+        }
+
+        if (skip_h_scenes) {
+            if (h_scene_tracker.is_fully_covered(off, len)) {
+                skip_tracker.mark_visited(off, len);
+                ++h_windows_skipped;
+                continue;
+            }
+            const auto non_h =
+                extract_uncovered_spans(h_scene_tracker, off, len);
+            if (non_h.empty()) {
+                continue;
+            }
+            prepend_spans_to_work_queue(
+                work_queue, non_h, 1U, cand.force_no_context);
+            off = non_h.front().first;
+            len = non_h.front().second;
+        }
+
+        return WorkItem{off, len, cand.force_no_context};
+    }
+    return std::nullopt;
 }
 
 class BlockedSpanBookkeeper {
@@ -217,33 +281,6 @@ HotspotConfig make_hotspot_config(const SpotCheckConfig& cfg) {
     hcfg.skip_h_scenes = cfg.skip_h_scenes;
     hcfg.fix_punctuation = cfg.fix_punctuation;
     return hcfg;
-}
-
-bool is_locked_for_radar_unlock(const ScriptEntry& entry,
-                                bool skip_h_scenes,
-                                const std::set<std::size_t>& repaired_indices,
-                                const std::vector<bool>* h_scene_mask) {
-    if (repaired_indices.count(entry.global_index) != 0) {
-        return true;
-    }
-    if (is_engine_asset_or_command_token(entry.jp_text, entry.current_en)) {
-        return true;
-    }
-    const std::string jp_body = strip_speaker_prefix_body(entry.jp_text);
-    if (!has_real_japanese(jp_body) || is_pure_silence_or_punctuation(jp_body)) {
-        return true;
-    }
-    const std::string en_body = strip_speaker_prefix_body(entry.current_en);
-    if (trim_ascii_view(en_body) == trim_ascii_view(jp_body) ||
-        trim_ascii_view(entry.current_en) == trim_ascii_view(entry.jp_text)) {
-        return true;
-    }
-    if (skip_h_scenes && h_scene_mask != nullptr &&
-        entry.global_index < h_scene_mask->size() &&
-        (*h_scene_mask)[entry.global_index]) {
-        return true;
-    }
-    return false;
 }
 
 std::pair<std::size_t, std::size_t> clip_left_expansion_at_h_barrier(
@@ -596,19 +633,13 @@ struct SpotChecker::Impl {
             config.skip_h_scenes ? &h_scene_mask : nullptr;
 
         const HotspotDetector detector(make_hotspot_config(config));
-        const OlsModel ols_model =
-            detector.fit_length_regression(working_entries);
-        rep.ols_slope = ols_model.beta;
-        rep.ols_intercept = ols_model.alpha;
-        rep.ols_sigma = ols_model.sigma;
-        rep.ols_valid = ols_model.valid;
-
+        OlsModel ols_model;
         std::vector<LineWeaknessScore> novel_scores;
         std::deque<WorkItem> work_queue;
 
         if (config.mode == SpotCheckMode::Hotspot) {
-            rep.ranked_hotspots =
-                detector.select_hotspots(working_entries, &novel_scores);
+            rep.ranked_hotspots = detector.select_hotspots(
+                working_entries, &novel_scores, &ols_model, h_mask_ptr);
             rep.hotspots_detected = rep.ranked_hotspots.size();
             for (const HotspotWindow& hw : rep.ranked_hotspots) {
                 const auto uncovered =
@@ -626,7 +657,8 @@ struct SpotChecker::Impl {
                 std::to_string(repaired_indices.size()) +
                 " lines already repaired)");
         } else {
-            novel_scores = detector.score_entries(working_entries);
+            novel_scores =
+                detector.score_entries(working_entries, &ols_model, h_mask_ptr);
             const bool has_step_cap = (config.max_windows > 0);
             const std::size_t linear_step_budget =
                 (config.max_windows > rep.windows_checked)
@@ -654,6 +686,10 @@ struct SpotChecker::Impl {
                 off += config.window_size;
             }
         }
+        rep.ols_slope = ols_model.beta;
+        rep.ols_intercept = ols_model.alpha;
+        rep.ols_sigma = ols_model.sigma;
+        rep.ols_valid = ols_model.valid;
 
         std::unordered_set<std::size_t> radar_suspect_globals;
         std::set<std::size_t> triaged_offsets;
@@ -778,51 +814,19 @@ struct SpotChecker::Impl {
                 raw_pack.reserve(config.radar_pack_size);
                 prompt_pack.reserve(config.radar_pack_size);
 
-                while (raw_pack.size() < config.radar_pack_size &&
-                       !work_queue.empty()) {
-                    const WorkItem cand = work_queue.front();
-                    work_queue.pop_front();
-
-                    const auto uncovered = extract_uncovered_spans(
-                        skip_tracker, cand.offset, cand.length);
-                    if (uncovered.empty()) {
-                        continue;
+                while (raw_pack.size() < config.radar_pack_size) {
+                    const std::optional<WorkItem> next_item =
+                        pop_next_eligible_work_item(work_queue,
+                                                    working_entries.size(),
+                                                    config.skip_h_scenes,
+                                                    skip_tracker,
+                                                    h_scene_tracker,
+                                                    rep.h_windows_skipped);
+                    if (!next_item.has_value()) {
+                        break;
                     }
-                    for (std::size_t u = uncovered.size(); u > 1U; --u) {
-                        work_queue.push_front(WorkItem{
-                            uncovered[u - 1U].first,
-                            uncovered[u - 1U].second,
-                            cand.force_no_context});
-                    }
-                    auto [off, len] = uncovered.front();
-                    if (off >= working_entries.size()) {
-                        continue;
-                    }
-                    len = std::min(len, working_entries.size() - off);
-                    if (len == 0) {
-                        continue;
-                    }
-
-                    if (config.skip_h_scenes) {
-                        if (h_scene_tracker.is_fully_covered(off, len)) {
-                            skip_tracker.mark_visited(off, len);
-                            ++rep.h_windows_skipped;
-                            continue;
-                        }
-                        const auto non_h =
-                            extract_uncovered_spans(h_scene_tracker, off, len);
-                        if (non_h.empty()) {
-                            continue;
-                        }
-                        for (std::size_t u = non_h.size(); u > 1U; --u) {
-                            work_queue.push_front(WorkItem{
-                                non_h[u - 1U].first,
-                                non_h[u - 1U].second,
-                                cand.force_no_context});
-                        }
-                        off = non_h.front().first;
-                        len = non_h.front().second;
-                    }
+                    const std::size_t off = next_item->offset;
+                    const std::size_t len = next_item->length;
 
                     if (triaged_offsets.count(off) != 0) {
                         bool is_flagged = false;
@@ -937,11 +941,8 @@ struct SpotChecker::Impl {
                 }
             }
 
-            for (auto it = unflagged_passages.rbegin();
-                 it != unflagged_passages.rend();
-                 ++it) {
-                work_queue.push_front(WorkItem{it->first, it->second, false});
-            }
+            prepend_spans_to_work_queue(
+                work_queue, unflagged_passages, 0U, false);
         }
 
         if (!flagged_passages.empty()) {
@@ -958,14 +959,11 @@ struct SpotChecker::Impl {
             for (auto it = flagged_passages.rbegin();
                  it != flagged_passages.rend();
                  ++it) {
-                const auto uncovered = extract_uncovered_spans(
-                    skip_tracker, it->offset, it->length);
-                for (auto uit = uncovered.rbegin();
-                     uit != uncovered.rend();
-                     ++uit) {
-                    work_queue.push_front(
-                        WorkItem{uit->first, uit->second, false});
-                }
+                prepend_spans_to_work_queue(
+                    work_queue,
+                    extract_uncovered_spans(skip_tracker, it->offset, it->length),
+                    0U,
+                    false);
             }
         }
 
@@ -973,14 +971,11 @@ struct SpotChecker::Impl {
             for (auto it = requeue_blocked_spans.rbegin();
                  it != requeue_blocked_spans.rend();
                  ++it) {
-                const auto uncovered = extract_uncovered_spans(
-                    skip_tracker, it->first, it->second);
-                for (auto uit = uncovered.rbegin();
-                     uit != uncovered.rend();
-                     ++uit) {
-                    work_queue.push_front(
-                        WorkItem{uit->first, uit->second, false});
-                }
+                prepend_spans_to_work_queue(
+                    work_queue,
+                    extract_uncovered_spans(skip_tracker, it->first, it->second),
+                    0U,
+                    false);
             }
         }
 
@@ -997,49 +992,19 @@ struct SpotChecker::Impl {
                 break;
             }
 
-            const WorkItem item = work_queue.front();
-            work_queue.pop_front();
-
-            const auto uncovered = extract_uncovered_spans(
-                skip_tracker, item.offset, item.length);
-            if (uncovered.empty()) {
-                continue;
+            const std::optional<WorkItem> next_item =
+                pop_next_eligible_work_item(work_queue,
+                                            working_entries.size(),
+                                            config.skip_h_scenes,
+                                            skip_tracker,
+                                            h_scene_tracker,
+                                            rep.h_windows_skipped);
+            if (!next_item.has_value()) {
+                break;
             }
-            for (std::size_t u = uncovered.size(); u > 1U; --u) {
-                work_queue.push_front(WorkItem{
-                    uncovered[u - 1U].first,
-                    uncovered[u - 1U].second,
-                    item.force_no_context});
-            }
-            auto [cur_offset, cur_len] = uncovered.front();
-            if (cur_offset >= working_entries.size()) {
-                continue;
-            }
-            cur_len = std::min(cur_len, working_entries.size() - cur_offset);
-            if (cur_len == 0) {
-                continue;
-            }
-
-            if (config.skip_h_scenes) {
-                if (h_scene_tracker.is_fully_covered(cur_offset, cur_len)) {
-                    skip_tracker.mark_visited(cur_offset, cur_len);
-                    ++rep.h_windows_skipped;
-                    continue;
-                }
-                const auto non_h = extract_uncovered_spans(
-                    h_scene_tracker, cur_offset, cur_len);
-                if (non_h.empty()) {
-                    continue;
-                }
-                for (std::size_t u = non_h.size(); u > 1U; --u) {
-                    work_queue.push_front(WorkItem{
-                        non_h[u - 1U].first,
-                        non_h[u - 1U].second,
-                        item.force_no_context});
-                }
-                cur_offset = non_h.front().first;
-                cur_len = non_h.front().second;
-            }
+            const WorkItem item = *next_item;
+            const std::size_t cur_offset = item.offset;
+            const std::size_t cur_len = item.length;
 
             const std::size_t req_before =
                 item.force_no_context ? 0U : config.context_before;
@@ -1061,38 +1026,8 @@ struct SpotChecker::Impl {
                                                       config.review_all_in_window,
                                                       config.skip_h_scenes,
                                                       repaired_indices,
-                                                      h_mask_ptr);
-
-            if (!config.review_all_in_window && !radar_suspect_globals.empty()) {
-                const std::size_t target_count = slice.target.size();
-                for (std::size_t i = 0; i < target_count; ++i) {
-                    if (radar_suspect_globals.count(
-                            slice.target[i].global_index) == 0) {
-                        continue;
-                    }
-                    if (is_locked_for_radar_unlock(slice.target[i],
-                                                   config.skip_h_scenes,
-                                                   repaired_indices,
-                                                   h_mask_ptr)) {
-                        continue;
-                    }
-                    if (i > 0 &&
-                        !is_locked_for_radar_unlock(slice.target[i - 1],
-                                                    config.skip_h_scenes,
-                                                    repaired_indices,
-                                                    h_mask_ptr)) {
-                        slice.editable_ids.insert(static_cast<int>(i));
-                    }
-                    slice.editable_ids.insert(static_cast<int>(i + 1));
-                    if (i + 1 < target_count &&
-                        !is_locked_for_radar_unlock(slice.target[i + 1],
-                                                    config.skip_h_scenes,
-                                                    repaired_indices,
-                                                    h_mask_ptr)) {
-                        slice.editable_ids.insert(static_cast<int>(i + 2));
-                    }
-                }
-            }
+                                                      h_mask_ptr,
+                                                      &radar_suspect_globals);
 
             WindowSlice prompt_slice =
                 config.skip_h_scenes

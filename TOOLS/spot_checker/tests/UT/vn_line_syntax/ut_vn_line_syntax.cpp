@@ -676,5 +676,46 @@ TEST(VnLineSyntax, NeverFlagsDirtyBanterSustainedCombatPantingOrDarkPsychologica
     EXPECT_EQ(detect_h_scene_spans(psych_scene).size(), 0U);
 }
 
+TEST(VnLineSyntax, EscapesPromptNewlinesSymmetricallyAndClassifiesScriptEntryCues) {
+    EXPECT_EQ(escape_prompt_newlines(""), "");
+    EXPECT_EQ(escape_prompt_newlines("\r"), "\\r\\n");
+    EXPECT_EQ(escape_prompt_newlines("Line 1\r"), "Line 1\\r\\n");
+    // Sliced string_view ending on '\r' whose underlying buffer has '\n' past end:
+    const std::string backing_crlf = "Line 1\r\nTrailing";
+    EXPECT_EQ(escape_prompt_newlines(std::string_view(backing_crlf).substr(0U, 7U)),
+              "Line 1\\r\\n");
+    EXPECT_EQ(escape_prompt_newlines("Line 1\r\nLine 2\nLine 3\rEnd"),
+              "Line 1\\r\\nLine 2\\nLine 3\\r\\nEnd");
+    EXPECT_EQ(escape_prompt_newlines("Literal \\n and \\r\\n stay intact"),
+              "Literal \\n and \\r\\n stay intact");
+
+    const std::string ref_crlf = "Misaki\r\n\"First line.\r\nSecond line.\"";
+    const std::string escaped_body =
+        escape_prompt_newlines("\"First line.\r\nSecond line.\"");
+    EXPECT_EQ(escaped_body, "\"First line.\\r\\nSecond line.\"");
+    EXPECT_EQ(unescape_llm_newlines(escaped_body, ref_crlf),
+              "\"First line.\r\nSecond line.\"");
+
+    ScriptEntry tagged_entry;
+    tagged_entry.speaker = "美咲（Ｈ）";
+    tagged_entry.jp_text = "美咲\r\n「……まだ見ないで。」";
+    tagged_entry.current_en = "Misaki\r\n\"...Don't look yet.\"";
+    EXPECT_EQ(classify_entry_h_scene_cue(tagged_entry),
+              HSceneCueTier::ExplicitOrTagged);
+
+    ScriptEntry wrapped_vocal_entry;
+    wrapped_vocal_entry.speaker = "Misaki";
+    wrapped_vocal_entry.jp_text = "Misaki\r\n<12>\\「んっ……んちゅ♡」";
+    wrapped_vocal_entry.current_en = "Misaki\r\n\"Nngh... *slurp*\"";
+    EXPECT_EQ(classify_entry_h_scene_cue(wrapped_vocal_entry),
+              HSceneCueTier::EroticVocalOrSfx);
+
+    ScriptEntry plain_entry;
+    plain_entry.speaker = "Misaki";
+    plain_entry.jp_text = "Misaki\r\n「明日は図書館で勉強しよう。」";
+    plain_entry.current_en = "Misaki\r\n\"Let's study at the library tomorrow.\"";
+    EXPECT_EQ(classify_entry_h_scene_cue(plain_entry), HSceneCueTier::None);
+}
+
 }  // namespace
 }  // namespace spot_checker

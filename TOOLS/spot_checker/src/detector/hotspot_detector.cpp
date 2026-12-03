@@ -161,40 +161,12 @@ std::vector<std::pair<std::size_t, std::size_t>> collect_non_masked_intervals(
     return intervals;
 }
 
-std::vector<double> sliding_window_max_slice(const std::vector<double>& values,
-                                             std::size_t slice_begin,
-                                             std::size_t slice_end,
-                                             std::size_t window_len) {
-    const std::size_t n =
-        (slice_end > slice_begin) ? (slice_end - slice_begin) : 0U;
-    if (n == 0U || window_len == 0U || window_len > n) {
-        return {};
-    }
-    const std::size_t out_len = n - window_len + 1U;
-    std::vector<double> result(out_len, 0.0);
-    std::deque<std::size_t> dq;
-
-    for (std::size_t i = 0; i < n; ++i) {
-        while (!dq.empty() && dq.front() + window_len <= i) {
-            dq.pop_front();
-        }
-        while (!dq.empty() &&
-               values[slice_begin + dq.back()] <= values[slice_begin + i]) {
-            dq.pop_back();
-        }
-        dq.push_back(i);
-        if (i + 1U >= window_len) {
-            result[i + 1U - window_len] = values[slice_begin + dq.front()];
-        }
-    }
-    return result;
-}
-
-std::vector<std::size_t> sliding_window_peak_index_slice(
-    const std::vector<LineWeaknessScore>& scores,
+template <typename DominatedPred>
+std::vector<std::size_t> sliding_window_arg_extremum(
     std::size_t slice_begin,
     std::size_t slice_end,
-    std::size_t window_len) {
+    std::size_t window_len,
+    DominatedPred is_dominated_by) {
     const std::size_t n =
         (slice_end > slice_begin) ? (slice_end - slice_begin) : 0U;
     if (n == 0U || window_len == 0U || window_len > n) {
@@ -204,20 +176,12 @@ std::vector<std::size_t> sliding_window_peak_index_slice(
     std::vector<std::size_t> result(out_len, 0U);
     std::deque<std::size_t> dq;
 
-    auto is_better_or_equal = [&](std::size_t lhs, std::size_t rhs) noexcept {
-        const LineWeaknessScore& a = scores[slice_begin + lhs];
-        const LineWeaknessScore& b = scores[slice_begin + rhs];
-        if (a.total_score != b.total_score) {
-            return a.total_score < b.total_score;
-        }
-        return a.smoothed_density <= b.smoothed_density;
-    };
-
     for (std::size_t i = 0; i < n; ++i) {
         while (!dq.empty() && dq.front() + window_len <= i) {
             dq.pop_front();
         }
-        while (!dq.empty() && is_better_or_equal(dq.back(), i)) {
+        while (!dq.empty() &&
+               is_dominated_by(slice_begin + dq.back(), slice_begin + i)) {
             dq.pop_back();
         }
         dq.push_back(i);
@@ -226,6 +190,86 @@ std::vector<std::size_t> sliding_window_peak_index_slice(
         }
     }
     return result;
+}
+
+struct WelfordWindowKdeStats {
+    std::size_t count = 0;
+    double mean = 0.0;
+    double m2 = 0.0;
+
+    void observe(double x) noexcept {
+        ++count;
+        const double delta = x - mean;
+        mean += delta / static_cast<double>(count);
+        m2 += delta * (x - mean);
+    }
+};
+
+std::vector<LineWeaknessScore> score_entries_with_mask(
+    const std::vector<ScriptEntry>& entries,
+    const HotspotConfig& config,
+    const std::vector<bool>& h_mask,
+    OlsModel* out_model) {
+    const std::vector<bool>* mask_ptr =
+        config.skip_h_scenes ? &h_mask : nullptr;
+    const OlsModel model =
+        spot_checker::fit_length_regression(entries, config.skip_h_scenes, mask_ptr);
+    if (out_model != nullptr) {
+        *out_model = model;
+    }
+    if (entries.empty()) {
+        return {};
+    }
+
+    std::vector<LineWeaknessScore> scores =
+        score_corpus_lines(entries, model, config, mask_ptr);
+
+    std::size_t seg_begin = 0;
+    while (seg_begin < entries.size()) {
+        std::size_t seg_end = seg_begin + 1U;
+        while (seg_end < entries.size() &&
+               entries[seg_end].script_name == entries[seg_begin].script_name) {
+            ++seg_end;
+        }
+        if (!config.skip_h_scenes) {
+            apply_script_cusum_and_kde(scores, seg_begin, seg_end, config);
+        } else {
+            std::size_t sub_i = seg_begin;
+            while (sub_i < seg_end) {
+                while (sub_i < seg_end && sub_i < h_mask.size() &&
+                       h_mask[sub_i]) {
+                    ++sub_i;
+                }
+                if (sub_i >= seg_end) {
+                    break;
+                }
+                const std::size_t sub_begin = sub_i;
+                while (sub_i < seg_end &&
+                       !(sub_i < h_mask.size() && h_mask[sub_i])) {
+                    ++sub_i;
+                }
+                apply_script_cusum_and_kde(scores, sub_begin, sub_i, config);
+            }
+        }
+        seg_begin = seg_end;
+    }
+
+    return scores;
+}
+
+const std::vector<bool>& resolve_active_h_mask(
+    const std::vector<ScriptEntry>& entries,
+    bool skip_h_scenes,
+    const std::vector<bool>* precomputed_h_mask,
+    std::vector<bool>& owned_h_mask) {
+    if (!skip_h_scenes || entries.empty()) {
+        return owned_h_mask;
+    }
+    if (precomputed_h_mask != nullptr) {
+        return *precomputed_h_mask;
+    }
+    owned_h_mask = compute_h_scene_line_mask(entries);
+    return owned_h_mask;
 }
 
 }  // namespace
@@ -260,59 +304,25 @@ LineWeaknessScore HotspotDetector::score_single_line(
 
 std::vector<LineWeaknessScore> HotspotDetector::score_entries(
     const std::vector<ScriptEntry>& entries,
-    OlsModel* out_model) const {
-    const OlsModel model = fit_length_regression(entries);
-    if (out_model != nullptr) {
-        *out_model = model;
-    }
-    if (entries.empty()) {
-        return {};
-    }
-
-    std::vector<LineWeaknessScore> scores =
-        score_corpus_lines(entries, model, impl_->config);
-
-    const std::vector<bool> h_mask =
-        impl_->config.skip_h_scenes ? compute_h_scene_line_mask(entries)
-                                    : std::vector<bool>{};
-
-    std::size_t seg_begin = 0;
-    while (seg_begin < entries.size()) {
-        std::size_t seg_end = seg_begin + 1U;
-        while (seg_end < entries.size() &&
-               entries[seg_end].script_name == entries[seg_begin].script_name) {
-            ++seg_end;
-        }
-        if (!impl_->config.skip_h_scenes) {
-            apply_script_cusum_and_kde(scores, seg_begin, seg_end, impl_->config);
-        } else {
-            std::size_t sub_i = seg_begin;
-            while (sub_i < seg_end) {
-                while (sub_i < seg_end && sub_i < h_mask.size() && h_mask[sub_i]) {
-                    ++sub_i;
-                }
-                if (sub_i >= seg_end) {
-                    break;
-                }
-                const std::size_t sub_begin = sub_i;
-                while (sub_i < seg_end &&
-                       !(sub_i < h_mask.size() && h_mask[sub_i])) {
-                    ++sub_i;
-                }
-                apply_script_cusum_and_kde(
-                    scores, sub_begin, sub_i, impl_->config);
-            }
-        }
-        seg_begin = seg_end;
-    }
-
-    return scores;
+    OlsModel* out_model,
+    const std::vector<bool>* precomputed_h_mask) const {
+    std::vector<bool> owned_h_mask;
+    const std::vector<bool>& active_mask = resolve_active_h_mask(
+        entries, impl_->config.skip_h_scenes, precomputed_h_mask, owned_h_mask);
+    return score_entries_with_mask(
+        entries, impl_->config, active_mask, out_model);
 }
 
 std::vector<HotspotWindow> HotspotDetector::select_hotspots(
     const std::vector<ScriptEntry>& entries,
-    std::vector<LineWeaknessScore>* out_scores) const {
-    std::vector<LineWeaknessScore> scores = score_entries(entries, nullptr);
+    std::vector<LineWeaknessScore>* out_scores,
+    OlsModel* out_model,
+    const std::vector<bool>* precomputed_h_mask) const {
+    std::vector<bool> owned_h_mask;
+    const std::vector<bool>& h_mask = resolve_active_h_mask(
+        entries, impl_->config.skip_h_scenes, precomputed_h_mask, owned_h_mask);
+    std::vector<LineWeaknessScore> scores =
+        score_entries_with_mask(entries, impl_->config, h_mask, out_model);
     if (entries.empty()) {
         if (out_scores != nullptr) {
             out_scores->clear();
@@ -320,9 +330,6 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
         return {};
     }
 
-    const std::vector<bool> h_mask =
-        impl_->config.skip_h_scenes ? compute_h_scene_line_mask(entries)
-                                    : std::vector<bool>{};
     const std::vector<std::pair<std::size_t, std::size_t>> intervals =
         collect_non_masked_intervals(entries, h_mask);
     if (intervals.empty()) {
@@ -337,17 +344,13 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
 
     std::vector<double> prefix_raw(entries.size() + 1U, 0.0);
     std::vector<double> prefix_kde(entries.size() + 1U, 0.0);
-    std::vector<double> cusum_vals(entries.size(), 0.0);
     for (std::size_t i = 0; i < entries.size(); ++i) {
         prefix_raw[i + 1U] = prefix_raw[i] + scores[i].total_score;
         prefix_kde[i + 1U] = prefix_kde[i] + scores[i].smoothed_density;
-        cusum_vals[i] = scores[i].cusum_stat;
     }
 
     std::size_t total_non_h_lines = 0;
-    std::size_t total_candidates = 0;
-    double mean_kde_per_line = 0.0;
-    double m2_kde_per_line = 0.0;
+    WelfordWindowKdeStats kde_stats;
 
     for (const auto& [iv_begin, iv_end] : intervals) {
         const std::size_t iv_len = iv_end - iv_begin;
@@ -357,29 +360,23 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
         for (std::size_t local_off = 0; local_off < iv_cands; ++local_off) {
             const std::size_t off = iv_begin + local_off;
             const double kde_e = prefix_kde[off + eff_w] - prefix_kde[off];
-            const double kde_per_line = kde_e / static_cast<double>(eff_w);
-
-            ++total_candidates;
-            const auto k = static_cast<double>(total_candidates);
-            const double delta = kde_per_line - mean_kde_per_line;
-            mean_kde_per_line += delta / k;
-            m2_kde_per_line += delta * (kde_per_line - mean_kde_per_line);
+            kde_stats.observe(kde_e / static_cast<double>(eff_w));
         }
     }
 
     const bool has_across_window_std =
-        total_candidates >= kMinCandidatesForStd &&
-        (m2_kde_per_line / static_cast<double>(total_candidates)) >
+        kde_stats.count >= kMinCandidatesForStd &&
+        (kde_stats.m2 / static_cast<double>(kde_stats.count)) >
             kVarianceEpsilon;
     const double std_kde_per_line =
         has_across_window_std
-            ? std::sqrt(m2_kde_per_line / static_cast<double>(total_candidates))
+            ? std::sqrt(kde_stats.m2 / static_cast<double>(kde_stats.count))
             : 0.0;
 
     const BaselineStats line_base = compute_robust_line_baseline(scores, h_mask);
 
     std::vector<HotspotWindow> candidates;
-    candidates.reserve(total_candidates);
+    candidates.reserve(kde_stats.count);
     for (const auto& [iv_begin, iv_end] : intervals) {
         const std::size_t iv_len = iv_end - iv_begin;
         const std::size_t eff_w = std::min(configured_w, iv_len);
@@ -390,10 +387,27 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
         const double null_win_std =
             std::sqrt(static_cast<double>(eff_w)) * line_base.scale;
 
-        const std::vector<double> cusum_peaks =
-            sliding_window_max_slice(cusum_vals, iv_begin, iv_end, eff_w);
+        const std::vector<std::size_t> cusum_peak_indices =
+            sliding_window_arg_extremum(
+                iv_begin,
+                iv_end,
+                eff_w,
+                [&scores](std::size_t lhs, std::size_t rhs) noexcept {
+                    return scores[lhs].cusum_stat <= scores[rhs].cusum_stat;
+                });
         const std::vector<std::size_t> peak_indices =
-            sliding_window_peak_index_slice(scores, iv_begin, iv_end, eff_w);
+            sliding_window_arg_extremum(
+                iv_begin,
+                iv_end,
+                eff_w,
+                [&scores](std::size_t lhs, std::size_t rhs) noexcept {
+                    const LineWeaknessScore& a = scores[lhs];
+                    const LineWeaknessScore& b = scores[rhs];
+                    if (a.total_score != b.total_score) {
+                        return a.total_score < b.total_score;
+                    }
+                    return a.smoothed_density <= b.smoothed_density;
+                });
 
         for (std::size_t local_off = 0; local_off < iv_cands; ++local_off) {
             const std::size_t off = iv_begin + local_off;
@@ -408,13 +422,15 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
             if (has_across_window_std) {
                 const double kde_per_line = kde_e / static_cast<double>(eff_w);
                 const double across_z =
-                    (kde_per_line - mean_kde_per_line) / std_kde_per_line;
+                    (kde_per_line - kde_stats.mean) / std_kde_per_line;
                 kde_z = (total_non_h_lines >= kMinWindowsForAcrossZ * eff_w)
                             ? std::max(across_z, intrinsic_z)
                             : intrinsic_z;
             }
+            const double cusum_peak =
+                scores[cusum_peak_indices[local_off]].cusum_stat;
             const double combined_z =
-                kde_z + kCusumCombinedZWeight * cusum_peaks[local_off];
+                kde_z + kCusumCombinedZWeight * cusum_peak;
             if (!std::isfinite(combined_z) ||
                 combined_z < impl_->config.z_threshold) {
                 continue;
@@ -426,7 +442,7 @@ std::vector<HotspotWindow> HotspotDetector::select_hotspots(
             win.length = eff_w;
             win.peak_index = peak_idx;
             win.energy = kde_e;
-            win.cusum_peak = cusum_peaks[local_off];
+            win.cusum_peak = cusum_peak;
             win.z_score = combined_z;
             win.peak_line_score = scores[peak_idx].total_score;
             win.dominant_signal = scores[peak_idx].dominant_signal;

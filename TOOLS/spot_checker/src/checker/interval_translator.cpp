@@ -13,6 +13,7 @@
 #include "ports/clock_and_logger.h"
 #include "ports/file_store.h"
 #include "ports/llm_transport.h"
+#include "storage/json_format_style.h"
 
 #include <boost/json.hpp>
 #include <boost/system/error_code.hpp>
@@ -37,7 +38,6 @@ namespace {
 namespace bj = boost::json;
 namespace fs = std::filesystem;
 
-constexpr int kJsonIndentSpaces = 2;
 constexpr std::size_t kDecimalRadix = 10;
 constexpr std::size_t kBisectDivisor = 2;
 constexpr std::size_t kMaxMarkdownEmphasisStars = 2;
@@ -83,25 +83,6 @@ bool is_ascii_alpha(char c) noexcept {
     return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
 }
 
-char lower_ascii_char(char c) noexcept {
-    if (c >= 'A' && c <= 'Z') {
-        return static_cast<char>(c - 'A' + 'a');
-    }
-    return c;
-}
-
-bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        if (lower_ascii_char(a[i]) != lower_ascii_char(b[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 bool is_horizontal_ws(char c) noexcept {
     return c == ' ' || c == '\t';
 }
@@ -115,88 +96,6 @@ bool starts_with_horizontal_ws_or_end(std::string_view s) noexcept {
     }
     std::size_t idx = 0;
     return utf8_next(s, idx) == kIdeographicSpaceCp;
-}
-
-std::string escape_for_prompt(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '\r') {
-            out += "\\r\\n";
-            if (i + 1U < text.size() && text[i + 1U] == '\n') {
-                ++i;
-            }
-            continue;
-        }
-        if (text[i] == '\n') {
-            out += "\\n";
-            continue;
-        }
-        out.push_back(text[i]);
-    }
-    return out;
-}
-
-void append_indent(std::string& out, int depth) {
-    const int spaces = depth * kJsonIndentSpaces;
-    if (spaces > 0) {
-        out.append(static_cast<std::size_t>(spaces), ' ');
-    }
-}
-
-void pretty_format_json(const bj::value& val, int depth, std::string& out) {
-    if (val.is_object()) {
-        const bj::object& obj = val.as_object();
-        if (obj.empty()) {
-            out += "{}";
-            return;
-        }
-        out += "{\n";
-        std::size_t idx = 0;
-        for (const auto& kv : obj) {
-            append_indent(out, depth + 1);
-            out += bj::serialize(bj::value(kv.key()));
-            out += ": ";
-            pretty_format_json(kv.value(), depth + 1, out);
-            ++idx;
-            if (idx < obj.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back('}');
-        return;
-    }
-
-    if (val.is_array()) {
-        const bj::array& arr = val.as_array();
-        if (arr.empty()) {
-            out += "[]";
-            return;
-        }
-        out += "[\n";
-        for (std::size_t i = 0; i < arr.size(); ++i) {
-            append_indent(out, depth + 1);
-            pretty_format_json(arr[i], depth + 1, out);
-            if (i + 1U < arr.size()) {
-                out.push_back(',');
-            }
-            out.push_back('\n');
-        }
-        append_indent(out, depth);
-        out.push_back(']');
-        return;
-    }
-
-    out += bj::serialize(val);
-}
-
-std::string serialize_pretty_json(const bj::value& root) {
-    std::string out;
-    pretty_format_json(root, 0, out);
-    out.push_back('\n');
-    return out;
 }
 
 void append_degree_unit(std::string& out,
@@ -391,15 +290,6 @@ bool is_strict_7bit_ascii(std::string_view text) noexcept {
     return true;
 }
 
-std::string_view strip_utf8_bom(std::string_view text) noexcept {
-    constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
-    if (text.size() >= kUtf8Bom.size() &&
-        text.compare(0U, kUtf8Bom.size(), kUtf8Bom) == 0) {
-        text.remove_prefix(kUtf8Bom.size());
-    }
-    return text;
-}
-
 bool starts_with_dialogue_quote_or_paren(std::string_view body) noexcept {
     const std::string_view trimmed = trim_ascii_view(body);
     if (trimmed.empty()) {
@@ -523,17 +413,15 @@ std::vector<std::string> filter_ascii_translatable_control_tokens(
         if (is_angle && tok.size() >= 3U && tok[1U] == '/' &&
             !skipped_open_tags.empty()) {
             const std::string close_name = extract_angle_tag_name_lower(tok);
-            for (std::size_t k = skipped_open_tags.size(); k > 0U; --k) {
-                if (skipped_open_tags[k - 1U] == close_name) {
-                    skipped_open_tags.erase(
-                        skipped_open_tags.begin() +
-                        static_cast<std::ptrdiff_t>(k - 1U));
-                    goto next_token;
-                }
+            const auto rev_it = std::find(skipped_open_tags.rbegin(),
+                                          skipped_open_tags.rend(),
+                                          close_name);
+            if (rev_it != skipped_open_tags.rend()) {
+                skipped_open_tags.erase((rev_it + 1).base());
+                continue;
             }
         }
         filtered.push_back(tok);
-    next_token:;
     }
     return filtered;
 }
@@ -1496,9 +1384,9 @@ std::string build_local_interval_user_prompt(
         if (!line.speaker.empty() && line.speaker != kNarrationSpeaker) {
             out += "[" + line.speaker + "] ";
         }
-        out += "JP: " + escape_for_prompt(line.jp);
+        out += "JP: " + escape_prompt_newlines(line.jp);
         if (!line.en.empty()) {
-            out += " | EN: " + escape_for_prompt(line.en);
+            out += " | EN: " + escape_prompt_newlines(line.en);
         }
         out.push_back('\n');
     };
@@ -1526,7 +1414,7 @@ std::string build_local_interval_user_prompt(
             effective_speaker != kNarrationSpeaker) {
             out += "[" + std::string(effective_speaker) + "] ";
         }
-        out += escape_for_prompt(jp_body);
+        out += escape_prompt_newlines(jp_body);
         out.push_back('\n');
     }
     out += "</translate_lines>\n";
@@ -2254,7 +2142,7 @@ struct IntervalTranslator::Impl {
             const fs::path target_path =
                 output_dir / fs::path(utf8_to_wide(doc.filename));
             const Status write_st = store->write_text_atomic(
-                target_path, serialize_pretty_json(out_doc));
+                target_path, serialize_json_value(out_doc));
             if (!write_st.is_ok()) {
                 return Result<IntervalTranslationReport>::failure(write_st);
             }
@@ -2302,7 +2190,7 @@ struct IntervalTranslator::Impl {
         const fs::path out_index_path =
             output_dir / fs::path(utf8_to_wide(kIndexFilename));
         const Status idx_write_st = store->write_text_atomic(
-            out_index_path, serialize_pretty_json(index_doc));
+            out_index_path, serialize_json_value(index_doc));
         if (!idx_write_st.is_ok()) {
             return Result<IntervalTranslationReport>::failure(idx_write_st);
         }

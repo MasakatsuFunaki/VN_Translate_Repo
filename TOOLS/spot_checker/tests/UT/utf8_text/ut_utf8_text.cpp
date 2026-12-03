@@ -300,5 +300,42 @@ TEST(Utf8Text, EnforcesUtf8WordBoundariesAndSanitizesPunctuation) {
     EXPECT_FALSE(has_cjk_or_fullwidth_punctuation(sanitized));
 }
 
+TEST(Utf8Text, StripsSingleLeadingUtf8BomAndComparesAsciiCaseInsensitively) {
+    EXPECT_EQ(strip_utf8_bom(""), "");
+    EXPECT_EQ(strip_utf8_bom("\xEF\xBB"), "\xEF\xBB");
+    EXPECT_EQ(strip_utf8_bom("\xEF\xBB\xBF"), "");
+    EXPECT_EQ(strip_utf8_bom("\xEF\xBB\xBF{\"k\":1}"), "{\"k\":1}");
+    EXPECT_EQ(strip_utf8_bom("\xEF\xBB\xBF\xEF\xBB\xBFtext"), "\xEF\xBB\xBFtext");
+    EXPECT_EQ(strip_utf8_bom("おはよう"), "おはよう");
+
+    EXPECT_TRUE(equals_ascii_ci("", ""));
+    EXPECT_TRUE(equals_ascii_ci("Medium", "MEDIUM"));
+    EXPECT_FALSE(equals_ascii_ci("Medium", "Med"));
+    // Alpha-bracket ASCII boundaries ('@'=0x40, '['=0x5B vs '`'=0x60, '{'=0x7B)
+    // kill naive (b | 0x20) bit-masking mutants.
+    EXPECT_TRUE(equals_ascii_ci("@AZ[`az{", "@az[`AZ{"));
+    EXPECT_FALSE(equals_ascii_ci("@[", "`{"));
+    EXPECT_FALSE(starts_with_ascii_ci("`abc", "@abc"));
+    EXPECT_FALSE(ends_with_ascii_ci("xyz{", "xyz["));
+    // Embedded NUL bytes and 0x7F / 0x80 / 0xFF high-bit seams.
+    EXPECT_TRUE(equals_ascii_ci(std::string_view("a\0B", 3U),
+                                std::string_view("A\0b", 3U)));
+    EXPECT_FALSE(equals_ascii_ci(std::string_view("a\0B", 3U),
+                                 std::string_view("a\0x", 3U)));
+    EXPECT_TRUE(equals_ascii_ci("\x7F\x80\xFF", "\x7F\x80\xFF"));
+    EXPECT_FALSE(equals_ascii_ci("\x80", "\xA0"));
+    // Non-ASCII UTF-8 bytes >= 0x80 compare verbatim without corrupt folding.
+    EXPECT_TRUE(equals_ascii_ci("Café_01", "café_01"));
+    EXPECT_FALSE(equals_ascii_ci("Café", "CafÉ"));
+
+    EXPECT_TRUE(starts_with_ascii_ci("Translator Note: hi", "translator note:"));
+    EXPECT_TRUE(starts_with_ascii_ci("abc", ""));
+    EXPECT_FALSE(starts_with_ascii_ci("ab", "abc"));
+
+    EXPECT_TRUE(ends_with_ascii_ci("Misaki (H)", "(h)"));
+    EXPECT_TRUE(ends_with_ascii_ci("model.GGUF", ".gguf"));
+    EXPECT_FALSE(ends_with_ascii_ci(".ggu", ".gguf"));
+}
+
 }  // namespace
 }  // namespace spot_checker

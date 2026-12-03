@@ -221,27 +221,22 @@ void add_gemini_usage(gemini::Usage& dst, const gemini::Usage& src) noexcept {
     dst.cache_creation_input_tokens += src.cache_creation_input_tokens;
 }
 
-std::string replace_all_str(std::string s, const std::string& from, const std::string& to) {
-    if (from.empty()) return s;
+std::string flatten_single_prompt_line(std::string_view s) {
     std::string out;
     out.reserve(s.size());
-    std::size_t pos = 0;
-    for (;;) {
-        const std::size_t hit = s.find(from, pos);
-        if (hit == std::string::npos) {
-            out.append(s, pos, std::string::npos);
-            return out;
+    for (std::size_t i = 0u; i < s.size(); ++i) {
+        const char ch = s[i];
+        if (ch == '\r') {
+            if (i + 1u < s.size() && s[i + 1u] == '\n') {
+                ++i;
+            }
+            out.push_back(' ');
+        } else if (ch == '\n') {
+            out.push_back(' ');
+        } else {
+            out.push_back(ch);
         }
-        out.append(s, pos, hit - pos);
-        out += to;
-        pos = hit + from.size();
     }
-}
-
-std::string flatten_single_prompt_line(const std::string& s) {
-    std::string out = replace_all_str(s, "\r\n", " ");
-    out = replace_all_str(std::move(out), "\r", " ");
-    out = replace_all_str(std::move(out), "\n", " ");
     return out;
 }
 
@@ -424,7 +419,7 @@ void apply_line_result(Cache& cache, std::vector<std::string>& previous_context,
 std::string format_context_turn(std::string_view speaker,
                                 std::string_view raw_jp,
                                 std::string_view en) {
-    const std::string flat_jp = flatten_single_prompt_line(std::string(raw_jp));
+    const std::string flat_jp = flatten_single_prompt_line(raw_jp);
     std::string out;
     if (!speaker.empty() && speaker != "???") {
         out += "[";
@@ -481,30 +476,23 @@ std::string build_window_user_prompt(
         user_prompt += "</context_after>\n\n";
     }
 
+    const std::string count_str = std::to_string(target_count);
     if (has_readonly) {
         user_prompt +=
-            "Translate ONLY the " + std::to_string(target_count) +
-            " numbered lines (1.." + std::to_string(target_count) +
+            "Translate ONLY the " + count_str + " numbered lines (1.." + count_str +
             ") inside <lines_to_translate> to English. "
             "Lines prefixed with [READ-ONLY CONTEXT] are already translated in-place "
-            "for scene continuity -- do NOT translate or number them. "
-            "Use <previous_context> (if present) for scene continuity, and <context_after> "
-            "(if present) for lookahead context (preserving literal imagery when an upcoming "
-            "line pays off a metaphor, idiom, or wordplay), but do NOT translate them. "
-            "Never include [Speaker] tags in your output. "
-            "Output EXACTLY " + std::to_string(target_count) +
-            " numbered translations, one per line.";
+            "for scene continuity -- do NOT translate or number them. ";
     } else {
         user_prompt +=
-            "Translate the " + std::to_string(target_count) +
-            " lines inside <lines_to_translate> to English. "
-            "Use <previous_context> (if present) for scene continuity, and <context_after> "
-            "(if present) for lookahead context (preserving literal imagery when an upcoming "
-            "line pays off a metaphor, idiom, or wordplay), but do NOT translate them. "
-            "Never include [Speaker] tags in your output. "
-            "Output EXACTLY " + std::to_string(target_count) +
-            " numbered translations, one per line.";
+            "Translate the " + count_str + " lines inside <lines_to_translate> to English. ";
     }
+    user_prompt +=
+        "Use <previous_context> (if present) for scene continuity, and <context_after> "
+        "(if present) for lookahead context (preserving literal imagery when an upcoming "
+        "line pays off a metaphor, idiom, or wordplay), but do NOT translate them. "
+        "Never include [Speaker] tags in your output. "
+        "Output EXACTLY " + count_str + " numbered translations, one per line.";
     return user_prompt;
 }
 
@@ -805,7 +793,6 @@ public:
           cumulative_usage_(cumulative_usage),
           max_budget_eur_(max_budget_eur),
           stopped_by_budget_(stopped_by_budget),
-          has_raw_translation_(target_positions.size(), false),
           raw_translations_(target_positions.size()),
           preview_valid_en_(target_positions.size()),
           leaf_blocked_(target_positions.size(), false) {}
@@ -885,10 +872,7 @@ public:
         return summary;
     }
 
-    const std::vector<bool>& has_raw_translation() const noexcept {
-        return has_raw_translation_;
-    }
-    const std::vector<std::string>& raw_translations() const noexcept {
+    const std::vector<std::optional<std::string>>& raw_translations() const noexcept {
         return raw_translations_;
     }
     const std::vector<BlockedLeaf>& blocked_leaves() const noexcept {
@@ -909,8 +893,11 @@ private:
     }
 
     std::size_t count_resolved_raw() const noexcept {
-        return static_cast<std::size_t>(
-            std::count(has_raw_translation_.begin(), has_raw_translation_.end(), true));
+        return static_cast<std::size_t>(std::count_if(
+            raw_translations_.begin(), raw_translations_.end(),
+            [](const std::optional<std::string>& slot) noexcept {
+                return slot.has_value();
+            }));
     }
 
     std::vector<PromptWindowTurn> build_span_turns(std::size_t L,
@@ -1031,7 +1018,6 @@ private:
                 continue;
             }
             const std::size_t t = L + static_cast<std::size_t>(one_based - 1);
-            has_raw_translation_[t] = true;
             raw_translations_[t] = raw_en;
             ++committed;
 
@@ -1067,6 +1053,20 @@ private:
         recover_non_refused_span(mid, R);
     }
 
+    void commit_and_continue_non_refused(std::size_t L,
+                                         std::size_t R,
+                                         const std::map<int, std::string>& parsed) {
+        const std::size_t salvaged = commit_span_translations(L, R, parsed);
+        if (salvaged == R - L || budget_reached()) {
+            return;
+        }
+        if (salvaged > 0u) {
+            recover_non_refused_span(L + salvaged, R);
+            return;
+        }
+        split_non_refused_span(L, R);
+    }
+
     // Track A (`!content_blocked`): preserves `SYSTEM_PROMPT`, `sub_prev(L)`, `sub_after(R)`.
     void recover_non_refused_span(std::size_t L, std::size_t R) {
         if (L >= R || budget_reached()) {
@@ -1097,17 +1097,29 @@ private:
             return;
         }
 
-        const std::size_t salvaged = commit_span_translations(L, R, sub.res.translations);
-        if (salvaged == R - L || budget_reached()) {
-            return;
+        commit_and_continue_non_refused(L, R, sub.res.translations);
+    }
+
+    // Executes one single-leaf (`[L, L + 1)`) probe and returns true if leaf `L`
+    // reached a terminal state (translated, empty-candidate blocked, or budget hit).
+    bool finish_or_keep_probing_leaf(std::size_t L,
+                                     const std::vector<std::string>& prev_ctx,
+                                     const std::vector<std::string>& after_ctx,
+                                     BatchCallOptions leaf_opt) {
+        if (budget_reached()) {
+            return true;
         }
-        if (salvaged > 0u) {
-            recover_non_refused_span(L + salvaged, R);
-            return;
+        const SliceInvokeOutcome out = invoke_span(
+            L, L + 1u, prev_ctx, after_ctx, leaf_opt, /*include_readonly=*/false);
+        if (out.empty_candidate_err) {
+            mark_blocked_leaf(L, kBlockedReasonNoTextOutput);
+            return true;
         }
-        if (R - L > 1u) {
-            split_non_refused_span(L, R);
+        if (out.res.stop_reason != "refusal") {
+            commit_span_translations(L, L + 1u, out.res.translations);
+            return true;
         }
+        return false;
     }
 
     // Track B (`content_blocked == true` -- Bisect-First, Strip-Last):
@@ -1121,32 +1133,28 @@ private:
         if (L >= R || budget_reached()) {
             return;
         }
+        constexpr BatchCallOptions kContextualSubOpt{
+            /*is_top_level=*/false,
+            /*use_neutral_prompt=*/false,
+            /*retry_on_zero_thoughts=*/false,
+        };
+        constexpr BatchCallOptions kNeutralLeafOpt{
+            /*is_top_level=*/false,
+            /*use_neutral_prompt=*/true,
+            /*retry_on_zero_thoughts=*/false,
+        };
         if (R - L > 1u) {
             if (!already_tried_full_at_span) {
-                const BatchCallOptions full_opt{
-                    /*is_top_level=*/false,
-                    /*use_neutral_prompt=*/false,
-                    /*retry_on_zero_thoughts=*/false,
-                };
                 const std::vector<std::string> sub_prev = build_sub_prev(L);
                 const std::vector<std::string> sub_after = build_sub_after(R);
                 const SliceInvokeOutcome sub =
-                    invoke_span(L, R, sub_prev, sub_after, full_opt);
+                    invoke_span(L, R, sub_prev, sub_after, kContextualSubOpt);
                 if (sub.empty_candidate_err) {
                     split_non_refused_span(L, R);
                     return;
                 }
                 if (sub.res.stop_reason != "refusal") {
-                    const std::size_t salvaged =
-                        commit_span_translations(L, R, sub.res.translations);
-                    if (salvaged == R - L || budget_reached()) {
-                        return;
-                    }
-                    if (salvaged > 0u) {
-                        recover_non_refused_span(L + salvaged, R);
-                        return;
-                    }
-                    split_non_refused_span(L, R);
+                    commit_and_continue_non_refused(L, R, sub.res.translations);
                     return;
                 }
             }
@@ -1161,60 +1169,15 @@ private:
         const std::vector<std::string> sub_prev = build_sub_prev(L);
         const std::vector<std::string> sub_after = build_sub_after(R);
 
-        if (!already_tried_full_at_span) {
-            const BatchCallOptions full_leaf_opt{
-                /*is_top_level=*/false,
-                /*use_neutral_prompt=*/false,
-                /*retry_on_zero_thoughts=*/false,
-            };
-            const SliceInvokeOutcome full_leaf = invoke_span(
-                L, R, sub_prev, sub_after, full_leaf_opt, /*include_readonly=*/false);
-            if (full_leaf.empty_candidate_err) {
-                mark_blocked_leaf(L, kBlockedReasonNoTextOutput);
-                return;
-            }
-            if (full_leaf.res.stop_reason != "refusal") {
-                commit_span_translations(L, R, full_leaf.res.translations);
-                return;
-            }
-        }
-
-        const BatchCallOptions neutral_leaf_opt{
-            /*is_top_level=*/false,
-            /*use_neutral_prompt=*/true,
-            /*retry_on_zero_thoughts=*/false,
-        };
-
-        // Step 2.1: Narrowed context (`sub_prev` without `sub_after`) +
-        // `NEUTRAL_SYSTEM_PROMPT` (applies even on scene-final leaves where
-        // `sub_after` is already empty so `sub_prev` is tried under neutral prompt
-        // before dropping `sub_prev` completely).
-        if (!sub_prev.empty() && !budget_reached()) {
-            const SliceInvokeOutcome narrowed = invoke_span(
-                L, R, sub_prev, {}, neutral_leaf_opt, /*include_readonly=*/false);
-            if (narrowed.empty_candidate_err) {
-                mark_blocked_leaf(L, kBlockedReasonNoTextOutput);
-                return;
-            }
-            if (narrowed.res.stop_reason != "refusal") {
-                commit_span_translations(L, R, narrowed.res.translations);
-                return;
-            }
-        }
-
-        // Step 2.2: Last-resort `{}` leaf isolation + `NEUTRAL_SYSTEM_PROMPT`
-        // (which retains SFW `<name_reference>` + `<terminology>`).
-        if (budget_reached()) {
+        if (!already_tried_full_at_span &&
+            finish_or_keep_probing_leaf(L, sub_prev, sub_after, kContextualSubOpt)) {
             return;
         }
-        const SliceInvokeOutcome isolated = invoke_span(
-            L, R, {}, {}, neutral_leaf_opt, /*include_readonly=*/false);
-        if (isolated.empty_candidate_err) {
-            mark_blocked_leaf(L, kBlockedReasonNoTextOutput);
+        if (!sub_prev.empty() &&
+            finish_or_keep_probing_leaf(L, sub_prev, {}, kNeutralLeafOpt)) {
             return;
         }
-        if (isolated.res.stop_reason != "refusal") {
-            commit_span_translations(L, R, isolated.res.translations);
+        if (finish_or_keep_probing_leaf(L, {}, {}, kNeutralLeafOpt)) {
             return;
         }
 
@@ -1234,8 +1197,7 @@ private:
     bool& stopped_by_budget_;
 
     gemini::Usage batch_usage_;
-    std::vector<bool> has_raw_translation_;
-    std::vector<std::string> raw_translations_;
+    std::vector<std::optional<std::string>> raw_translations_;
     std::vector<std::string> preview_valid_en_;
     std::vector<bool> leaf_blocked_;
     std::vector<BlockedLeaf> blocked_leaves_;
@@ -1533,8 +1495,9 @@ int translate_all(const TranslateOptions& opt) {
     };
 
     auto format_with_speaker = [&](const bj::object& ln) -> std::string {
+        const bj::string& raw = ln.at("content").get_string();
         const std::string c =
-            flatten_single_prompt_line(std::string(ln.at("content").get_string()));
+            flatten_single_prompt_line(std::string_view(raw.data(), raw.size()));
         const std::string spk = speaker_of_line(ln);
         return spk.empty() ? c : ("[" + spk + "] " + c);
     };
@@ -1855,10 +1818,12 @@ int translate_all(const TranslateOptions& opt) {
                             format_context_turn(item.speaker, item.raw_jp, known_en));
                     }
                 } else {
-                    const auto& has_raw = session.has_raw_translation();
                     const auto& raw_vec = session.raw_translations();
-                    const std::size_t raw_count = static_cast<std::size_t>(
-                        std::count(has_raw.begin(), has_raw.end(), true));
+                    const std::size_t raw_count = static_cast<std::size_t>(std::count_if(
+                        raw_vec.begin(), raw_vec.end(),
+                        [](const std::optional<std::string>& slot) noexcept {
+                            return slot.has_value();
+                        }));
                     if (raw_count < target_positions.size()) {
                         log_info("    WARNING: got " + std::to_string(raw_count) +
                                  "/" + std::to_string(target_positions.size()) +
@@ -1867,12 +1832,12 @@ int translate_all(const TranslateOptions& opt) {
 
                     std::vector<std::string> validated_en(target_positions.size());
                     for (std::size_t t = 0u; t < target_positions.size(); ++t) {
-                        if (!has_raw[t]) {
+                        if (!raw_vec[t].has_value()) {
                             log_info("    Missing translation for line " +
                                      std::to_string(t + 1u) + " -- leaving it queued");
                             continue;
                         }
-                        const std::string& raw_en = raw_vec[t];
+                        const std::string& raw_en = *raw_vec[t];
                         if (raw_en.find('\0') != std::string::npos) {
                             log_info("    [WARN] Embedded NUL byte in line " +
                                      std::to_string(t + 1u) + " -- leaving it queued");

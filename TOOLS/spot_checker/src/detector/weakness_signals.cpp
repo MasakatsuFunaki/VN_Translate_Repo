@@ -33,7 +33,6 @@ constexpr std::size_t kMinWindowRepeatedTypes = 3;
 constexpr std::size_t kMinCharsForBigramEntropy = 20;
 constexpr std::size_t kMinKatakanaCallbackCodepoints = 3;
 constexpr std::size_t kMinKanjiCompoundCodepoints = 2;
-constexpr std::size_t kEstimatedBytesPerJpCp = 2;
 constexpr std::size_t kBlondeLookbackTurns = 5;
 constexpr std::size_t kBlondeCloseTurnDistance = 2;
 constexpr std::size_t kSlidingYuleWindowTurns = 5;
@@ -65,8 +64,6 @@ constexpr double kYulesKScaleFactor = 10000.0;
 constexpr unsigned int kBitsPerByte = 8U;
 constexpr std::size_t kUtf8CornerBracketBytes = 3;
 constexpr std::size_t kUtf8CornerPairBytes = 2 * kUtf8CornerBracketBytes;
-constexpr std::size_t kNyaDigraphCodepoints = 2;
-constexpr std::size_t kPrevTwoCpOffset = 2;
 
 constexpr double kOlsRssCrossTermFactor = 2.0;
 constexpr std::size_t kOlsLinearDofLoss = 2;
@@ -314,76 +311,75 @@ void push_unique(std::vector<std::string>& vec, std::string_view item) {
 void extract_jp_features(std::string_view jp_body,
                          std::vector<std::string>& out_kanji_compounds,
                          std::vector<std::string>& out_callback_tokens) {
-    struct DecodedCp {
-        char32_t cp;
-        std::size_t byte_start;
-        std::size_t byte_end;
-    };
-    std::vector<DecodedCp> cps;
-    cps.reserve(jp_body.size() / kEstimatedBytesPerJpCp + 1U);
     std::size_t idx = 0;
     while (idx < jp_body.size()) {
-        const std::size_t start = idx;
+        const std::size_t run_byte_start = idx;
         const char32_t cp = utf8_next(jp_body, idx);
-        cps.push_back(DecodedCp{cp, start, idx});
-    }
 
-    std::size_t i = 0;
-    while (i < cps.size()) {
-        if (is_kanji(cps[i].cp)) {
-            const std::size_t run_start = i;
-            while (i < cps.size() && is_kanji(cps[i].cp)) {
-                ++i;
+        if (is_kanji(cp)) {
+            std::size_t kanji_len = 1U;
+            std::size_t run_byte_end = idx;
+            while (idx < jp_body.size()) {
+                const std::size_t peek_idx = idx;
+                const char32_t next_cp = utf8_next(jp_body, idx);
+                if (!is_kanji(next_cp)) {
+                    idx = peek_idx;
+                    break;
+                }
+                ++kanji_len;
+                run_byte_end = idx;
             }
-            const std::size_t kanji_len = i - run_start;
             const std::string_view kanji_span = jp_body.substr(
-                cps[run_start].byte_start, cps[i - 1U].byte_end - cps[run_start].byte_start);
+                run_byte_start, run_byte_end - run_byte_start);
             if (kanji_len >= kMinKanjiCompoundCodepoints) {
                 push_unique(out_kanji_compounds, kanji_span);
             }
 
-            if (i < cps.size() && is_hiragana(cps[i].cp) &&
-                !is_jp_light_root(kanji_span)) {
-                const char32_t first_hira = cps[i].cp;
-                const char32_t second_hira =
-                    (i + 1U < cps.size() && is_hiragana(cps[i + 1U].cp))
-                        ? cps[i + 1U].cp
-                        : U'\0';
-                const bool okurigana_verb_like =
-                    !is_bare_case_or_topic_particle(first_hira) ||
-                    (first_hira == U'か' &&
-                     (second_hira == U'な' || second_hira == U'せ' ||
-                      second_hira == U'れ')) ||
-                    (first_hira == U'わ' &&
-                     (second_hira == U'な' || second_hira == U'れ' ||
-                      second_hira == U'せ')) ||
-                    (first_hira == U'さ' &&
-                     (second_hira == U'な' || second_hira == U'せ' ||
-                      second_hira == U'れ'));
-                if (okurigana_verb_like) {
-                    push_unique(out_callback_tokens, kanji_span);
+            if (idx < jp_body.size() && !is_jp_light_root(kanji_span)) {
+                std::size_t hira_idx = idx;
+                const char32_t first_hira = utf8_next(jp_body, hira_idx);
+                if (is_hiragana(first_hira)) {
+                    char32_t second_hira = U'\0';
+                    if (hira_idx < jp_body.size()) {
+                        const char32_t cand = utf8_next(jp_body, hira_idx);
+                        if (is_hiragana(cand)) {
+                            second_hira = cand;
+                        }
+                    }
+                    const bool okurigana_verb_like =
+                        !is_bare_case_or_topic_particle(first_hira) ||
+                        ((first_hira == U'か' || first_hira == U'わ' ||
+                          first_hira == U'さ') &&
+                         (second_hira == U'な' || second_hira == U'せ' ||
+                          second_hira == U'れ'));
+                    if (okurigana_verb_like) {
+                        push_unique(out_callback_tokens, kanji_span);
+                    }
                 }
             }
             continue;
         }
 
-        if (is_lexical_katakana(cps[i].cp)) {
-            const std::size_t run_start = i;
-            while (i < cps.size() &&
-                   (is_lexical_katakana(cps[i].cp) || cps[i].cp == U'ー' ||
-                    cps[i].cp == U'ｰ')) {
-                ++i;
+        if (is_lexical_katakana(cp)) {
+            std::size_t kata_len = 1U;
+            std::size_t run_byte_end = idx;
+            while (idx < jp_body.size()) {
+                const std::size_t peek_idx = idx;
+                const char32_t next_cp = utf8_next(jp_body, idx);
+                if (!is_lexical_katakana(next_cp) && next_cp != U'ー' &&
+                    next_cp != U'ｰ') {
+                    idx = peek_idx;
+                    break;
+                }
+                ++kata_len;
+                run_byte_end = idx;
             }
-            if (i - run_start >= kMinKatakanaCallbackCodepoints) {
-                const std::string_view kata_span = jp_body.substr(
-                    cps[run_start].byte_start,
-                    cps[i - 1U].byte_end - cps[run_start].byte_start);
-                push_unique(out_callback_tokens, kata_span);
+            if (kata_len >= kMinKatakanaCallbackCodepoints) {
+                push_unique(
+                    out_callback_tokens,
+                    jp_body.substr(run_byte_start, run_byte_end - run_byte_start));
             }
-            continue;
         }
-
-        ++i;
     }
 }
 
@@ -743,52 +739,47 @@ bool is_sentence_boundary_cp(char32_t cp) noexcept {
            cp == U'～';
 }
 
-bool has_cat_yakuwarigo_jp(std::string_view jp_body) {
-    std::vector<char32_t> cps;
-    cps.reserve(jp_body.size() / kEstimatedBytesPerJpCp + 1U);
+bool has_cat_yakuwarigo_jp(std::string_view jp_body) noexcept {
+    if (jp_body.find("にゃ") == std::string_view::npos) {
+        return false;
+    }
+    char32_t prev2 = U'\0';
+    char32_t prev1 = U'\0';
     std::size_t idx = 0;
     while (idx < jp_body.size()) {
-        cps.push_back(utf8_next(jp_body, idx));
-    }
-
-    for (std::size_t i = 0; i + 1U < cps.size(); ++i) {
-        if (cps[i] != U'に' || cps[i + 1U] != U'ゃ') {
-            continue;
+        const char32_t cp = utf8_next(jp_body, idx);
+        if (cp == U'に' && idx < jp_body.size()) {
+            std::size_t peek = idx;
+            if (utf8_next(jp_body, peek) == U'ゃ') {
+                char32_t next_cp =
+                    (peek < jp_body.size()) ? utf8_next(jp_body, peek) : U'\0';
+                if (next_cp == U'あ' || next_cp == U'ー' ||
+                    next_cp == U'ん' || next_cp == U'っ') {
+                    next_cp =
+                        (peek < jp_body.size()) ? utf8_next(jp_body, peek) : U'\0';
+                }
+                const bool mimetic_prev =
+                    prev1 == U'ぐ' || prev1 == U'ふ' || prev1 == U'む' ||
+                    prev1 == U'く' || prev1 == U'ぷ';
+                const bool contracted_particle =
+                    prev1 == U'俺' || prev1 == U'私' || prev1 == U'僕' ||
+                    prev1 == U'君' || prev1 == U'中' || prev1 == U'人' ||
+                    ((prev2 == U'こ' || prev2 == U'そ' || prev2 == U'ど') &&
+                     prev1 == U'こ');
+                const bool verb_negation =
+                    (is_kanji(prev2) &&
+                     (prev1 == U'か' || prev1 == U'わ' || prev1 == U'ら' ||
+                      prev1 == U'な' || prev1 == U'ま' || prev1 == U'た' ||
+                      prev1 == U'さ' || prev1 == U'ば' || prev1 == U'が')) ||
+                    prev1 == U'せ' || (prev2 == U'し' && prev1 == U'な');
+                if (is_sentence_boundary_cp(next_cp) && !mimetic_prev &&
+                    !contracted_particle && !verb_negation) {
+                    return true;
+                }
+            }
         }
-        std::size_t tail = i + kNyaDigraphCodepoints;
-        if (tail < cps.size() &&
-            (cps[tail] == U'あ' || cps[tail] == U'ー' ||
-             cps[tail] == U'ん' || cps[tail] == U'っ')) {
-            ++tail;
-        }
-        const char32_t next_cp = (tail < cps.size()) ? cps[tail] : U'\0';
-        if (!is_sentence_boundary_cp(next_cp)) {
-            continue;
-        }
-        const char32_t prev1 = (i >= 1U) ? cps[i - 1U] : U'\0';
-        const char32_t prev2 =
-            (i >= kPrevTwoCpOffset) ? cps[i - kPrevTwoCpOffset] : U'\0';
-        if (prev1 == U'ぐ' || prev1 == U'ふ' || prev1 == U'む' ||
-            prev1 == U'く' || prev1 == U'ぷ') {
-            continue;
-        }
-        if (prev1 == U'俺' || prev1 == U'私' || prev1 == U'僕' ||
-            prev1 == U'君' || prev1 == U'中' || prev1 == U'人' ||
-            (prev2 == U'こ' && prev1 == U'こ') ||
-            (prev2 == U'そ' && prev1 == U'こ') ||
-            (prev2 == U'ど' && prev1 == U'こ')) {
-            continue;
-        }
-        if (is_kanji(prev2) &&
-            (prev1 == U'か' || prev1 == U'わ' || prev1 == U'ら' ||
-             prev1 == U'な' || prev1 == U'ま' || prev1 == U'た' ||
-             prev1 == U'さ' || prev1 == U'ば' || prev1 == U'が')) {
-            continue;
-        }
-        if (prev1 == U'せ' || (prev2 == U'し' && prev1 == U'な')) {
-            continue;
-        }
-        return true;
+        prev2 = prev1;
+        prev1 = cp;
     }
     return false;
 }
@@ -972,163 +963,27 @@ bool has_jp_sexual_or_vulgar_prompt(std::string_view speaker,
     return false;
 }
 
-}  // namespace
-
-double compute_script_info_bits(std::string_view jp_body) noexcept {
-    double bits = 0.0;
-    std::size_t index = 0;
-    while (index < jp_body.size()) {
-        const char32_t cp = utf8_next(jp_body, index);
-        if (cp == U'\0' || is_whitespace_cp(cp)) {
-            continue;
-        }
-        if (is_kanji(cp)) {
-            bits += kKanjiInfoBits;
-            continue;
-        }
-        if (is_lexical_katakana(cp)) {
-            bits += kKatakanaInfoBits;
-            continue;
-        }
-        if (is_hiragana(cp)) {
-            bits += kHiraganaInfoBits;
-            continue;
-        }
-        if (is_ascii_alnum_cp(cp)) {
-            bits += kAsciiAlnumInfoBits;
-            continue;
-        }
-        bits += kOtherCharInfoBits;
-    }
-    return bits;
-}
-
-PreparedLine prepare_line(const ScriptEntry& entry) {
-    PreparedLine prep;
-    prep.jp_body =
-        strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
-    prep.en_body = strip_speaker_prefix_body(entry.current_en);
-    prep.lower_en_body = to_lower_ascii(prep.en_body);
-    prep.jp_info_bits = compute_script_info_bits(prep.jp_body);
-    prep.is_passthrough_or_silence =
-        is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
-        is_pure_silence_or_punctuation(prep.jp_body) ||
-        entry.current_en == entry.jp_text ||
-        (!prep.jp_body.empty() && prep.en_body == prep.jp_body);
-    prep.is_h_scene =
-        is_h_scene_entry(entry.speaker, prep.jp_body, prep.en_body);
-    if (!prep.is_passthrough_or_silence) {
-        extract_jp_features(
-            prep.jp_body, prep.kanji_compounds, prep.jp_callback_tokens);
-        prep.en_content_stems = extract_en_content_stems(prep.lower_en_body);
-    }
-    return prep;
-}
-
-OlsModel fit_length_regression(const std::vector<ScriptEntry>& entries,
-                               bool skip_h_scenes) {
-    const std::vector<bool> h_mask =
-        skip_h_scenes ? compute_h_scene_line_mask(entries)
-                      : std::vector<bool>{};
-
-    std::size_t n = 0;
-    double mean_x = 0.0;
-    double mean_y = 0.0;
-    double m2_x = 0.0;
-    double m2_y = 0.0;
-    double c_xy = 0.0;
-
-    for (std::size_t idx = 0; idx < entries.size(); ++idx) {
-        if (skip_h_scenes && idx < h_mask.size() && h_mask[idx]) {
-            continue;
-        }
-        const ScriptEntry& entry = entries[idx];
-        if (is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
-            entry.current_en == entry.jp_text) {
-            continue;
-        }
-        const std::string jp_body =
-            strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
-        const std::string en_body = strip_speaker_prefix_body(entry.current_en);
-        if (en_body == jp_body || trim_ascii_view(en_body).empty() ||
-            en_body.size() > kMaxOlsCleanEnBytes ||
-            is_pure_silence_or_punctuation(jp_body)) {
-            continue;
-        }
-        const double x = compute_script_info_bits(jp_body);
-        if (x < kMinOlsSampleJpBits) {
-            continue;
-        }
-        const auto y = static_cast<double>(en_body.size());
-
-        ++n;
-        const auto dn = static_cast<double>(n);
-        const double dx = x - mean_x;
-        mean_x += dx / dn;
-        const double dx2 = x - mean_x;
-        m2_x += dx * dx2;
-
-        const double dy = y - mean_y;
-        mean_y += dy / dn;
-        const double dy2 = y - mean_y;
-        m2_y += dy * dy2;
-
-        c_xy += dx * dy2;
-    }
-
-    OlsModel model;
-    model.sample_count = n;
-    if (n < kMinOlsSampleCount ||
-        (m2_x / static_cast<double>(n)) <= kMinOlsVarianceX) {
-        return model;
-    }
-
-    const double beta = std::clamp(c_xy / m2_x, kOlsBetaMin, kOlsBetaMax);
-    const double alpha = mean_y - beta * mean_x;
-    const double rss = std::max(
-        0.0, m2_y - kOlsRssCrossTermFactor * beta * c_xy + beta * beta * m2_x);
-    const double sigma = std::clamp(
-        std::sqrt(rss / static_cast<double>(n - kOlsLinearDofLoss)),
-        kOlsSigmaMin,
-        kOlsSigmaMax);
-
-    model.alpha = alpha;
-    model.beta = beta;
-    model.sigma = sigma;
-    model.valid = true;
-    return model;
-}
-
-LineWeaknessScore score_single_line(const ScriptEntry& entry,
-                                    const OlsModel& ols_model,
-                                    bool apply_h_skip,
-                                    bool fix_punctuation) {
+LineWeaknessScore score_prepared_single_line(
+    const ScriptEntry& entry,
+    std::string_view jp_body,
+    std::string_view en_body,
+    std::string_view lower_en,
+    double jp_bits,
+    const std::vector<std::string_view>& lower_words,
+    const OlsModel& ols_model,
+    bool fix_punctuation) {
     LineWeaknessScore score;
     score.global_index = entry.global_index;
 
-    const std::string jp_body =
-        strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
-    const std::string en_body = strip_speaker_prefix_body(entry.current_en);
-
-    if (apply_h_skip && is_h_scene_entry(entry.speaker, jp_body, en_body)) {
-        return score;
-    }
-    if (is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
-        is_pure_silence_or_punctuation(jp_body) ||
-        entry.current_en == entry.jp_text ||
-        (!jp_body.empty() && en_body == jp_body)) {
-        return score;
-    }
-
     double top_weight = 0.0;
-    auto record_dominant = [&](double weight, std::string_view name) {
+    auto record_dominant = [&top_weight, &score](double weight,
+                                                 std::string_view name) {
         if (weight > top_weight) {
             top_weight = weight;
             score.dominant_signal = std::string(name);
         }
     };
 
-    const double jp_bits = compute_script_info_bits(jp_body);
     const double safe_sigma = std::max(ols_model.sigma, kOlsSigmaMin);
     const double expected_en =
         std::max(kMinExpectedEnBytes, ols_model.alpha + ols_model.beta * jp_bits);
@@ -1157,10 +1012,6 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
             record_dominant(kDroppedClausePenaltyZ, "dropped_clause");
         }
     }
-
-    const std::string lower_en = to_lower_ascii(en_body);
-    const std::vector<std::string_view> lower_words =
-        tokenize_lower_words(lower_en);
 
     if (has_runaway_char_repeat(en_body)) {
         score.repetition_score += kRunawayCharRepeatPenalty;
@@ -1238,8 +1089,8 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
             en_env.outer_kind == OuterWrapKind::None;
         const bool invented_outer_quotes =
             jp_env.outer_kind == OuterWrapKind::None &&
-            jp_body.find("「") == std::string::npos &&
-            jp_body.find("『") == std::string::npos &&
+            jp_body.find("「") == std::string_view::npos &&
+            jp_body.find("『") == std::string_view::npos &&
             en_env.outer_kind == OuterWrapKind::AsciiDoubleQuote;
         const bool unbalanced_quotes =
             jp_env.outer_kind != OuterWrapKind::None &&
@@ -1259,32 +1110,228 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
     return score;
 }
 
+class WelfordOlsAccumulator {
+public:
+    void observe(double x, double y) noexcept {
+        ++n_;
+        const auto dn = static_cast<double>(n_);
+        const double dx = x - mean_x_;
+        mean_x_ += dx / dn;
+        m2_x_ += dx * (x - mean_x_);
+
+        const double dy = y - mean_y_;
+        mean_y_ += dy / dn;
+        const double dy2 = y - mean_y_;
+        m2_y_ += dy * dy2;
+        c_xy_ += dx * dy2;
+    }
+
+    OlsModel finish() const noexcept {
+        OlsModel model;
+        model.sample_count = n_;
+        if (n_ < kMinOlsSampleCount ||
+            (m2_x_ / static_cast<double>(n_)) <= kMinOlsVarianceX) {
+            return model;
+        }
+
+        const double beta =
+            std::clamp(c_xy_ / m2_x_, kOlsBetaMin, kOlsBetaMax);
+        const double alpha = mean_y_ - beta * mean_x_;
+        const double rss = std::max(
+            0.0,
+            m2_y_ - kOlsRssCrossTermFactor * beta * c_xy_ +
+                beta * beta * m2_x_);
+        const double sigma = std::clamp(
+            std::sqrt(rss / static_cast<double>(n_ - kOlsLinearDofLoss)),
+            kOlsSigmaMin,
+            kOlsSigmaMax);
+
+        model.alpha = alpha;
+        model.beta = beta;
+        model.sigma = sigma;
+        model.valid = true;
+        return model;
+    }
+
+private:
+    std::size_t n_ = 0;
+    double mean_x_ = 0.0;
+    double mean_y_ = 0.0;
+    double m2_x_ = 0.0;
+    double m2_y_ = 0.0;
+    double c_xy_ = 0.0;
+};
+
+}  // namespace
+
+double compute_script_info_bits(std::string_view jp_body) noexcept {
+    double bits = 0.0;
+    std::size_t index = 0;
+    while (index < jp_body.size()) {
+        const char32_t cp = utf8_next(jp_body, index);
+        if (cp == U'\0' || is_whitespace_cp(cp)) {
+            continue;
+        }
+        if (is_kanji(cp)) {
+            bits += kKanjiInfoBits;
+            continue;
+        }
+        if (is_lexical_katakana(cp)) {
+            bits += kKatakanaInfoBits;
+            continue;
+        }
+        if (is_hiragana(cp)) {
+            bits += kHiraganaInfoBits;
+            continue;
+        }
+        if (is_ascii_alnum_cp(cp)) {
+            bits += kAsciiAlnumInfoBits;
+            continue;
+        }
+        bits += kOtherCharInfoBits;
+    }
+    return bits;
+}
+
+PreparedLine prepare_line(const ScriptEntry& entry) {
+    PreparedLine prep;
+    prep.jp_body =
+        strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
+    prep.en_body = strip_speaker_prefix_body(entry.current_en);
+    prep.lower_en_body = to_lower_ascii(prep.en_body);
+    prep.jp_info_bits = compute_script_info_bits(prep.jp_body);
+    prep.is_passthrough_or_silence =
+        is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
+        is_pure_silence_or_punctuation(prep.jp_body) ||
+        entry.current_en == entry.jp_text ||
+        (!prep.jp_body.empty() && prep.en_body == prep.jp_body);
+    prep.is_h_scene =
+        is_h_scene_entry(entry.speaker, prep.jp_body, prep.en_body);
+    if (!prep.is_passthrough_or_silence) {
+        extract_jp_features(
+            prep.jp_body, prep.kanji_compounds, prep.jp_callback_tokens);
+        prep.en_content_stems = extract_en_content_stems(prep.lower_en_body);
+    }
+    return prep;
+}
+
+OlsModel fit_length_regression(const std::vector<ScriptEntry>& entries,
+                               bool skip_h_scenes,
+                               const std::vector<bool>* precomputed_h_mask) {
+    std::vector<bool> owned_h_mask;
+    const std::vector<bool>* h_mask = skip_h_scenes ? precomputed_h_mask : nullptr;
+    if (skip_h_scenes && h_mask == nullptr) {
+        owned_h_mask = compute_h_scene_line_mask(entries);
+        h_mask = &owned_h_mask;
+    }
+
+    WelfordOlsAccumulator welford;
+    for (std::size_t idx = 0; idx < entries.size(); ++idx) {
+        if (skip_h_scenes && h_mask != nullptr && idx < h_mask->size() &&
+            (*h_mask)[idx]) {
+            continue;
+        }
+        const ScriptEntry& entry = entries[idx];
+        if (is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
+            entry.current_en == entry.jp_text) {
+            continue;
+        }
+        const std::string jp_body =
+            strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
+        const std::string en_body = strip_speaker_prefix_body(entry.current_en);
+        if (en_body == jp_body || trim_ascii_view(en_body).empty() ||
+            en_body.size() > kMaxOlsCleanEnBytes ||
+            is_pure_silence_or_punctuation(jp_body)) {
+            continue;
+        }
+        const double x = compute_script_info_bits(jp_body);
+        if (x < kMinOlsSampleJpBits) {
+            continue;
+        }
+        welford.observe(x, static_cast<double>(en_body.size()));
+    }
+
+    return welford.finish();
+}
+
+LineWeaknessScore score_single_line(const ScriptEntry& entry,
+                                    const OlsModel& ols_model,
+                                    bool apply_h_skip,
+                                    bool fix_punctuation) {
+    const std::string jp_body =
+        strip_inline_control_wrappers(strip_speaker_prefix_body(entry.jp_text));
+    const std::string en_body = strip_speaker_prefix_body(entry.current_en);
+
+    if ((apply_h_skip && is_h_scene_entry(entry.speaker, jp_body, en_body)) ||
+        is_engine_asset_or_command_token(entry.jp_text, entry.current_en) ||
+        is_pure_silence_or_punctuation(jp_body) ||
+        entry.current_en == entry.jp_text ||
+        (!jp_body.empty() && en_body == jp_body)) {
+        LineWeaknessScore clean_score;
+        clean_score.global_index = entry.global_index;
+        return clean_score;
+    }
+
+    const std::string lower_en = to_lower_ascii(en_body);
+    const std::vector<std::string_view> lower_words =
+        tokenize_lower_words(lower_en);
+    return score_prepared_single_line(entry,
+                                      jp_body,
+                                      en_body,
+                                      lower_en,
+                                      compute_script_info_bits(jp_body),
+                                      lower_words,
+                                      ols_model,
+                                      fix_punctuation);
+}
+
 std::vector<LineWeaknessScore> score_corpus_lines(
     const std::vector<ScriptEntry>& entries,
     const OlsModel& ols_model,
-    const HotspotConfig& cfg) {
+    const HotspotConfig& cfg,
+    const std::vector<bool>* precomputed_h_mask) {
     std::vector<LineWeaknessScore> scores;
     scores.reserve(entries.size());
     std::vector<PreparedLine> preps;
     preps.reserve(entries.size());
 
-    const std::vector<bool> h_mask =
-        cfg.skip_h_scenes ? compute_h_scene_line_mask(entries)
-                          : std::vector<bool>(entries.size(), false);
+    std::vector<bool> owned_h_mask;
+    const std::vector<bool>* h_mask =
+        cfg.skip_h_scenes ? precomputed_h_mask : nullptr;
+    if (cfg.skip_h_scenes && h_mask == nullptr) {
+        owned_h_mask = compute_h_scene_line_mask(entries);
+        h_mask = &owned_h_mask;
+    }
 
     for (std::size_t i = 0; i < entries.size(); ++i) {
         PreparedLine prep = prepare_line(entries[i]);
-        prep.is_h_scene = h_mask[i];
+        prep.is_h_scene =
+            cfg.skip_h_scenes && h_mask != nullptr && i < h_mask->size() &&
+            (*h_mask)[i];
         preps.push_back(std::move(prep));
+    }
 
-        if (cfg.skip_h_scenes && h_mask[i]) {
+    // `preps` is now finalized at stable addresses, so `string_view` slices
+    // into `preps[i].lower_en_body` (including SSO buffers) never invalidate.
+    std::vector<std::vector<std::string_view>> line_words(entries.size());
+    for (std::size_t i = 0; i < entries.size(); ++i) {
+        const PreparedLine& prep = preps[i];
+        if ((cfg.skip_h_scenes && prep.is_h_scene) ||
+            prep.is_passthrough_or_silence) {
             LineWeaknessScore clean_score;
             clean_score.global_index = entries[i].global_index;
             scores.push_back(std::move(clean_score));
-        } else {
-            scores.push_back(score_single_line(
-                entries[i], ols_model, false, cfg.fix_punctuation));
+            continue;
         }
+        line_words[i] = tokenize_lower_words(prep.lower_en_body);
+        scores.push_back(score_prepared_single_line(entries[i],
+                                                    prep.jp_body,
+                                                    prep.en_body,
+                                                    prep.lower_en_body,
+                                                    prep.jp_info_bits,
+                                                    line_words[i],
+                                                    ols_model,
+                                                    cfg.fix_punctuation));
     }
 
     struct SpeakerEwma {
@@ -1412,9 +1459,8 @@ std::vector<LineWeaknessScore> score_corpus_lines(
                     continue;
                 }
                 ++active_lines;
-                const std::vector<std::string_view> lw =
-                    tokenize_lower_words(preps[j].lower_en_body);
-                win_words.insert(win_words.end(), lw.begin(), lw.end());
+                win_words.insert(
+                    win_words.end(), line_words[j].begin(), line_words[j].end());
             }
             if (active_lines >= kMinSlidingYuleActiveLines) {
                 const ContentWordStats win_yule =

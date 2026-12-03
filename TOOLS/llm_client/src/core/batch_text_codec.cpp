@@ -10,6 +10,7 @@
 #include "core/ascii_text.h"
 #include "core/utf8_dfa.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -30,16 +31,8 @@ constexpr char32_t kFullwidthRightParen = U'\uFF09';
 constexpr char32_t kFullwidthFullStop = U'\uFF0E';
 constexpr char32_t kFullwidthColon = U'\uFF1A';
 
-[[nodiscard]] constexpr bool is_ascii_alpha(char ch) noexcept {
-    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z');
-}
-
-[[nodiscard]] constexpr bool is_ascii_digit(char ch) noexcept {
-    return ch >= '0' && ch <= '9';
-}
-
 [[nodiscard]] constexpr bool is_valid_fence_info_char(char ch) noexcept {
-    return is_ascii_alpha(ch) || is_ascii_digit(ch) || ch == '_' || ch == '-' ||
+    return detail::is_ascii_alnum(ch) || ch == '_' || ch == '-' ||
            ch == ' ' || ch == '\t' || ch == '\r';
 }
 
@@ -50,14 +43,11 @@ constexpr char32_t kFullwidthColon = U'\uFF1A';
             text.remove_prefix(1U);
             continue;
         }
-        if (text.size() >= kNbspUtf8.size() &&
-            text.substr(0U, kNbspUtf8.size()) == kNbspUtf8) {
+        if (text.starts_with(kNbspUtf8)) {
             text.remove_prefix(kNbspUtf8.size());
             continue;
         }
-        if (text.size() >= kIdeographicSpaceUtf8.size() &&
-            text.substr(0U, kIdeographicSpaceUtf8.size()) ==
-                kIdeographicSpaceUtf8) {
+        if (text.starts_with(kIdeographicSpaceUtf8)) {
             text.remove_prefix(kIdeographicSpaceUtf8.size());
             continue;
         }
@@ -69,14 +59,11 @@ constexpr char32_t kFullwidthColon = U'\uFF1A';
             text.remove_suffix(1U);
             continue;
         }
-        if (text.size() >= kNbspUtf8.size() &&
-            text.substr(text.size() - kNbspUtf8.size()) == kNbspUtf8) {
+        if (text.ends_with(kNbspUtf8)) {
             text.remove_suffix(kNbspUtf8.size());
             continue;
         }
-        if (text.size() >= kIdeographicSpaceUtf8.size() &&
-            text.substr(text.size() - kIdeographicSpaceUtf8.size()) ==
-                kIdeographicSpaceUtf8) {
+        if (text.ends_with(kIdeographicSpaceUtf8)) {
             text.remove_suffix(kIdeographicSpaceUtf8.size());
             continue;
         }
@@ -398,18 +385,17 @@ bool append_folded_common_typography(char32_t cp, std::string& out) {
 
 std::string_view unwrap_markdown_code_fence(std::string_view text) noexcept {
     const std::string_view trimmed = trim_ascii_and_unicode_spaces(text);
-    if (trimmed.size() < kMarkdownCodeFence.size() ||
-        trimmed.substr(0U, kMarkdownCodeFence.size()) != kMarkdownCodeFence) {
+    if (!trimmed.starts_with(kMarkdownCodeFence)) {
         return text;
     }
 
     const std::size_t first_nl = trimmed.find('\n');
     const std::size_t header_end =
         (first_nl == std::string_view::npos) ? trimmed.size() : first_nl;
-    for (std::size_t i = kMarkdownCodeFence.size(); i < header_end; ++i) {
-        if (!is_valid_fence_info_char(trimmed[i])) {
-            return text;
-        }
+    const std::string_view info_string = trimmed.substr(
+        kMarkdownCodeFence.size(), header_end - kMarkdownCodeFence.size());
+    if (!std::ranges::all_of(info_string, is_valid_fence_info_char)) {
+        return text;
     }
 
     if (first_nl == std::string_view::npos) {
@@ -417,9 +403,7 @@ std::string_view unwrap_markdown_code_fence(std::string_view text) noexcept {
     }
 
     std::string_view body = trimmed.substr(first_nl + 1U);
-    if (body.size() >= kMarkdownCodeFence.size() &&
-        body.substr(body.size() - kMarkdownCodeFence.size()) ==
-            kMarkdownCodeFence) {
+    if (body.ends_with(kMarkdownCodeFence)) {
         body.remove_suffix(kMarkdownCodeFence.size());
     }
     return body;

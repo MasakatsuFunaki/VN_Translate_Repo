@@ -161,6 +161,41 @@ struct PremulPixel {
     float a = 0.0F;
 };
 
+bool AverageCardinalNeighbors(const std::vector<PremulPixel>& grid,
+                              int gw, int gh, int idx,
+                              PremulPixel& avg_out) noexcept {
+    const int lx = idx % gw;
+    const int ly = idx / gw;
+    PremulPixel acc{};
+    int count = 0;
+    for (const auto& [dx, dy] : kCardinalNeighbors) {
+        const int nx = lx + dx;
+        const int ny = ly + dy;
+        if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) {
+            continue;
+        }
+        const PremulPixel& nb =
+            grid[static_cast<std::size_t>(ny) * static_cast<std::size_t>(gw) +
+                 static_cast<std::size_t>(nx)];
+        acc.b += nb.b;
+        acc.g += nb.g;
+        acc.r += nb.r;
+        acc.a += nb.a;
+        ++count;
+    }
+    if (count == 0) {
+        return false;
+    }
+    const float inv_c = kUnitF / static_cast<float>(count);
+    avg_out = PremulPixel{
+        acc.b * inv_c,
+        acc.g * inv_c,
+        acc.r * inv_c,
+        acc.a * inv_c,
+    };
+    return true;
+}
+
 void InpaintWorkRegion(BgraImage& image, const RectI& work_rect,
                        std::vector<std::uint8_t> unknown) {
     const int gw = work_rect.w;
@@ -252,68 +287,30 @@ void InpaintWorkRegion(BgraImage& image, const RectI& work_rect,
 
     for (int iter = 0; iter < kSorIterations; ++iter) {
         for (const int idx : all_unknown) {
-            const int lx = idx % gw;
-            const int ly = idx / gw;
-            PremulPixel acc{};
-            int count = 0;
-            for (const auto& [dx, dy] : kCardinalNeighbors) {
-                const int nx = lx + dx;
-                const int ny = ly + dy;
-                if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) {
-                    continue;
-                }
-                const PremulPixel& nb =
-                    grid[static_cast<std::size_t>(ny) * static_cast<std::size_t>(gw) +
-                         static_cast<std::size_t>(nx)];
-                acc.b += nb.b;
-                acc.g += nb.g;
-                acc.r += nb.r;
-                acc.a += nb.a;
-                ++count;
-            }
-            if (count == 0) {
+            PremulPixel avg{};
+            if (!AverageCardinalNeighbors(grid, gw, gh, idx, avg)) {
                 continue;
             }
-            const float inv_c = kUnitF / static_cast<float>(count);
             PremulPixel& cur = grid[static_cast<std::size_t>(idx)];
-            cur.b += kSorOmega * (acc.b * inv_c - cur.b);
-            cur.g += kSorOmega * (acc.g * inv_c - cur.g);
-            cur.r += kSorOmega * (acc.r * inv_c - cur.r);
-            cur.a += kSorOmega * (acc.a * inv_c - cur.a);
+            cur.b += kSorOmega * (avg.b - cur.b);
+            cur.g += kSorOmega * (avg.g - cur.g);
+            cur.r += kSorOmega * (avg.r - cur.r);
+            cur.a += kSorOmega * (avg.a - cur.a);
         }
     }
 
     std::vector<PremulPixel> scratch = grid;
     for (int iter = 0; iter < kJacobiPolishIterations; ++iter) {
         for (const int idx : all_unknown) {
-            const int lx = idx % gw;
-            const int ly = idx / gw;
-            PremulPixel acc{};
-            int count = 0;
-            for (const auto& [dx, dy] : kCardinalNeighbors) {
-                const int nx = lx + dx;
-                const int ny = ly + dy;
-                if (nx < 0 || ny < 0 || nx >= gw || ny >= gh) {
-                    continue;
-                }
-                const PremulPixel& nb =
-                    grid[static_cast<std::size_t>(ny) * static_cast<std::size_t>(gw) +
-                         static_cast<std::size_t>(nx)];
-                acc.b += nb.b;
-                acc.g += nb.g;
-                acc.r += nb.r;
-                acc.a += nb.a;
-                ++count;
-            }
-            if (count == 0) {
+            PremulPixel avg{};
+            if (!AverageCardinalNeighbors(grid, gw, gh, idx, avg)) {
                 continue;
             }
-            const float inv_c = kUnitF / static_cast<float>(count);
-            const float a = std::clamp(acc.a * inv_c, 0.0F, kUnitF);
+            const float a = std::clamp(avg.a, 0.0F, kUnitF);
             scratch[static_cast<std::size_t>(idx)] = PremulPixel{
-                std::clamp(acc.b * inv_c, 0.0F, a),
-                std::clamp(acc.g * inv_c, 0.0F, a),
-                std::clamp(acc.r * inv_c, 0.0F, a),
+                std::clamp(avg.b, 0.0F, a),
+                std::clamp(avg.g, 0.0F, a),
+                std::clamp(avg.r, 0.0F, a),
                 a,
             };
         }
@@ -361,7 +358,7 @@ private:
 
 class ScopedDib32 {
 public:
-    ScopedDib32(int width, int height) : width_(width), height_(height) {
+    ScopedDib32(int width, int height) {
         dc_ = CreateCompatibleDC(nullptr);
         if (dc_ == nullptr) {
             throw std::runtime_error("CreateCompatibleDC failed");
@@ -394,8 +391,6 @@ public:
     const std::uint8_t* bits() const noexcept { return static_cast<const std::uint8_t*>(bits_); }
 
 private:
-    int width_ = 0;
-    int height_ = 0;
     HDC dc_ = nullptr;
     HBITMAP bitmap_ = nullptr;
     HGDIOBJ previous_ = nullptr;
@@ -1418,7 +1413,6 @@ TextLayoutMetrics LayoutAndOptionallyPaint(BgraImage* target_image, int canvas_w
     LayoutCandidate chosen{};
     int cached_em = -1;
     std::unique_ptr<FontMeasurer3x> measurer;
-
     for (std::size_t i = 0; i < schedule.size(); ++i) {
         const auto [sc, sq] = schedule[i];
         const int em_3x =
@@ -1622,10 +1616,10 @@ void SpriteCanvas::WipeRectRowMedian(const RectI& rect, int sample_margin_px) {
     ch_r.reserve(max_samples);
     ch_a.reserve(max_samples);
 
-    const int left_x0 = std::max(0, r.x - sample_margin_px);
-    const int left_x1 = r.x;
-    const int right_x0 = r.x + r.w;
-    const int right_x1 = std::min(impl_->image.width(), r.x + r.w + sample_margin_px);
+    const std::array<std::pair<int, int>, 2> spans = {{
+        {std::max(0, r.x - sample_margin_px), r.x},
+        {r.x + r.w, std::min(impl_->image.width(), r.x + r.w + sample_margin_px)},
+    }};
 
     for (int y = r.y; y < r.y + r.h; ++y) {
         ch_b.clear();
@@ -1633,19 +1627,14 @@ void SpriteCanvas::WipeRectRowMedian(const RectI& rect, int sample_margin_px) {
         ch_r.clear();
         ch_a.clear();
 
-        for (int x = left_x0; x < left_x1; ++x) {
-            const BgraColor p = impl_->image.PixelAt(x, y);
-            ch_b.push_back(p.b);
-            ch_g.push_back(p.g);
-            ch_r.push_back(p.r);
-            ch_a.push_back(p.a);
-        }
-        for (int x = right_x0; x < right_x1; ++x) {
-            const BgraColor p = impl_->image.PixelAt(x, y);
-            ch_b.push_back(p.b);
-            ch_g.push_back(p.g);
-            ch_r.push_back(p.r);
-            ch_a.push_back(p.a);
+        for (const auto [x0, x1] : spans) {
+            for (int x = x0; x < x1; ++x) {
+                const BgraColor p = impl_->image.PixelAt(x, y);
+                ch_b.push_back(p.b);
+                ch_g.push_back(p.g);
+                ch_r.push_back(p.r);
+                ch_a.push_back(p.a);
+            }
         }
         if (ch_b.empty()) {
             continue;
@@ -1714,20 +1703,10 @@ void SpriteCanvas::InpaintRectLaplaceSor(const RectI& rect) {
     if (clamped.empty()) {
         return;
     }
-    const RectI work = ClampRect(
-        RectI{clamped.x - kBorderRingPadding, clamped.y - kBorderRingPadding,
-              clamped.w + kBorderRingSpanAddend, clamped.h + kBorderRingSpanAddend},
-        impl_->image.width(), impl_->image.height());
-
-    std::vector<std::uint8_t> unknown(
-        static_cast<std::size_t>(work.w) * static_cast<std::size_t>(work.h), 0u);
-    for (int y = clamped.y; y < clamped.y + clamped.h; ++y) {
-        for (int x = clamped.x; x < clamped.x + clamped.w; ++x) {
-            unknown[static_cast<std::size_t>(y - work.y) * static_cast<std::size_t>(work.w) +
-                    static_cast<std::size_t>(x - work.x)] = 1u;
-        }
-    }
-    InpaintWorkRegion(impl_->image, work, std::move(unknown));
+    InpaintMaskedLaplaceSor(
+        clamped,
+        std::vector<std::uint8_t>(
+            static_cast<std::size_t>(clamped.w) * static_cast<std::size_t>(clamped.h), 1u));
 }
 
 void SpriteCanvas::BlitCleanRegion(const BgraImage& donor, const RectI& src_rect, int dst_x,

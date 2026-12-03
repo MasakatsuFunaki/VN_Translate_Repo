@@ -211,10 +211,9 @@ Result<std::string> select_ollama_model(
         }
     }
 
-    const std::string requested_lower = to_lower_ascii(trimmed);
     std::vector<std::string> ci_matches;
     for (const std::string& candidate : installed_models) {
-        if (to_lower_ascii(candidate) == requested_lower) {
+        if (equals_ascii_ci(candidate, trimmed)) {
             ci_matches.push_back(candidate);
         }
     }

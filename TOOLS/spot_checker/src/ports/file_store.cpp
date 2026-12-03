@@ -177,4 +177,66 @@ Status DiskFileStore::remove_file(const std::filesystem::path& path) {
     return Status::ok();
 }
 
+void TransactionalFilePlan::reserve(std::size_t count) {
+    entries_.reserve(count);
+}
+
+Status TransactionalFilePlan::stage(const IFileStore& store,
+                                    std::filesystem::path path,
+                                    std::string content) {
+    std::optional<std::string> pre_image;
+    if (store.exists(path)) {
+        Result<std::string> existing = store.read_text(path);
+        if (!existing.is_ok()) {
+            return existing.status();
+        }
+        pre_image = std::move(existing.value());
+    }
+    stage_with_pre_image(std::move(path), std::move(pre_image),
+                         std::move(content));
+    return Status::ok();
+}
+
+void TransactionalFilePlan::stage_with_pre_image(
+    std::filesystem::path path,
+    std::optional<std::string> pre_image,
+    std::string content) {
+    entries_.push_back(StagedWrite{
+        std::move(path),
+        std::move(pre_image),
+        std::move(content),
+    });
+}
+
+Status TransactionalFilePlan::commit(IFileStore& store) {
+    committed_count_ = 0;
+    for (std::size_t i = 0; i < entries_.size(); ++i) {
+        const Status st =
+            store.write_text_atomic(entries_[i].path, entries_[i].content);
+        if (!st.is_ok()) {
+            rollback_prefix(store, i);
+            return st;
+        }
+        committed_count_ = i + 1U;
+    }
+    return Status::ok();
+}
+
+void TransactionalFilePlan::rollback(IFileStore& store) {
+    rollback_prefix(store, committed_count_);
+}
+
+void TransactionalFilePlan::rollback_prefix(IFileStore& store,
+                                            std::size_t count) {
+    for (std::size_t idx = count; idx > 0U; --idx) {
+        const StagedWrite& item = entries_[idx - 1U];
+        if (item.pre_image.has_value()) {
+            (void)store.write_text_atomic(item.path, *item.pre_image);
+        } else {
+            (void)store.remove_file(item.path);
+        }
+    }
+    committed_count_ = 0;
+}
+
 }  // namespace spot_checker

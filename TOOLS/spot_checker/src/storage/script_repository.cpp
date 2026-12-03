@@ -9,6 +9,8 @@
 
 #include "common/utf8_text.h"
 #include "domain/vn_line_syntax.h"
+#include "ports/file_store.h"
+#include "storage/json_format_style.h"
 
 #include <boost/json.hpp>
 
@@ -27,7 +29,6 @@ namespace {
 namespace bj = boost::json;
 namespace fs = std::filesystem;
 
-constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
 constexpr std::string_view kScriptOutputDir = "script_output";
 constexpr std::string_view kExtractedJsonFile = "extracted_text.json";
 constexpr std::string_view kTranslatedJsonFile = "translated_text.json";
@@ -54,14 +55,6 @@ constexpr std::size_t kUtf8CornerBracketBytes = 3;
 constexpr std::string_view kSoftWrapEscape = "\\n";
 constexpr std::string_view kPageContinueEscape = "\\@";
 constexpr std::string_view kNarrationSpeaker = "NARRATION";
-
-std::string_view strip_utf8_bom(std::string_view text) noexcept {
-    if (text.size() >= kUtf8Bom.size() &&
-        text.substr(0, kUtf8Bom.size()) == kUtf8Bom) {
-        text.remove_prefix(kUtf8Bom.size());
-    }
-    return text;
-}
 
 std::string path_to_utf8(const fs::path& path) {
     return wide_to_utf8(path.wstring());
@@ -470,86 +463,6 @@ bool closes_japanese_dialogue(std::string_view jp_text) noexcept {
            jp_text.find("）") != std::string_view::npos;
 }
 
-void pretty_json_impl(const bj::value& val,
-                      std::string& out,
-                      int indent_spaces,
-                      int depth,
-                      std::string_view nl) {
-    const std::string pad(
-        static_cast<std::size_t>(indent_spaces * depth), ' ');
-    const std::string child_pad(
-        static_cast<std::size_t>(indent_spaces * (depth + 1)), ' ');
-
-    switch (val.kind()) {
-    case bj::kind::object: {
-        const auto& obj = val.get_object();
-        if (obj.empty()) {
-            out += "{}";
-            return;
-        }
-        out += '{';
-        out.append(nl.data(), nl.size());
-        bool first = true;
-        for (const auto& kv : obj) {
-            if (!first) {
-                out += ',';
-                out.append(nl.data(), nl.size());
-            }
-            first = false;
-            out += child_pad;
-            out += bj::serialize(bj::value(kv.key()));
-            out += ": ";
-            pretty_json_impl(kv.value(), out, indent_spaces, depth + 1, nl);
-        }
-        out.append(nl.data(), nl.size());
-        out += pad;
-        out += '}';
-        return;
-    }
-    case bj::kind::array: {
-        const auto& arr = val.get_array();
-        if (arr.empty()) {
-            out += "[]";
-            return;
-        }
-        out += '[';
-        out.append(nl.data(), nl.size());
-        bool first = true;
-        for (const auto& elem : arr) {
-            if (!first) {
-                out += ',';
-                out.append(nl.data(), nl.size());
-            }
-            first = false;
-            out += child_pad;
-            pretty_json_impl(elem, out, indent_spaces, depth + 1, nl);
-        }
-        out.append(nl.data(), nl.size());
-        out += pad;
-        out += ']';
-        return;
-    }
-    default:
-        out += bj::serialize(val);
-        return;
-    }
-}
-
-std::string serialize_json_with_style(const bj::value& val,
-                                      const JsonFormatStyle& style) {
-    const std::string_view nl = style.use_crlf ? "\r\n" : "\n";
-    std::string out;
-    if (style.indent_spaces <= 0) {
-        out = bj::serialize(val);
-    } else {
-        pretty_json_impl(val, out, style.indent_spaces, 0, nl);
-    }
-    if (style.trailing_newline) {
-        out.append(nl.data(), nl.size());
-    }
-    return out;
-}
-
 bool update_entry_translation_fields(bj::object& entry_obj,
                                      const std::string& improved_en) {
     bool modified = false;
@@ -575,21 +488,6 @@ bool is_cache_json_filename(std::string_view filename) noexcept {
     return filename.size() > (kCachePrefix.size() + kJsonSuffix.size()) &&
            filename.substr(0, kCachePrefix.size()) == kCachePrefix &&
            filename.substr(filename.size() - kJsonSuffix.size()) == kJsonSuffix;
-}
-
-struct PendingFileCommit {
-    fs::path path;
-    std::string pre_image;
-    std::string updated_content;
-};
-
-void rollback_commits(IFileStore& store,
-                      const std::vector<PendingFileCommit>& commits,
-                      std::size_t count) {
-    for (std::size_t idx = count; idx > 0; --idx) {
-        const auto& item = commits[idx - 1];
-        (void)store.write_text_atomic(item.path, item.pre_image);
-    }
 }
 
 constexpr std::string_view kStandaloneJpPronouns[] = {
@@ -1099,7 +997,7 @@ Result<std::string> ScriptRepository::apply_improvements_memory(
     if (upd_res.value() == 0U) {
         return Result<std::string>::success(std::string(translated_json_utf8));
     }
-    return Result<std::string>::success(serialize_json_with_style(root, style));
+    return Result<std::string>::success(serialize_json_value(root, style));
 }
 
 Result<LoadedCorpus> ScriptRepository::load_from_game_dir(
@@ -1230,13 +1128,12 @@ Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(
         }
     }
 
-    std::vector<PendingFileCommit> commits;
+    TransactionalFilePlan plan;
     if (counts.script_entries_updated > 0) {
-        commits.push_back(PendingFileCommit{
+        plan.stage_with_pre_image(
             translated_path,
             orig_translated_res.value(),
-            serialize_json_with_style(tt_root, tt_style),
-        });
+            serialize_json_value(tt_root, tt_style));
     }
 
     const std::vector<fs::path> regular_files =
@@ -1309,30 +1206,25 @@ Result<SyncCounts> ScriptRepository::apply_improvements_to_artifacts(
 
         if (file_updates > 0) {
             counts.cache_entries_updated += file_updates;
-            commits.push_back(PendingFileCommit{
+            plan.stage_with_pre_image(
                 file_path,
                 raw_cache_res.value(),
-                serialize_ordered_json_string_map(cache_map, cache_style),
-            });
+                serialize_ordered_json_string_map(cache_map, cache_style));
         }
     }
 
-    if (commits.empty()) {
+    if (plan.empty()) {
         return Result<SyncCounts>::success(counts);
     }
 
-    for (std::size_t i = 0; i < commits.size(); ++i) {
-        const Status ws = store_.write_text_atomic(commits[i].path,
-                                                   commits[i].updated_content);
-        if (!ws.is_ok()) {
-            rollback_commits(store_, commits, i);
-            return Result<SyncCounts>::failure(ws);
-        }
+    const Status ws = plan.commit(store_);
+    if (!ws.is_ok()) {
+        return Result<SyncCounts>::failure(ws);
     }
 
     const Status enc_status = crypt_.encrypt_if_tracked(game_root);
     if (!enc_status.is_ok()) {
-        rollback_commits(store_, commits, commits.size());
+        plan.rollback(store_);
         return Result<SyncCounts>::failure(enc_status);
     }
 

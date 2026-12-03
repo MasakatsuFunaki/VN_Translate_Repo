@@ -23,22 +23,6 @@ constexpr std::int64_t kZeroCachedTokens = 0;
 constexpr double kBudgetRelativeTolerance = 1e-12;
 constexpr double kBudgetScaleUnity = 1.0;
 
-bool ascii_iequals_upper(std::string_view text,
-                         std::string_view expected_upper) noexcept {
-    if (text.size() != expected_upper.size()) {
-        return false;
-    }
-    for (std::size_t i = 0U; i < expected_upper.size(); ++i) {
-        const char ch = text[i];
-        const char upper =
-            (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
-        if (upper != expected_upper[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 constexpr std::array<std::string_view, 6> kAllowedDefectCategories = {
     "mistranslation",
     "broken_callback",
@@ -121,8 +105,8 @@ bool is_valid_thinking_level(std::string_view level) noexcept {
 std::int64_t select_spot_check_max_output_tokens(
     std::string_view thinking_level) noexcept {
     const std::string_view trimmed = trim_ascii_view(thinking_level);
-    if (ascii_iequals_upper(trimmed, kHighThinkingLevel) ||
-        ascii_iequals_upper(trimmed, kMediumThinkingLevel)) {
+    if (equals_ascii_ci(trimmed, kHighThinkingLevel) ||
+        equals_ascii_ci(trimmed, kMediumThinkingLevel)) {
         return vn::llm::kMaxOutputTokensCeiling;
     }
     return vn::llm::kMinOutputTokensFloor;

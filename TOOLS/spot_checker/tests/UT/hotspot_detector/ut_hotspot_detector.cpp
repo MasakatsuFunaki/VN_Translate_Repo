@@ -7,6 +7,9 @@
 
 #include "detector/hotspot_detector.h"
 
+#include "detector/weakness_signals.h"
+#include "domain/vn_line_syntax.h"
+
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -508,6 +511,126 @@ TEST(HotspotDetectorTest,
     EXPECT_GT(include_hotspots[0].offset + include_hotspots[0].length, 12U);
     EXPECT_LT(include_hotspots[1].offset, 102U);
     EXPECT_GT(include_hotspots[1].offset + include_hotspots[1].length, 80U);
+}
+
+TEST(HotspotDetectorTest, PrecomputedHMaskContractAndOutModelParity) {
+    // Corpus: 40 lines in one script with a sustained 18-line H-scene [0, 18)
+    // carrying leaked JP defects plus a non-H defect cluster at [28, 32).
+    std::vector<ScriptEntry> corpus = build_clean_corpus(40U, "sc_mask");
+    for (std::size_t i = 0U; i < 18U; ++i) {
+        corpus[i].speaker = (i % 2U == 0U) ? "美咲（Ｈ）" : "健司(h)";
+        corpus[i].jp_text = "「このまま朝までずっと傍にいてね……」";
+        corpus[i].current_en = "\"Stay close beside me until 夜明 morning...\"";
+    }
+    for (std::size_t i = 28U; i < 32U; ++i) {
+        corpus[i].current_en = "Broken line with leaked 学園祭 token here.";
+    }
+
+    HotspotConfig skip_cfg;
+    skip_cfg.window_size = 10;
+    skip_cfg.nms_min_separation = 12;
+    skip_cfg.z_threshold = 0.0;
+    skip_cfg.skip_h_scenes = true;
+    HotspotDetector skip_detector(skip_cfg);
+
+    const std::vector<bool> computed_mask = compute_h_scene_line_mask(corpus);
+    ASSERT_EQ(computed_mask.size(), corpus.size());
+
+    // 1. Parity with nullptr + out_model population on both score_entries & select_hotspots.
+    OlsModel se_model_null;
+    OlsModel se_model_mask;
+    const auto se_null = skip_detector.score_entries(corpus, &se_model_null, nullptr);
+    const auto se_mask = skip_detector.score_entries(corpus, &se_model_mask, &computed_mask);
+    ASSERT_EQ(se_null.size(), corpus.size());
+    ASSERT_EQ(se_mask.size(), corpus.size());
+    EXPECT_EQ(se_model_mask.valid, se_model_null.valid);
+    EXPECT_EQ(se_model_mask.sample_count, se_model_null.sample_count);
+    EXPECT_NEAR(se_model_mask.alpha, se_model_null.alpha, kFloatTol);
+    EXPECT_NEAR(se_model_mask.beta, se_model_null.beta, kFloatTol);
+    EXPECT_NEAR(se_model_mask.sigma, se_model_null.sigma, kFloatTol);
+    for (std::size_t i = 0U; i < corpus.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_NEAR(se_mask[i].total_score, se_null[i].total_score, kFloatTol);
+        EXPECT_NEAR(se_mask[i].smoothed_density, se_null[i].smoothed_density, kFloatTol);
+        EXPECT_NEAR(se_mask[i].cusum_stat, se_null[i].cusum_stat, kFloatTol);
+    }
+
+    std::vector<LineWeaknessScore> hs_scores_null;
+    std::vector<LineWeaknessScore> hs_scores_mask;
+    OlsModel hs_model_null;
+    OlsModel hs_model_mask;
+    const auto hs_null =
+        skip_detector.select_hotspots(corpus, &hs_scores_null, &hs_model_null, nullptr);
+    const auto hs_mask =
+        skip_detector.select_hotspots(corpus, &hs_scores_mask, &hs_model_mask, &computed_mask);
+    ASSERT_EQ(hs_null.size(), 1U);
+    ASSERT_EQ(hs_mask.size(), 1U);
+    EXPECT_EQ(hs_mask[0].offset, hs_null[0].offset);
+    EXPECT_EQ(hs_mask[0].length, hs_null[0].length);
+    EXPECT_NEAR(hs_mask[0].z_score, hs_null[0].z_score, kFloatTol);
+    EXPECT_NEAR(hs_mask[0].energy, hs_null[0].energy, kFloatTol);
+    EXPECT_EQ(hs_model_mask.valid, se_model_null.valid);
+    EXPECT_EQ(hs_model_mask.sample_count, se_model_null.sample_count);
+    EXPECT_NEAR(hs_model_mask.beta, se_model_null.beta, kFloatTol);
+    ASSERT_EQ(hs_scores_mask.size(), hs_scores_null.size());
+    EXPECT_GE(hs_mask[0].offset, 18U);
+
+    // 2. skip_h_scenes == false MUST ignore a non-null all-true precomputed_h_mask
+    //    across scoring, robust baseline, and candidate window intervals.
+    HotspotConfig include_cfg = skip_cfg;
+    include_cfg.skip_h_scenes = false;
+    HotspotDetector include_detector(include_cfg);
+
+    const std::vector<bool> all_true_mask(corpus.size(), true);
+    std::vector<LineWeaknessScore> inc_scores_null;
+    std::vector<LineWeaknessScore> inc_scores_mask;
+    OlsModel inc_model_null;
+    OlsModel inc_model_mask;
+    const auto inc_hs_null = include_detector.select_hotspots(
+        corpus, &inc_scores_null, &inc_model_null, nullptr);
+    const auto inc_hs_mask = include_detector.select_hotspots(
+        corpus, &inc_scores_mask, &inc_model_mask, &all_true_mask);
+    ASSERT_FALSE(inc_hs_null.empty());
+    ASSERT_EQ(inc_hs_mask.size(), inc_hs_null.size());
+    for (std::size_t i = 0U; i < inc_hs_null.size(); ++i) {
+        SCOPED_TRACE(i);
+        EXPECT_EQ(inc_hs_mask[i].offset, inc_hs_null[i].offset);
+        EXPECT_EQ(inc_hs_mask[i].length, inc_hs_null[i].length);
+        EXPECT_NEAR(inc_hs_mask[i].z_score, inc_hs_null[i].z_score, kFloatTol);
+    }
+    EXPECT_EQ(inc_model_mask.sample_count, inc_model_null.sample_count);
+    ASSERT_EQ(inc_scores_mask.size(), corpus.size());
+    EXPECT_GE(inc_scores_mask[0].total_score, kLeakedJpInEnPenalty);
+
+    // 3. Short precomputed_h_mask (< entries.size()): trailing indices [18, 40)
+    //    are treated as unmasked (false), producing exact parity with computed_mask.
+    const std::vector<bool> short_mask(18U, true);
+    std::vector<LineWeaknessScore> short_scores;
+    const auto short_hs =
+        skip_detector.select_hotspots(corpus, &short_scores, nullptr, &short_mask);
+    ASSERT_EQ(short_scores.size(), corpus.size());
+    EXPECT_NEAR(short_scores[0].total_score, 0.0, kFloatTol);
+    EXPECT_EQ(short_scores[0].dominant_signal, "clean");
+    EXPECT_GE(short_scores[29].total_score, kLeakedJpInEnPenalty);
+    ASSERT_EQ(short_hs.size(), 1U);
+    EXPECT_EQ(short_hs[0].offset, hs_null[0].offset);
+    EXPECT_EQ(short_hs[0].length, hs_null[0].length);
+    EXPECT_NEAR(short_hs[0].z_score, hs_null[0].z_score, kFloatTol);
+    EXPECT_GE(short_hs[0].offset, 18U);
+    EXPECT_LT(short_hs[0].offset, 32U);
+    EXPECT_GT(short_hs[0].offset + short_hs[0].length, 28U);
+
+    // 4. Empty corpus clears out_scores and writes invalid fallback to out_model.
+    std::vector<LineWeaknessScore> empty_scores(3U);
+    OlsModel empty_model;
+    empty_model.valid = true;
+    empty_model.sample_count = 99U;
+    const auto empty_hs = skip_detector.select_hotspots(
+        {}, &empty_scores, &empty_model, &all_true_mask);
+    EXPECT_TRUE(empty_hs.empty());
+    EXPECT_TRUE(empty_scores.empty());
+    EXPECT_FALSE(empty_model.valid);
+    EXPECT_EQ(empty_model.sample_count, 0U);
 }
 
 }  // namespace

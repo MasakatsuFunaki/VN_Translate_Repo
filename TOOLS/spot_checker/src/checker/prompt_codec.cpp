@@ -33,26 +33,6 @@ constexpr std::string_view kRedactedPlaceholder = "[REDACTED EXPLICIT SCENE LINE
 constexpr std::string_view kDefaultSeverity = "major";
 constexpr double kMaxConfidence = 1.0;
 
-std::string escape_for_prompt(std::string_view text) {
-    std::string out;
-    out.reserve(text.size());
-    for (std::size_t i = 0; i < text.size(); ++i) {
-        if (text[i] == '\r') {
-            out += "\\r\\n";
-            if (i + 1 < text.size() && text[i + 1] == '\n') {
-                ++i;
-            }
-            continue;
-        }
-        if (text[i] == '\n') {
-            out += "\\n";
-            continue;
-        }
-        out.push_back(text[i]);
-    }
-    return out;
-}
-
 std::string_view unwrap_markdown_json_fence(std::string_view raw) noexcept {
     const std::string_view trimmed = trim_ascii_view(raw);
     if (trimmed.size() < kMarkdownFence.size() ||
@@ -68,8 +48,7 @@ std::string_view unwrap_markdown_json_fence(std::string_view raw) noexcept {
             return {};
         }
         rest = trim_ascii_view(rest.substr(0, rest.size() - kMarkdownFence.size()));
-        if (rest.size() >= kJsonLangTag.size() &&
-            to_lower_ascii(rest.substr(0, kJsonLangTag.size())) == kJsonLangTag) {
+        if (starts_with_ascii_ci(rest, kJsonLangTag)) {
             const std::string_view after_tag = rest.substr(kJsonLangTag.size());
             if (after_tag.empty() || after_tag.front() == ' ' ||
                 after_tag.front() == '\t' || after_tag.front() == '[' ||
@@ -340,8 +319,9 @@ std::string build_spot_check_user_prompt(const WindowSlice& slice,
         prompt += "<context_before>\n";
         for (const ScriptEntry& entry : slice.context_before) {
             prompt += "[" + entry.speaker + "] JP: " +
-                      escape_for_prompt(entry.jp_text) +
-                      " | EN: " + escape_for_prompt(entry.current_en) + "\n";
+                      escape_prompt_newlines(entry.jp_text) +
+                      " | EN: " + escape_prompt_newlines(entry.current_en) +
+                      "\n";
         }
         prompt += "</context_before>\n\n";
     }
@@ -354,8 +334,8 @@ std::string build_spot_check_user_prompt(const WindowSlice& slice,
         const char* status_tag =
             is_editable ? " [EDITABLE SUSPECT]" : " [READ-ONLY CONTEXT]";
         prompt += std::to_string(id) + ". [" + entry.speaker + "]" + status_tag + "\n";
-        prompt += "   JP: " + escape_for_prompt(entry.jp_text) + "\n";
-        prompt += "   EN: " + escape_for_prompt(entry.current_en) + "\n";
+        prompt += "   JP: " + escape_prompt_newlines(entry.jp_text) + "\n";
+        prompt += "   EN: " + escape_prompt_newlines(entry.current_en) + "\n";
     }
     prompt += "</target_window>\n\n";
 
@@ -363,8 +343,9 @@ std::string build_spot_check_user_prompt(const WindowSlice& slice,
         prompt += "<context_after>\n";
         for (const ScriptEntry& entry : slice.context_after) {
             prompt += "[" + entry.speaker + "] JP: " +
-                      escape_for_prompt(entry.jp_text) +
-                      " | EN: " + escape_for_prompt(entry.current_en) + "\n";
+                      escape_prompt_newlines(entry.jp_text) +
+                      " | EN: " + escape_prompt_newlines(entry.current_en) +
+                      "\n";
         }
         prompt += "</context_after>\n\n";
     }
@@ -431,8 +412,8 @@ std::string build_radar_pack_prompt(const std::vector<WindowSlice>& passages,
         for (std::size_t i = 0; i < slice.target.size(); ++i) {
             const ScriptEntry& entry = slice.target[i];
             prompt += std::to_string(i + 1) + ". [" + entry.speaker + "] JP: " +
-                      escape_for_prompt(entry.jp_text) + " | EN: " +
-                      escape_for_prompt(entry.current_en) + "\n";
+                      escape_prompt_newlines(entry.jp_text) + " | EN: " +
+                      escape_prompt_newlines(entry.current_en) + "\n";
         }
         prompt += "</passage>\n\n";
     }

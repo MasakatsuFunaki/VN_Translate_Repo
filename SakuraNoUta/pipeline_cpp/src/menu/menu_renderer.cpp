@@ -108,7 +108,6 @@ constexpr int kConfigInkDilatePx = 2;
 
 // ---- Config toggle strip constants (552x37, 4 cells of 138x37) -------------
 constexpr int kToggleCellCount = 4;
-constexpr int kToggleRetailCellW = 138;
 constexpr int kToggleInnerPadX = 14;
 constexpr int kToggleInnerPadY = 5;
 constexpr std::uint8_t kToggleDarkInkThreshold = 140u;
@@ -118,9 +117,6 @@ constexpr int kToggleMaskDilatePx = 3;
 constexpr int kPortraitCellCount = 2;
 constexpr int kPortraitRetailCellW = 100;
 constexpr int kPortraitRetailH = 130;
-constexpr int kPortraitCell0DilatePx = 4;
-constexpr int kPortraitSilhouetteDilatePx = 3;
-constexpr int kPortraitCell1DilatePx = 3;
 
 // ---- Confirmation dialog constants (722x242) -------------------------------
 constexpr std::uint8_t kDialogOrangeMinR = 190u;
@@ -239,23 +235,6 @@ std::vector<std::uint8_t> DilateMaskBox(const std::vector<std::uint8_t>& src,
 bool HasAnyMaskedPixel(const std::vector<std::uint8_t>& mask) noexcept {
     return std::any_of(mask.begin(), mask.end(),
                        [](std::uint8_t v) { return v != 0u; });
-}
-
-std::vector<std::uint8_t> ErodeMaskBox(const std::vector<std::uint8_t>& src,
-                                       int w, int h, int radius) {
-    if (radius <= 0 || w <= 0 || h <= 0 || src.empty()) {
-        return src;
-    }
-    std::vector<std::uint8_t> inv(src.size(), 0u);
-    for (std::size_t i = 0u; i < src.size(); ++i) {
-        inv[i] = (src[i] == 0u) ? 1u : 0u;
-    }
-    const std::vector<std::uint8_t> dil_inv = DilateMaskBox(inv, w, h, radius);
-    std::vector<std::uint8_t> out(src.size(), 0u);
-    for (std::size_t i = 0u; i < src.size(); ++i) {
-        out[i] = (dil_inv[i] == 0u) ? 1u : 0u;
-    }
-    return out;
 }
 
 void BlurFloatPlaneBox1Pass(const std::vector<float>& src,
@@ -474,61 +453,35 @@ float SmoothStep01(float t) noexcept {
     return u * u * (3.0f - 2.0f * u);
 }
 
-void BlurFloatPlaneBoxAnisotropic1Pass(const std::vector<float>& src,
-                                       std::vector<float>& dst,
-                                       int w, int h, int rx, int ry) {
-    std::vector<float> horiz(static_cast<std::size_t>(w * h), 0.0f);
-    if (rx > 0) {
-        const float inv_w = 1.0f / static_cast<float>(2 * rx + 1);
-        for (int y = 0; y < h; ++y) {
-            const int row = y * w;
-            float acc = 0.0f;
-            for (int k = -rx; k <= rx; ++k) {
-                acc += src[static_cast<std::size_t>(row + std::clamp(k, 0, w - 1))];
-            }
-            for (int x = 0; x < w; ++x) {
-                horiz[static_cast<std::size_t>(row + x)] = acc * inv_w;
-                const int out_x = std::clamp(x - rx, 0, w - 1);
-                const int in_x = std::clamp(x + rx + 1, 0, w - 1);
-                acc += src[static_cast<std::size_t>(row + in_x)] -
-                       src[static_cast<std::size_t>(row + out_x)];
-            }
-        }
-    } else {
-        horiz = src;
-    }
+struct SparseBinBracket {
+    int lo = -1;
+    int hi = -1;
+    double t = 0.0;
+};
 
-    if (ry > 0) {
-        dst.assign(static_cast<std::size_t>(w * h), 0.0f);
-        const float inv_h = 1.0f / static_cast<float>(2 * ry + 1);
-        for (int x = 0; x < w; ++x) {
-            float acc = 0.0f;
-            for (int k = -ry; k <= ry; ++k) {
-                acc += horiz[static_cast<std::size_t>(std::clamp(k, 0, h - 1) * w + x)];
-            }
-            for (int y = 0; y < h; ++y) {
-                dst[static_cast<std::size_t>(y * w + x)] = acc * inv_h;
-                const int out_y = std::clamp(y - ry, 0, h - 1);
-                const int in_y = std::clamp(y + ry + 1, 0, h - 1);
-                acc += horiz[static_cast<std::size_t>(in_y * w + x)] -
-                       horiz[static_cast<std::size_t>(out_y * w + x)];
-            }
-        }
-    } else {
-        dst = std::move(horiz);
+SparseBinBracket FindSparseBinBracket256(
+    const std::array<int, 256>& cnt, int idx) noexcept {
+    int lo = idx;
+    while (lo >= 0 && cnt[static_cast<std::size_t>(lo)] == 0) {
+        --lo;
     }
-}
-
-std::vector<float> BlurFloatPlaneAnisotropic2Pass(const std::vector<float>& src,
-                                                  int w, int h, int rx, int ry) {
-    if (w <= 0 || h <= 0 || src.empty()) {
-        return src;
+    int hi = idx;
+    while (hi < 256 && cnt[static_cast<std::size_t>(hi)] == 0) {
+        ++hi;
     }
-    std::vector<float> pass1;
-    std::vector<float> pass2;
-    BlurFloatPlaneBoxAnisotropic1Pass(src, pass1, w, h, rx, ry);
-    BlurFloatPlaneBoxAnisotropic1Pass(pass1, pass2, w, h, rx, ry);
-    return pass2;
+    if (lo < 0 && hi >= 256) {
+        return {};
+    }
+    if (lo < 0) {
+        lo = hi;
+    } else if (hi >= 256) {
+        hi = lo;
+    }
+    const double t = (lo == hi)
+                         ? 0.0
+                         : static_cast<double>(idx - lo) /
+                               static_cast<double>(hi - lo);
+    return SparseBinBracket{lo, hi, t};
 }
 
 bool IsSplashNavyInk(BgraColor p) noexcept {
@@ -1275,73 +1228,35 @@ BgraImage MenuRenderer::RenderConfigBackground(const BgraImage& orig) const {
     const auto& left_rows = ConfigLeftColumnCatalog();
     const auto& right_rows = ConfigRightVolumeCatalog();
 
-    // 1. Erase all Japanese setting labels, slider endpoints, and vertical strip
-    //    using warm-charcoal masking so blue-white feathers stay 100% intact.
-    for (std::size_t r = 0u; r < left_rows.size(); ++r) {
-        const int row = static_cast<int>(r);
-        InpaintSubrectIfPred(
-            canvas,
-            ScaleRectFromRetail(
-                RectI{kConfigLeftMaskX,
-                      kConfigRowMaskBaseY + row * kConfigRowPitchY,
-                      kConfigLeftMaskW, kConfigRowMaskH},
-                w, h),
-            kConfigInkDilatePx, IsConfigCharcoalInk);
-        if (left_rows[r].has_slider) {
-            InpaintSubrectIfPred(
-                canvas,
-                ScaleRectFromRetail(
-                    RectI{kConfigLeftMinMaskX,
-                          kConfigSliderMaskBaseY + row * kConfigRowPitchY,
-                          kConfigLeftMinMaskW, kConfigSliderMaskH},
-                    w, h),
-                kConfigInkDilatePx, IsConfigCharcoalInk);
-            InpaintSubrectIfPred(
-                canvas,
-                ScaleRectFromRetail(
-                    RectI{kConfigLeftMaxMaskX,
-                          kConfigSliderMaskBaseY + row * kConfigRowPitchY,
-                          kConfigLeftMaxMaskW, kConfigSliderMaskH},
-                    w, h),
-                kConfigInkDilatePx, IsConfigCharcoalInk);
-        }
-    }
+    struct ConfigColumnLayout {
+        int row_mask_x;
+        int row_mask_w;
+        int row_draw_x;
+        int row_draw_w;
+        int min_mask_x;
+        int min_mask_w;
+        int min_draw_x;
+        int min_draw_w;
+        int max_mask_x;
+        int max_mask_w;
+        int max_draw_x;
+        int max_draw_w;
+        const ConfigSettingRowSpec* rows;
+        std::size_t row_count;
+    };
+    const std::array<ConfigColumnLayout, 2> columns = {{
+        {kConfigLeftMaskX, kConfigLeftMaskW, kConfigLeftDrawX, kConfigLeftDrawW,
+         kConfigLeftMinMaskX, kConfigLeftMinMaskW, kConfigLeftMinDrawX,
+         kConfigLeftMinDrawW, kConfigLeftMaxMaskX, kConfigLeftMaxMaskW,
+         kConfigLeftMaxDrawX, kConfigLeftMaxDrawW, left_rows.data(),
+         left_rows.size()},
+        {kConfigRightMaskX, kConfigRightMaskW, kConfigRightDrawX,
+         kConfigRightDrawW, kConfigRightMinMaskX, kConfigRightMinMaskW,
+         kConfigRightMinDrawX, kConfigRightMinDrawW, kConfigRightMaxMaskX,
+         kConfigRightMaxMaskW, kConfigRightMaxDrawX, kConfigRightMaxDrawW,
+         right_rows.data(), right_rows.size()},
+    }};
 
-    for (std::size_t r = 0u; r < right_rows.size(); ++r) {
-        const int row = static_cast<int>(r);
-        InpaintSubrectIfPred(
-            canvas,
-            ScaleRectFromRetail(
-                RectI{kConfigRightMaskX,
-                      kConfigRowMaskBaseY + row * kConfigRowPitchY,
-                      kConfigRightMaskW, kConfigRowMaskH},
-                w, h),
-            kConfigInkDilatePx, IsConfigCharcoalInk);
-        if (right_rows[r].has_slider) {
-            InpaintSubrectIfPred(
-                canvas,
-                ScaleRectFromRetail(
-                    RectI{kConfigRightMinMaskX,
-                          kConfigSliderMaskBaseY + row * kConfigRowPitchY,
-                          kConfigRightMinMaskW, kConfigSliderMaskH},
-                    w, h),
-                kConfigInkDilatePx, IsConfigCharcoalInk);
-            InpaintSubrectIfPred(
-                canvas,
-                ScaleRectFromRetail(
-                    RectI{kConfigRightMaxMaskX,
-                          kConfigSliderMaskBaseY + row * kConfigRowPitchY,
-                          kConfigRightMaxMaskW, kConfigSliderMaskH},
-                    w, h),
-                kConfigInkDilatePx, IsConfigCharcoalInk);
-        }
-    }
-
-    InpaintSubrectIfPred(
-        canvas, ScaleRectFromRetail(kConfigVertVoicesMaskRect, w, h),
-        kConfigInkDilatePx, IsConfigCharcoalInk);
-
-    // 2. Render unified row labels and slider endpoints.
     TextStyle row_style;
     row_style.font_family = impl_->ui_sans_family;
     row_style.weight = kDefaultFontWeightSemiBold;
@@ -1351,31 +1266,58 @@ BgraImage MenuRenderer::RenderConfigBackground(const BgraImage& orig) const {
     row_style.halign = HorizontalAlign::kCenter;
     row_style.valign = VerticalAlign::kCenter;
 
+    // 1. Erase Japanese setting labels + slider endpoints using warm-charcoal
+    //    masking (preserving blue-white feathers) while folding the global
+    //    minimum fitted font size across both columns.
     float unified_row_px = row_style.size_px;
-    for (std::size_t r = 0u; r < left_rows.size(); ++r) {
-        const RectI box = ScaleRectFromRetail(
-            RectI{kConfigLeftDrawX,
-                  kConfigRowDrawBaseY + static_cast<int>(r) * kConfigRowPitchY,
-                  kConfigLeftDrawW, kConfigRowDrawH},
-            w, h);
-        if (!box.empty()) {
-            unified_row_px = std::min(
-                unified_row_px,
-                canvas.AutoFitFontSize(left_rows[r].label_en, box, row_style, 4));
+    for (const ConfigColumnLayout& col : columns) {
+        for (std::size_t r = 0u; r < col.row_count; ++r) {
+            const int row = static_cast<int>(r);
+            const ConfigSettingRowSpec& spec = col.rows[r];
+            InpaintSubrectIfPred(
+                canvas,
+                ScaleRectFromRetail(
+                    RectI{col.row_mask_x,
+                          kConfigRowMaskBaseY + row * kConfigRowPitchY,
+                          col.row_mask_w, kConfigRowMaskH},
+                    w, h),
+                kConfigInkDilatePx, IsConfigCharcoalInk);
+            if (spec.has_slider) {
+                InpaintSubrectIfPred(
+                    canvas,
+                    ScaleRectFromRetail(
+                        RectI{col.min_mask_x,
+                              kConfigSliderMaskBaseY + row * kConfigRowPitchY,
+                              col.min_mask_w, kConfigSliderMaskH},
+                        w, h),
+                    kConfigInkDilatePx, IsConfigCharcoalInk);
+                InpaintSubrectIfPred(
+                    canvas,
+                    ScaleRectFromRetail(
+                        RectI{col.max_mask_x,
+                              kConfigSliderMaskBaseY + row * kConfigRowPitchY,
+                              col.max_mask_w, kConfigSliderMaskH},
+                        w, h),
+                    kConfigInkDilatePx, IsConfigCharcoalInk);
+            }
+            const RectI label_box = ScaleRectFromRetail(
+                RectI{col.row_draw_x,
+                      kConfigRowDrawBaseY + row * kConfigRowPitchY,
+                      col.row_draw_w, kConfigRowDrawH},
+                w, h);
+            if (!label_box.empty()) {
+                unified_row_px = std::min(
+                    unified_row_px,
+                    canvas.AutoFitFontSize(spec.label_en, label_box, row_style, 4));
+            }
         }
     }
-    for (std::size_t r = 0u; r < right_rows.size(); ++r) {
-        const RectI box = ScaleRectFromRetail(
-            RectI{kConfigRightDrawX,
-                  kConfigRowDrawBaseY + static_cast<int>(r) * kConfigRowPitchY,
-                  kConfigRightDrawW, kConfigRowDrawH},
-            w, h);
-        if (!box.empty()) {
-            unified_row_px = std::min(
-                unified_row_px,
-                canvas.AutoFitFontSize(right_rows[r].label_en, box, row_style, 4));
-        }
-    }
+
+    InpaintSubrectIfPred(
+        canvas, ScaleRectFromRetail(kConfigVertVoicesMaskRect, w, h),
+        kConfigInkDilatePx, IsConfigCharcoalInk);
+
+    // 2. Render unified row labels and slider endpoints across both columns.
     row_style.size_px = unified_row_px;
 
     TextStyle end_style;
@@ -1387,60 +1329,35 @@ BgraImage MenuRenderer::RenderConfigBackground(const BgraImage& orig) const {
     end_style.halign = HorizontalAlign::kCenter;
     end_style.valign = VerticalAlign::kCenter;
 
-    for (std::size_t r = 0u; r < left_rows.size(); ++r) {
-        const int row = static_cast<int>(r);
-        const RectI label_box = ScaleRectFromRetail(
-            RectI{kConfigLeftDrawX, kConfigRowDrawBaseY + row * kConfigRowPitchY,
-                  kConfigLeftDrawW, kConfigRowDrawH},
-            w, h);
-        if (!label_box.empty()) {
-            canvas.DrawText(left_rows[r].label_en, label_box, row_style);
-        }
-        if (left_rows[r].has_slider) {
-            const RectI min_box = ScaleRectFromRetail(
-                RectI{kConfigLeftMinDrawX,
-                      kConfigSliderDrawBaseY + row * kConfigRowPitchY,
-                      kConfigLeftMinDrawW, kConfigSliderDrawH},
+    for (const ConfigColumnLayout& col : columns) {
+        for (std::size_t r = 0u; r < col.row_count; ++r) {
+            const int row = static_cast<int>(r);
+            const ConfigSettingRowSpec& spec = col.rows[r];
+            const RectI label_box = ScaleRectFromRetail(
+                RectI{col.row_draw_x,
+                      kConfigRowDrawBaseY + row * kConfigRowPitchY,
+                      col.row_draw_w, kConfigRowDrawH},
                 w, h);
-            const RectI max_box = ScaleRectFromRetail(
-                RectI{kConfigLeftMaxDrawX,
-                      kConfigSliderDrawBaseY + row * kConfigRowPitchY,
-                      kConfigLeftMaxDrawW, kConfigSliderDrawH},
-                w, h);
-            if (!min_box.empty()) {
-                canvas.DrawText(left_rows[r].slider_min_en, min_box, end_style);
+            if (!label_box.empty()) {
+                canvas.DrawText(spec.label_en, label_box, row_style);
             }
-            if (!max_box.empty()) {
-                canvas.DrawText(left_rows[r].slider_max_en, max_box, end_style);
-            }
-        }
-    }
-
-    for (std::size_t r = 0u; r < right_rows.size(); ++r) {
-        const int row = static_cast<int>(r);
-        const RectI label_box = ScaleRectFromRetail(
-            RectI{kConfigRightDrawX, kConfigRowDrawBaseY + row * kConfigRowPitchY,
-                  kConfigRightDrawW, kConfigRowDrawH},
-            w, h);
-        if (!label_box.empty()) {
-            canvas.DrawText(right_rows[r].label_en, label_box, row_style);
-        }
-        if (right_rows[r].has_slider) {
-            const RectI min_box = ScaleRectFromRetail(
-                RectI{kConfigRightMinDrawX,
-                      kConfigSliderDrawBaseY + row * kConfigRowPitchY,
-                      kConfigRightMinDrawW, kConfigSliderDrawH},
-                w, h);
-            const RectI max_box = ScaleRectFromRetail(
-                RectI{kConfigRightMaxDrawX,
-                      kConfigSliderDrawBaseY + row * kConfigRowPitchY,
-                      kConfigRightMaxDrawW, kConfigSliderDrawH},
-                w, h);
-            if (!min_box.empty()) {
-                canvas.DrawText(right_rows[r].slider_min_en, min_box, end_style);
-            }
-            if (!max_box.empty()) {
-                canvas.DrawText(right_rows[r].slider_max_en, max_box, end_style);
+            if (spec.has_slider) {
+                const RectI min_box = ScaleRectFromRetail(
+                    RectI{col.min_draw_x,
+                          kConfigSliderDrawBaseY + row * kConfigRowPitchY,
+                          col.min_draw_w, kConfigSliderDrawH},
+                    w, h);
+                const RectI max_box = ScaleRectFromRetail(
+                    RectI{col.max_draw_x,
+                          kConfigSliderDrawBaseY + row * kConfigRowPitchY,
+                          col.max_draw_w, kConfigSliderDrawH},
+                    w, h);
+                if (!min_box.empty()) {
+                    canvas.DrawText(spec.slider_min_en, min_box, end_style);
+                }
+                if (!max_box.empty()) {
+                    canvas.DrawText(spec.slider_max_en, max_box, end_style);
+                }
             }
         }
     }
@@ -1824,70 +1741,29 @@ BgraImage MenuRenderer::RenderConfigVoicePortrait(
             }
             std::array<BgraColor, 256> lut{};
             for (int l = 0; l < 256; ++l) {
-                int lo = l;
-                while (lo >= 0 && cnt[static_cast<std::size_t>(lo)] == 0) {
-                    --lo;
+                const SparseBinBracket br = FindSparseBinBracket256(cnt, l);
+                if (br.lo < 0) {
+                    continue;
                 }
-                int hi = l;
-                while (hi < 256 && cnt[static_cast<std::size_t>(hi)] == 0) {
-                    ++hi;
-                }
-                if (lo >= 0 && hi < 256) {
-                    const double t =
-                        (lo == hi) ? 0.0
-                                   : static_cast<double>(l - lo) /
-                                         static_cast<double>(hi - lo);
-                    const double inv_lo =
-                        1.0 / cnt[static_cast<std::size_t>(lo)];
-                    const double inv_hi =
-                        1.0 / cnt[static_cast<std::size_t>(hi)];
-                    const double rb =
-                        (1.0 - t) * (sb[static_cast<std::size_t>(lo)] * inv_lo) +
-                        t * (sb[static_cast<std::size_t>(hi)] * inv_hi);
-                    const double rg =
-                        (1.0 - t) * (sg[static_cast<std::size_t>(lo)] * inv_lo) +
-                        t * (sg[static_cast<std::size_t>(hi)] * inv_hi);
-                    const double rr =
-                        (1.0 - t) * (sr[static_cast<std::size_t>(lo)] * inv_lo) +
-                        t * (sr[static_cast<std::size_t>(hi)] * inv_hi);
-                    lut[static_cast<std::size_t>(l)] = BgraColor{
-                        static_cast<std::uint8_t>(
-                            std::clamp(std::lround(rb), 0L, 255L)),
-                        static_cast<std::uint8_t>(
-                            std::clamp(std::lround(rg), 0L, 255L)),
-                        static_cast<std::uint8_t>(
-                            std::clamp(std::lround(rr), 0L, 255L)),
-                        kOpaqueAlpha,
-                    };
-                } else if (lo >= 0) {
-                    const double inv = 1.0 / cnt[static_cast<std::size_t>(lo)];
-                    lut[static_cast<std::size_t>(l)] = BgraColor{
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sb[static_cast<std::size_t>(lo)] * inv),
-                            0L, 255L)),
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sg[static_cast<std::size_t>(lo)] * inv),
-                            0L, 255L)),
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sr[static_cast<std::size_t>(lo)] * inv),
-                            0L, 255L)),
-                        kOpaqueAlpha,
-                    };
-                } else if (hi < 256) {
-                    const double inv = 1.0 / cnt[static_cast<std::size_t>(hi)];
-                    lut[static_cast<std::size_t>(l)] = BgraColor{
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sb[static_cast<std::size_t>(hi)] * inv),
-                            0L, 255L)),
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sg[static_cast<std::size_t>(hi)] * inv),
-                            0L, 255L)),
-                        static_cast<std::uint8_t>(std::clamp(
-                            std::lround(sr[static_cast<std::size_t>(hi)] * inv),
-                            0L, 255L)),
-                        kOpaqueAlpha,
-                    };
-                }
+                const auto lo = static_cast<std::size_t>(br.lo);
+                const auto hi = static_cast<std::size_t>(br.hi);
+                const double inv_lo = 1.0 / cnt[lo];
+                const double inv_hi = 1.0 / cnt[hi];
+                const double rb =
+                    (1.0 - br.t) * (sb[lo] * inv_lo) + br.t * (sb[hi] * inv_hi);
+                const double rg =
+                    (1.0 - br.t) * (sg[lo] * inv_lo) + br.t * (sg[hi] * inv_hi);
+                const double rr =
+                    (1.0 - br.t) * (sr[lo] * inv_lo) + br.t * (sr[hi] * inv_hi);
+                lut[static_cast<std::size_t>(l)] = BgraColor{
+                    static_cast<std::uint8_t>(
+                        std::clamp(std::lround(rb), 0L, 255L)),
+                    static_cast<std::uint8_t>(
+                        std::clamp(std::lround(rg), 0L, 255L)),
+                    static_cast<std::uint8_t>(
+                        std::clamp(std::lround(rr), 0L, 255L)),
+                    kOpaqueAlpha,
+                };
             }
             double sse = 0.0;
             for (int gy = fit_rect.y; gy < fit_rect.y + fit_rect.h; ++gy) {
@@ -1920,34 +1796,17 @@ BgraImage MenuRenderer::RenderConfigVoicePortrait(
         }
         std::array<float, 256> inv_luma_by_g{};
         for (int g_val = 0; g_val < 256; ++g_val) {
-            int lo = g_val;
-            while (lo >= 0 && inv_cnt[static_cast<std::size_t>(lo)] == 0) {
-                --lo;
+            const SparseBinBracket br =
+                FindSparseBinBracket256(inv_cnt, g_val);
+            if (br.lo < 0) {
+                continue;
             }
-            int hi = g_val;
-            while (hi < 256 && inv_cnt[static_cast<std::size_t>(hi)] == 0) {
-                ++hi;
-            }
-            if (lo >= 0 && hi < 256) {
-                const double y_lo = inv_sum_y[static_cast<std::size_t>(lo)] /
-                                    inv_cnt[static_cast<std::size_t>(lo)];
-                const double y_hi = inv_sum_y[static_cast<std::size_t>(hi)] /
-                                    inv_cnt[static_cast<std::size_t>(hi)];
-                const double t =
-                    (lo == hi) ? 0.0
-                               : static_cast<double>(g_val - lo) /
-                                     static_cast<double>(hi - lo);
-                inv_luma_by_g[static_cast<std::size_t>(g_val)] =
-                    static_cast<float>((1.0 - t) * y_lo + t * y_hi);
-            } else if (lo >= 0) {
-                inv_luma_by_g[static_cast<std::size_t>(g_val)] =
-                    static_cast<float>(inv_sum_y[static_cast<std::size_t>(lo)] /
-                                       inv_cnt[static_cast<std::size_t>(lo)]);
-            } else if (hi < 256) {
-                inv_luma_by_g[static_cast<std::size_t>(g_val)] =
-                    static_cast<float>(inv_sum_y[static_cast<std::size_t>(hi)] /
-                                       inv_cnt[static_cast<std::size_t>(hi)]);
-            }
+            const auto lo = static_cast<std::size_t>(br.lo);
+            const auto hi = static_cast<std::size_t>(br.hi);
+            const double y_lo = inv_sum_y[lo] / inv_cnt[lo];
+            const double y_hi = inv_sum_y[hi] / inv_cnt[hi];
+            inv_luma_by_g[static_cast<std::size_t>(g_val)] =
+                static_cast<float>((1.0 - br.t) * y_lo + br.t * y_hi);
         }
 
         const RectI work = ScaleRectFromRetail(

@@ -83,16 +83,22 @@ PreparedLine prepare_line(const ScriptEntry& entry);
 // `expected_en_len = alpha + beta * jp_info_bits` across clean translated rows:
 // - Excludes passthrough (`en == jp`), silence/punctuation-only lines,
 //   `jp_info_bits < 1.0`, runaway lines (`en_body.size() > kMaxOlsCleanEnBytes`),
-//   and sustained H-scene spans (`compute_h_scene_line_mask(entries)`) when
-//   `skip_h_scenes == true` (retaining non-H dirty/crude dialogue outside
-//   sustained H-scene spans).
+//   and sustained H-scene spans (`compute_h_scene_line_mask(entries)`, or
+//   `*precomputed_h_mask` when non-null) when `skip_h_scenes == true`
+//   (retaining non-H dirty/crude dialogue outside sustained H-scene spans).
+// - When `skip_h_scenes == false`, `precomputed_h_mask` is ignored. When
+//   `precomputed_h_mask` is non-null and shorter than `entries.size()`, trailing
+//   indices `>= precomputed_h_mask->size()` are treated as unmasked (`false`),
+//   and indices beyond `entries.size()` are ignored.
 // - Requires `sample_count >= kMinOlsSampleCount` and `sum_xx / n > kMinOlsVarianceX`;
 //   otherwise returns default fallback `OlsModel{..., valid = false}`.
 // - Uses unbiased `sample_count - 2` degrees of freedom for residual `sigma`,
 //   clamping `beta` to `[kOlsBetaMin, kOlsBetaMax]` and `sigma` to
 //   `[kOlsSigmaMin, kOlsSigmaMax]`.
-OlsModel fit_length_regression(const std::vector<ScriptEntry>& entries,
-                               bool skip_h_scenes);
+OlsModel fit_length_regression(
+    const std::vector<ScriptEntry>& entries,
+    bool skip_h_scenes,
+    const std::vector<bool>* precomputed_h_mask = nullptr);
 
 // Computes deterministic single-line weakness signals on `entry`:
 // - When `apply_h_skip == true` and `is_h_scene_entry` holds, returns score
@@ -114,10 +120,13 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
 
 // Scores an ordered corpus combining `score_single_line` with multi-turn signals:
 // - When `cfg.skip_h_scenes == true`, lines inside sustained H-scene spans
-//   (`compute_h_scene_line_mask(entries)`) score `0.0` (`"clean"`) and are
-//   excluded from multi-turn signals, while short non-H dirty/crude banter
-//   outside sustained H-scene spans retains full single-line and multi-turn
-//   defect scoring.
+//   (`compute_h_scene_line_mask(entries)`, or `*precomputed_h_mask` when
+//   non-null) score `0.0` (`"clean"`) and are excluded from multi-turn signals,
+//   while short non-H dirty/crude banter outside sustained H-scene spans retains
+//   full single-line and multi-turn defect scoring. If `precomputed_h_mask` is
+//   shorter than `entries.size()`, trailing indices `>= precomputed_h_mask->size()`
+//   are treated as unmasked (`false`). When `cfg.skip_h_scenes == false`,
+//   `precomputed_h_mask` is ignored.
 // - Same-script Q-A verb echo across immediate turns (`i - 1 -> i`).
 // - 5-turn BlonDe kanji-compound lexical cohesion (`[max(0, i - 5), i)` within
 //   the same `script_name`).
@@ -127,6 +136,7 @@ LineWeaknessScore score_single_line(const ScriptEntry& entry,
 std::vector<LineWeaknessScore> score_corpus_lines(
     const std::vector<ScriptEntry>& entries,
     const OlsModel& ols_model,
-    const HotspotConfig& cfg);
+    const HotspotConfig& cfg,
+    const std::vector<bool>* precomputed_h_mask = nullptr);
 
 }  // namespace spot_checker

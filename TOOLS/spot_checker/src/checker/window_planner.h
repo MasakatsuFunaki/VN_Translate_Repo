@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -80,14 +81,16 @@ WindowSlice build_window_slice(const std::vector<ScriptEntry>& entries,
 // - When `review_all_in_window == true`, all remaining target rows `1..N` are unlocked.
 // - When `review_all_in_window == false`, unlocks target rows whose
 //   `novel_scores[global_index].total_score >= kEditableSuspectScoreThreshold`
-//   plus their immediate `+/-1` banter partners inside `slice.target` (provided
-//   the partner itself is not locked by the rules above).
+//   or whose `global_index` is in `*extra_suspect_globals` (e.g. Stage-1 Radar
+//   suspects), plus their immediate `+/-1` banter partners inside `slice.target`
+//   (provided the partner itself is not locked by the rules above).
 std::set<int> compute_editable_ids(
     const WindowSlice& slice,
     const std::vector<LineWeaknessScore>& novel_scores,
     bool review_all_in_window = true,
     bool skip_h_scenes = true,
     const std::set<std::size_t>& repaired_indices = {},
-    const std::vector<bool>* h_scene_mask = nullptr);
+    const std::vector<bool>* h_scene_mask = nullptr,
+    const std::unordered_set<std::size_t>* extra_suspect_globals = nullptr);
 
 }  // namespace spot_checker

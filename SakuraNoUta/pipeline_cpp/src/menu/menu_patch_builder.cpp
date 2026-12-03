@@ -204,11 +204,21 @@ bool ContainsSpan(menu_patch_format::ByteSpan haystack,
     return it != haystack.end();
 }
 
-bool ContainsAscii(menu_patch_format::ByteSpan haystack,
-                   std::string_view needle) noexcept {
-    return ContainsSpan(
-        haystack, reinterpret_cast<const std::uint8_t*>(needle.data()),
-        needle.size());
+menu_patch_format::MenuPatchRecordInput MakeStandaloneRecord(
+    std::string_view source_arc_rel,
+    std::string_view entry_name,
+    std::uint64_t orig_offset,
+    Bytes orig_slice,
+    Bytes new_raw) {
+    menu_patch_format::MenuPatchRecordInput rec;
+    rec.source_rel_path = std::string(source_arc_rel);
+    rec.target_rel_path = std::string(entry_name);
+    rec.entry_name = std::string(entry_name);
+    rec.orig_offset = orig_offset;
+    rec.orig_slice = std::move(orig_slice);
+    rec.new_raw = std::move(new_raw);
+    rec.flags = menu_patch_format::kFlagBackupStandalone;
+    return rec;
 }
 
 fs::path ResolveUnpatchedArchivePath(const fs::path& game_dir,
@@ -727,31 +737,31 @@ bool VerifyNoRawAssetSignatures(menu_patch_format::ByteSpan blob,
     const menu_patch_format::ByteSpan body =
         blob.subspan(menu_patch_format::kPatchHeaderBytes);
 
-    if (ContainsSpan(body, kPngSignature.data(), kPngSignature.size())) {
-        if (violation_out != nullptr) {
-            *violation_out = "Raw PNG signature detected in container body";
+    struct ForbiddenSignatureSpec {
+        const std::uint8_t* bytes;
+        std::size_t length;
+        const char* violation;
+    };
+    const std::array<ForbiddenSignatureSpec, 4> kForbiddenSignatures = {{
+        {kPngSignature.data(), kPngSignature.size(),
+         "Raw PNG signature detected in container body"},
+        {reinterpret_cast<const std::uint8_t*>(kArc20Signature.data()),
+         kArc20Signature.size(),
+         "Raw BURIKO ARC20 signature detected in container body"},
+        {reinterpret_cast<const std::uint8_t*>(kDscSignature.data()),
+         kDscSignature.size(),
+         "Raw DSC FORMAT 1.00 signature detected in container body"},
+        {reinterpret_cast<const std::uint8_t*>(kCbgSignature.data()),
+         kCbgSignature.size(),
+         "Raw CompressedBG___ signature detected in container body"},
+    }};
+    for (const ForbiddenSignatureSpec& sig : kForbiddenSignatures) {
+        if (ContainsSpan(body, sig.bytes, sig.length)) {
+            if (violation_out != nullptr) {
+                *violation_out = sig.violation;
+            }
+            return false;
         }
-        return false;
-    }
-    if (ContainsAscii(body, kArc20Signature)) {
-        if (violation_out != nullptr) {
-            *violation_out = "Raw BURIKO ARC20 signature detected in container body";
-        }
-        return false;
-    }
-    if (ContainsAscii(body, kDscSignature)) {
-        if (violation_out != nullptr) {
-            *violation_out =
-                "Raw DSC FORMAT 1.00 signature detected in container body";
-        }
-        return false;
-    }
-    if (ContainsAscii(body, kCbgSignature)) {
-        if (violation_out != nullptr) {
-            *violation_out =
-                "Raw CompressedBG___ signature detected in container body";
-        }
-        return false;
     }
 
     std::size_t zero_run = 0u;
@@ -936,30 +946,13 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
             patched_att01_img = std::move(pair.att01);
             patched_att02_img = std::move(pair.att02);
 
-            {
-                menu_patch_format::MenuPatchRecordInput r1;
-                r1.source_rel_path = std::string(kSplashArcRelPath);
-                r1.target_rel_path = std::string(kSplash1EntryName);
-                r1.entry_name = std::string(kSplash1EntryName);
-                r1.orig_offset = off1;
-                r1.orig_slice = slice1;
-                r1.new_raw = patched_att01_img->EncodeBmp(kSplashOutputBpp);
-                r1.flags = menu_patch_format::kFlagBackupStandalone;
-                records.push_back(std::move(r1));
-                ++summary.splash_records;
-            }
-            {
-                menu_patch_format::MenuPatchRecordInput r2;
-                r2.source_rel_path = std::string(kSplashArcRelPath);
-                r2.target_rel_path = std::string(kSplash2EntryName);
-                r2.entry_name = std::string(kSplash2EntryName);
-                r2.orig_offset = off2;
-                r2.orig_slice = slice2;
-                r2.new_raw = patched_att02_img->EncodeBmp(kSplashOutputBpp);
-                r2.flags = menu_patch_format::kFlagBackupStandalone;
-                records.push_back(std::move(r2));
-                ++summary.splash_records;
-            }
+            records.push_back(MakeStandaloneRecord(
+                kSplashArcRelPath, kSplash1EntryName, off1, std::move(slice1),
+                patched_att01_img->EncodeBmp(kSplashOutputBpp)));
+            records.push_back(MakeStandaloneRecord(
+                kSplashArcRelPath, kSplash2EntryName, off2, std::move(slice2),
+                patched_att02_img->EncodeBmp(kSplashOutputBpp)));
+            summary.splash_records += 2u;
         } else {
             for (const SplashScreenSpec& spec : SplashScreenCatalog()) {
                 std::uint64_t off = 0u;
@@ -969,7 +962,7 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
                     menu_patch_format::ArcStatus::kOk) {
                     continue;
                 }
-                const Bytes slice(
+                Bytes slice(
                     splash_arc_bytes.begin() + static_cast<std::ptrdiff_t>(off),
                     splash_arc_bytes.begin() +
                         static_cast<std::ptrdiff_t>(off + sz));
@@ -984,15 +977,9 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
                     orig_att02_img = orig_img;
                     patched_att02_img = patched_img;
                 }
-                menu_patch_format::MenuPatchRecordInput rec;
-                rec.source_rel_path = std::string(kSplashArcRelPath);
-                rec.target_rel_path = std::string(spec.entry_name);
-                rec.entry_name = std::string(spec.entry_name);
-                rec.orig_offset = off;
-                rec.orig_slice = slice;
-                rec.new_raw = patched_img.EncodeBmp(kSplashOutputBpp);
-                rec.flags = menu_patch_format::kFlagBackupStandalone;
-                records.push_back(std::move(rec));
+                records.push_back(MakeStandaloneRecord(
+                    kSplashArcRelPath, spec.entry_name, off, std::move(slice),
+                    patched_img.EncodeBmp(kSplashOutputBpp)));
                 ++summary.splash_records;
             }
         }
@@ -1159,7 +1146,7 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
 
         // Load untouched interactive sprites needed for 1280x720 preview mockups:
         if (!options.previews_dir.empty()) {
-            constexpr std::array<std::string_view, 14> kPreviewHelperSprites = {
+            constexpr std::array<std::string_view, 13> kPreviewHelperSprites = {
                 "SGTitle000000",   "SGTitle000100",   "SGTitle000200",
                 "SGTitle000300",   "SGTitle000400",   "SGCnfgWnd000000",
                 "SGCnfgWnd200000", "SGCnfgWnd200100", "SGCnfgWnd200200",
@@ -1167,9 +1154,6 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
                 "SGDialog000100",
             };
             for (const std::string_view helper_name : kPreviewHelperSprites) {
-                if (helper_name.empty()) {
-                    continue;
-                }
                 if (auto e = load_sysgrp_entry(helper_name)) {
                     orig_sysgrp_imgs.emplace(std::string(helper_name),
                                              std::move(e->decoded.image));
@@ -1236,7 +1220,7 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
                         "Choice entry missing from data02502.arc: " +
                         item.entry_name);
                 }
-                const Bytes slice(
+                Bytes slice(
                     choice_arc_bytes.begin() + static_cast<std::ptrdiff_t>(off),
                     choice_arc_bytes.begin() +
                         static_cast<std::ptrdiff_t>(off + sz));
@@ -1249,15 +1233,9 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
                     patched_choice_imgs.emplace_back(item.entry_name,
                                                      std::move(plate));
                 }
-                menu_patch_format::MenuPatchRecordInput rec;
-                rec.source_rel_path = std::string(kChoiceArcRelPath);
-                rec.target_rel_path = item.entry_name;
-                rec.entry_name = item.entry_name;
-                rec.orig_offset = off;
-                rec.orig_slice = slice;
-                rec.new_raw = std::move(bmp32);
-                rec.flags = menu_patch_format::kFlagBackupStandalone;
-                records.push_back(std::move(rec));
+                records.push_back(MakeStandaloneRecord(
+                    kChoiceArcRelPath, item.entry_name, off, std::move(slice),
+                    std::move(bmp32)));
                 ++summary.choice_records;
             }
         }
@@ -1333,6 +1311,19 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
             summary.contact_sheet_files.push_back(p);
         };
 
+        auto append_sysgrp_row = [&orig_sysgrp_imgs, &patched_sysgrp_imgs](
+                                     std::vector<ComparisonRowSpec>& out,
+                                     std::string_view entry_name,
+                                     std::string label) {
+            const std::string key(entry_name);
+            const auto oit = orig_sysgrp_imgs.find(key);
+            const auto pit = patched_sysgrp_imgs.find(key);
+            if (oit != orig_sysgrp_imgs.end() &&
+                pit != patched_sysgrp_imgs.end()) {
+                out.push_back({std::move(label), oit->second, pit->second});
+            }
+        };
+
         // Sheet 1: Splash screens + Title + Locked CG
         {
             std::vector<ComparisonRowSpec> s1;
@@ -1346,11 +1337,7 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
             }
             for (const std::string_view k :
                  {kTitleBgEntryName, kLockedCgThumbEntryName}) {
-                const std::string ks(k);
-                if (orig_sysgrp_imgs.count(ks) && patched_sysgrp_imgs.count(ks)) {
-                    s1.push_back(
-                        {ks, orig_sysgrp_imgs[ks], patched_sysgrp_imgs[ks]});
-                }
+                append_sysgrp_row(s1, k, std::string(k));
             }
             if (!s1.empty()) {
                 save_sheet("01_splash_and_title.png",
@@ -1361,18 +1348,13 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
         // Sheet 2: Config Background + 12 Toggle Strips
         {
             std::vector<ComparisonRowSpec> s2;
-            const std::string bg_key(kConfigBgEntryName);
-            if (orig_sysgrp_imgs.count(bg_key) &&
-                patched_sysgrp_imgs.count(bg_key)) {
-                s2.push_back({bg_key, orig_sysgrp_imgs[bg_key],
-                              patched_sysgrp_imgs[bg_key]});
-            }
+            append_sysgrp_row(s2, kConfigBgEntryName,
+                              std::string(kConfigBgEntryName));
             for (const auto& spec : ConfigToggleStripCatalog()) {
-                const std::string k(spec.entry_name);
-                if (orig_sysgrp_imgs.count(k) && patched_sysgrp_imgs.count(k)) {
-                    s2.push_back({k + " (" + std::string(spec.label_en) + ")",
-                                  orig_sysgrp_imgs[k], patched_sysgrp_imgs[k]});
-                }
+                append_sysgrp_row(
+                    s2, spec.entry_name,
+                    std::string(spec.entry_name) + " (" +
+                        std::string(spec.label_en) + ")");
             }
             if (!s2.empty()) {
                 save_sheet("02_config_bg_and_toggles.png",
@@ -1384,11 +1366,10 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
         {
             std::vector<ComparisonRowSpec> s3;
             for (const auto& spec : ConfigVoicePortraitCatalog()) {
-                const std::string k(spec.entry_name);
-                if (orig_sysgrp_imgs.count(k) && patched_sysgrp_imgs.count(k)) {
-                    s3.push_back({k + " (" + std::string(spec.name_en) + ")",
-                                  orig_sysgrp_imgs[k], patched_sysgrp_imgs[k]});
-                }
+                append_sysgrp_row(
+                    s3, spec.entry_name,
+                    std::string(spec.entry_name) + " (" +
+                        std::string(spec.name_en) + ")");
             }
             if (!s3.empty()) {
                 save_sheet("03_config_voice_portraits.png",
@@ -1400,16 +1381,12 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
         {
             std::vector<ComparisonRowSpec> s4;
             for (const auto& spec : DialogPlateCatalog()) {
-                const std::string k(spec.entry_name);
-                if (orig_sysgrp_imgs.count(k) && patched_sysgrp_imgs.count(k)) {
-                    s4.push_back({k, orig_sysgrp_imgs[k], patched_sysgrp_imgs[k]});
-                }
+                append_sysgrp_row(s4, spec.entry_name,
+                                  std::string(spec.entry_name));
             }
             for (const auto& spec : MsgTooltipCatalog()) {
-                const std::string k(spec.entry_name);
-                if (orig_sysgrp_imgs.count(k) && patched_sysgrp_imgs.count(k)) {
-                    s4.push_back({k, orig_sysgrp_imgs[k], patched_sysgrp_imgs[k]});
-                }
+                append_sysgrp_row(s4, spec.entry_name,
+                                  std::string(spec.entry_name));
             }
             if (!s4.empty()) {
                 save_sheet("04_dialogs_and_tooltips.png",
@@ -1424,11 +1401,12 @@ MenuPatchBuildSummary MenuPatchBuilder::Build(
             const auto& tracks = MusicTrackCatalog();
             for (std::size_t i = 0u; i < tracks.size(); ++i) {
                 const std::string k(tracks[i].entry_name);
-                if (!patched_sysgrp_imgs.count(k)) {
+                const auto pit = patched_sysgrp_imgs.find(k);
+                if (pit == patched_sysgrp_imgs.end()) {
                     continue;
                 }
                 auto& bucket = (i < 21u) ? m1 : m2;
-                bucket.emplace_back(k, patched_sysgrp_imgs[k]);
+                bucket.emplace_back(k, pit->second);
             }
             if (!m1.empty()) {
                 save_sheet("05_music_tracks_01_21.png",

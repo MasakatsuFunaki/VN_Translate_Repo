@@ -46,18 +46,32 @@ public:
     // applies Gaussian KDE truncated strictly within `[script_begin, script_end)`
     // and renormalized by active kernel weight sum (eliminating endpoint clamping
     // distortion on line 0, line N-1, and short scripts where `N < window_size`).
+    // - If `out_model != nullptr`, receives the fitted `OlsModel` (invalid
+    //   fallback when `entries` is empty or fails OLS variance/count floors).
+    // - If `config.skip_h_scenes == true` and `precomputed_h_mask != nullptr`,
+    //   reuses `*precomputed_h_mask` instead of recomputing
+    //   `compute_h_scene_line_mask(entries)`; indices `>= precomputed_h_mask->size()`
+    //   are treated as unmasked (`false`) and entries beyond `entries.size()` are
+    //   ignored. When `config.skip_h_scenes == false`, `precomputed_h_mask` is ignored.
     std::vector<LineWeaknessScore> score_entries(
         const std::vector<ScriptEntry>& entries,
-        OlsModel* out_model = nullptr) const;
+        OlsModel* out_model = nullptr,
+        const std::vector<bool>* precomputed_h_mask = nullptr) const;
 
     // Ranks non-overlapping candidate windows of length
     // `effective_w = min(config.window_size, segment_len)`:
     // - When `config.skip_h_scenes == true`, treats sustained H-scene spans
-    //   (`detect_h_scene_spans(entries)`) as hard barriers, evaluating candidate
-    //   windows strictly inside maximal non-H intervals so zero returned windows
-    //   overlap a sustained H-scene span while shorter non-H scenes adjacent to
-    //   an H-scene still surface their defect windows. Short non-H dirty/crude
-    //   banter outside sustained H-spans is never suppressed.
+    //   (`detect_h_scene_spans(entries)`, or `*precomputed_h_mask` when non-null)
+    //   as hard barriers, evaluating candidate windows strictly inside maximal
+    //   non-H intervals so zero returned windows overlap a sustained H-scene span
+    //   while shorter non-H scenes adjacent to an H-scene still surface their
+    //   defect windows. Short non-H dirty/crude banter outside sustained H-spans
+    //   is never suppressed. If `precomputed_h_mask` is shorter than `entries.size()`,
+    //   trailing indices are treated as unmasked (`false`).
+    // - When `config.skip_h_scenes == false`, `precomputed_h_mask` is ignored for
+    //   scoring, baseline statistics, and candidate window intervals.
+    // - If `out_scores != nullptr`, receives the per-line scores (cleared when
+    //   `entries` is empty). If `out_model != nullptr`, receives the fitted `OlsModel`.
     // - Never returns a window with `energy <= 0.0` or `z_score < config.z_threshold`
     //   (a 100%-clean corpus returns an empty vector, never a bogus offset-0 window).
     // - Ranks candidates monotonically by `z_score = kde_z + kCusumCombinedZWeight * cusum_peak`
@@ -65,7 +79,9 @@ public:
     // - Caps returned windows at `config.max_windows` when `config.max_windows > 0`.
     std::vector<HotspotWindow> select_hotspots(
         const std::vector<ScriptEntry>& entries,
-        std::vector<LineWeaknessScore>* out_scores = nullptr) const;
+        std::vector<LineWeaknessScore>* out_scores = nullptr,
+        OlsModel* out_model = nullptr,
+        const std::vector<bool>* precomputed_h_mask = nullptr) const;
 
     // Evaluates whether accepted improvements inside `[window_offset,
     // window_offset + window_len)` warrant expanding to immediate left and/or

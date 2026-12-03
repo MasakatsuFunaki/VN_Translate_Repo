@@ -609,48 +609,44 @@ bool IsPaddedBadgeWithoutCornerBrackets(const char* src, std::size_t len) noexce
     if (src == nullptr || len == 0u) {
         return false;
     }
-    struct ByteSpan {
-        std::size_t off = 0u;
-        std::size_t sz = 0u;
+    auto step_unit = [src, len](std::size_t& pos) noexcept -> bool {
+        const auto b0 = static_cast<unsigned char>(src[pos]);
+        if (IsCp932Lead(b0) && pos + 1u < len) {
+            const bool ws = (b0 == kCp932PunctLead &&
+                             static_cast<unsigned char>(src[pos + 1u]) ==
+                                 kCp932IdeographicSpaceTrail);
+            pos += 2u;
+            return ws;
+        }
+        const bool ws = IsAsciiSpaceChar(src[pos]);
+        ++pos;
+        return ws;
     };
-    std::vector<ByteSpan> spans;
-    spans.reserve(len);
-    for (std::size_t i = 0u; i < len;) {
-        const auto b = static_cast<unsigned char>(src[i]);
-        if (IsCp932Lead(b) && i + 1u < len) {
-            spans.push_back({i, 2u});
-            i += 2u;
-        } else {
-            spans.push_back({i, 1u});
-            ++i;
+
+    std::size_t i = 0u;
+    std::size_t first_non_ws = 0u;
+    while (i < len) {
+        const std::size_t unit_start = i;
+        if (!step_unit(i)) {
+            first_non_ws = unit_start;
+            break;
         }
     }
-    auto is_ws = [&](const ByteSpan& sp) noexcept {
-        if (sp.sz == 1u) {
-            return IsAsciiSpaceChar(src[sp.off]);
-        }
-        return static_cast<unsigned char>(src[sp.off]) == kCp932PunctLead &&
-               static_cast<unsigned char>(src[sp.off + 1u]) == kCp932IdeographicSpaceTrail;
-    };
-    std::size_t lo = 0u;
-    std::size_t hi = spans.size();
-    while (lo < hi && is_ws(spans[lo])) {
-        ++lo;
-    }
-    while (lo < hi && is_ws(spans[hi - 1u])) {
-        --hi;
-    }
-    if (lo == 0u || hi == spans.size() || lo >= hi) {
+    if (first_non_ws == 0u) {
         return false;
     }
-    if (spans[lo].sz == 2u &&
-        static_cast<unsigned char>(src[spans[lo].off]) == kCp932PunctLead) {
-        const auto trail = static_cast<unsigned char>(src[spans[lo].off + 1u]);
+    if (first_non_ws + 1u < len &&
+        static_cast<unsigned char>(src[first_non_ws]) == kCp932PunctLead) {
+        const auto trail = static_cast<unsigned char>(src[first_non_ws + 1u]);
         if (trail == kCp932KagiOpenTrail || trail == kCp932NijuuOpenTrail) {
             return false;
         }
     }
-    return true;
+    bool last_was_ws = false;
+    while (i < len) {
+        last_was_ws = step_unit(i);
+    }
+    return last_was_ws;
 }
 
 struct LookupOutcome {
@@ -681,56 +677,40 @@ LookupOutcome LookupCatalogEntry(const char* src,
     ++g_counters.hook_hits;
 
     const std::string key(src, src_len);
-    std::string norm;
+    const std::string norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
     const std::string* en = nullptr;
 
-    if (!use_stream_context ||
-        key.find(translator_logic::kContextKeySeparator) != std::string::npos) {
-        norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
+    const bool can_use_stream =
+        use_stream_context &&
+        key.find(translator_logic::kContextKeySeparator) == std::string::npos;
+    const bool is_main_stream =
+        can_use_stream &&
+        (box != nullptr ? IsMainDialogueSurface(*box)
+                        : !IsPaddedBadgeWithoutCornerBrackets(src, src_len));
+    const bool is_backlog =
+        can_use_stream && !is_main_stream && box != nullptr && IsBacklogSurface(*box);
+
+    if (is_main_stream) {
+        const std::string_view prev_norm =
+            g_dialogueRing.ObserveMainDialogueTurn(norm);
         en = translator_logic::FindTranslationContextual(
-            g_translations, {}, key, norm, &outcome.was_context_hit, &outcome.was_norm_hit);
+            g_translations,
+            prev_norm,
+            key,
+            norm,
+            &outcome.was_context_hit,
+            &outcome.was_norm_hit);
+        if (en != nullptr && !norm.empty()) {
+            g_lastResolvedMainBox.Record(norm, *en);
+        }
     } else {
-        norm = translator_logic::NormalizeCp932LookupKey(src, src_len);
-        if (box != nullptr) {
-            if (IsMainDialogueSurface(*box)) {
-                const std::string_view prev_norm =
-                    g_dialogueRing.ObserveMainDialogueTurn(norm);
-                en = translator_logic::FindTranslationContextual(
-                    g_translations,
-                    prev_norm,
-                    key,
-                    norm,
-                    &outcome.was_context_hit,
-                    &outcome.was_norm_hit);
-                if (en != nullptr && !norm.empty()) {
-                    g_lastResolvedMainBox.Record(norm, *en);
-                }
-            } else if (IsBacklogSurface(*box)) {
-                if (!norm.empty()) {
-                    en = g_lastResolvedMainBox.Find(norm);
-                    if (en != nullptr) {
-                        outcome.was_norm_hit = (norm.size() != src_len);
-                    }
-                }
-                if (en == nullptr) {
-                    en = translator_logic::FindTranslationContextual(
-                        g_translations,
-                        {},
-                        key,
-                        norm,
-                        &outcome.was_context_hit,
-                        &outcome.was_norm_hit);
-                }
-            } else {
-                en = translator_logic::FindTranslationContextual(
-                    g_translations,
-                    {},
-                    key,
-                    norm,
-                    &outcome.was_context_hit,
-                    &outcome.was_norm_hit);
+        if (is_backlog && !norm.empty()) {
+            en = g_lastResolvedMainBox.Find(norm);
+            if (en != nullptr) {
+                outcome.was_norm_hit = (norm.size() != src_len);
             }
-        } else if (IsPaddedBadgeWithoutCornerBrackets(src, src_len)) {
+        }
+        if (en == nullptr) {
             en = translator_logic::FindTranslationContextual(
                 g_translations,
                 {},
@@ -738,19 +718,6 @@ LookupOutcome LookupCatalogEntry(const char* src,
                 norm,
                 &outcome.was_context_hit,
                 &outcome.was_norm_hit);
-        } else {
-            const std::string_view prev_norm =
-                g_dialogueRing.ObserveMainDialogueTurn(norm);
-            en = translator_logic::FindTranslationContextual(
-                g_translations,
-                prev_norm,
-                key,
-                norm,
-                &outcome.was_context_hit,
-                &outcome.was_norm_hit);
-            if (en != nullptr && !norm.empty()) {
-                g_lastResolvedMainBox.Record(norm, *en);
-            }
         }
     }
 
@@ -912,6 +879,26 @@ const char* TranslateTextInner(const char* src) {
 }
 
 __declspec(noinline)
+translator_logic::FvpLayoutResult LayoutAndRecordHit(
+    const LookupOutcome& outcome,
+    const translator_logic::FvpTextBoxMetrics& box,
+    translator_logic::IFvpGlyphMeasurer* custom_measurer) {
+    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> owned_measurer;
+    translator_logic::IFvpGlyphMeasurer* measurer = custom_measurer;
+    if (measurer == nullptr) {
+        owned_measurer = AcquireRuntimeMeasurer();
+        measurer = owned_measurer.get();
+    }
+
+    translator_logic::FvpLayoutResult layout =
+        translator_logic::LayoutEnglishForFvpBox(outcome.translated_en, box, *measurer);
+    RecordLayoutTelemetry(box, layout);
+    EmitLookupLogs(outcome,
+                   layout.wrapped_cp932_text.data(),
+                   layout.wrapped_cp932_text.size());
+    return layout;
+}
+
 void OnTextPrintInner(void* text_obj,
                       const char* src,
                       favorite_runtime::OriginalTextPrintFn orig_fn,
@@ -954,19 +941,8 @@ void OnTextPrintInner(void* text_obj,
         return;
     }
 
-    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> owned_measurer;
-    translator_logic::IFvpGlyphMeasurer* measurer = custom_measurer;
-    if (measurer == nullptr) {
-        owned_measurer = AcquireRuntimeMeasurer();
-        measurer = owned_measurer.get();
-    }
-
     const translator_logic::FvpLayoutResult layout =
-        translator_logic::LayoutEnglishForFvpBox(outcome.translated_en, box, *measurer);
-    RecordLayoutTelemetry(box, layout);
-    EmitLookupLogs(outcome,
-                   layout.wrapped_cp932_text.data(),
-                   layout.wrapped_cp932_text.size());
+        LayoutAndRecordHit(outcome, box, custom_measurer);
 
     InvokeOrigWithTemporaryStyle(text_obj,
                                  &layout.chosen_style,
@@ -1360,18 +1336,7 @@ bool FavoriteLayoutTextForBox(
         return false;
     }
 
-    std::shared_ptr<translator_logic::GdiFvpGlyphMeasurer> owned_measurer;
-    translator_logic::IFvpGlyphMeasurer* measurer = custom_measurer;
-    if (measurer == nullptr) {
-        owned_measurer = AcquireRuntimeMeasurer();
-        measurer = owned_measurer.get();
-    }
-
-    out = translator_logic::LayoutEnglishForFvpBox(outcome.translated_en, box, *measurer);
-    RecordLayoutTelemetry(box, out);
-    EmitLookupLogs(outcome,
-                   out.wrapped_cp932_text.data(),
-                   out.wrapped_cp932_text.size());
+    out = LayoutAndRecordHit(outcome, box, custom_measurer);
     return true;
 }
 

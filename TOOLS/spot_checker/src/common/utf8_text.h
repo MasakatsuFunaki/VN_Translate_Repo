@@ -87,7 +87,8 @@ bool is_pure_silence_or_punctuation(std::string_view text) noexcept;
 // U+2026 ('…'), U+2500 ('─'), or U+FF01..U+FF65 ('！', '？', '（', '）', '～', etc.).
 bool has_cjk_or_fullwidth_punctuation(std::string_view text) noexcept;
 
-// ASCII whitespace (' ', '\t', '\r', '\n') trimming helpers.
+// ASCII whitespace (' ', '\t', '\r', '\n') trimming and UTF-8 BOM stripping.
+std::string_view strip_utf8_bom(std::string_view text) noexcept;
 std::string_view trim_ascii_view(std::string_view text) noexcept;
 std::string trim_ascii(std::string_view text);
 std::string trim_left_ascii(std::string_view text);
@@ -100,6 +101,14 @@ std::string trim_unicode(std::string_view text);
 // Lowercases ASCII 'A'..'Z' -> 'a'..'z', leaving all other bytes (including
 // UTF-8 continuation/lead bytes >= 0x80) unchanged.
 std::string to_lower_ascii(std::string_view text);
+
+// Zero-allocation ASCII case-insensitive comparison predicates ('A'..'Z' folded
+// to 'a'..'z'; bytes >= 0x80 compared verbatim).
+bool equals_ascii_ci(std::string_view lhs, std::string_view rhs) noexcept;
+bool starts_with_ascii_ci(std::string_view text,
+                          std::string_view prefix) noexcept;
+bool ends_with_ascii_ci(std::string_view text,
+                        std::string_view suffix) noexcept;
 
 // Returns true for ASCII alphanumeric ('a'..'z', 'A'..'Z', '0'..'9') and any
 // non-ASCII UTF-8 byte (>= 0x80), preventing false word boundaries inside

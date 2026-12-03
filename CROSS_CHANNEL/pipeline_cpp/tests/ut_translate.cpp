@@ -1184,6 +1184,66 @@ TEST(TranslateCoreHelpers, SanitizeAsciiPostprocessAndCleanTranslatedLine) {
         EXPECT_EQ(cleaned, tc.expected);
         EXPECT_TRUE(crc::utf8_to_cp932_strict(cleaned).has_value()) << cleaned;
     }
+
+    // Ill-formed UTF-8 poison/desynchronization seams: malformed non-continuation
+    // bytes and overlong sequences must NEVER launder into clean ASCII, while valid
+    // 3-byte punctuation following a stray lead byte must still fold without desync.
+    struct MalformedUtf8SeamCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view raw_en;
+        std::string_view expected_sanitized;
+        std::string_view expected_cleaned;
+    };
+    constexpr MalformedUtf8SeamCase kMalformedSeams[] = {
+        {
+            "overlong_4byte_u2015_never_launders_to_ascii_dash",
+            "「テスト」",
+            "\"\xF0\x82\x80\x95\"",
+            "\"\xF0\x82\x80\x95\"",
+            "\"\xF0\x82\x80\x95\"",
+        },
+        {
+            "non_continuation_trail_bytes_never_launder_to_u2015",
+            "「テスト」",
+            "\"\xE2@U\"",
+            "\"\xE2@U\"",
+            "\"\xE2@U\"",
+        },
+        {
+            "non_continuation_trail_bytes_never_launder_to_u300c",
+            "「テスト」",
+            "\"\xE3@L\"",
+            "\"\xE3@L\"",
+            "\"\xE3@L\"",
+        },
+        {
+            "stray_lead_byte_before_valid_horizontal_bar_does_not_desync",
+            "「テスト」",
+            "\"\xE2\xE2\x80\x95\"",
+            "\"\xE2--\"",
+            "\"\xE2--\"",
+        },
+        {
+            "stray_lead_byte_before_valid_corner_quotes_does_not_desync",
+            "テスト",
+            "\xE2\xE3\x80\x8CHi\xE3\x80\x8D",
+            "\xE2\xE3\x80\x8CHi\xE3\x80\x8D",
+            "\xE2\"Hi\"",
+        },
+    };
+    for (const MalformedUtf8SeamCase& tc : kMalformedSeams) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(tr::sanitize_ascii(std::string(tc.raw_en)), tc.expected_sanitized);
+        const std::string cleaned =
+            tr::clean_translated_line(std::string(tc.jp), std::string(tc.raw_en));
+        EXPECT_EQ(cleaned, tc.expected_cleaned);
+        std::string reject_reason;
+        EXPECT_FALSE(tr::validate_line_translation(
+            std::string(tc.jp), cleaned, &reject_reason));
+        EXPECT_EQ(reject_reason, "contains non-CP932 characters");
+        EXPECT_TRUE(tr::is_failed_entry(std::string(tc.jp), cleaned));
+    }
 }
 
 TEST(TranslateCoreHelpers, PromptEscapingTokenClampingAndUserPromptFraming) {

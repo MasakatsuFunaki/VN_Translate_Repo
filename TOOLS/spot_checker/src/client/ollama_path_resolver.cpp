@@ -477,9 +477,8 @@ static bool try_extract_manifest_info(const fs::path& manifest_path,
         return false;
     }
 
-    const std::string manifests_name =
-        to_lower_ascii(path_to_utf8(manifests_dir.filename()));
-    if (manifests_name != kManifestsDirLower) {
+    if (!equals_ascii_ci(path_to_utf8(manifests_dir.filename()),
+                         kManifestsDirLower)) {
         return false;
     }
 
@@ -494,10 +493,8 @@ static bool try_extract_manifest_info(const fs::path& manifest_path,
     }
 
     out_models_dir = strip_trailing_separator(manifests_dir.parent_path());
-    const std::string reg_lower = to_lower_ascii(registry);
-    const std::string ns_lower = to_lower_ascii(ns);
-    if (reg_lower == kDefaultRegistryLower) {
-        if (ns_lower == kDefaultLibraryNamespaceLower) {
+    if (equals_ascii_ci(registry, kDefaultRegistryLower)) {
+        if (equals_ascii_ci(ns, kDefaultLibraryNamespaceLower)) {
             out_pinned_model = model + ":" + tag;
         } else {
             out_pinned_model = ns + "/" + model + ":" + tag;
@@ -541,9 +538,8 @@ Result<ResolvedOllamaSpec> resolve_local_llm_spec(
     const fs::path target_path = resolve_target_path(trimmed, options, store);
     const std::string target_utf8 = path_to_utf8(target_path);
 
-    const std::string ext_lower =
-        to_lower_ascii(path_to_utf8(target_path.extension()));
-    if (ext_lower == kGgufExtLower && !store.is_directory(target_path)) {
+    if (equals_ascii_ci(path_to_utf8(target_path.extension()), kGgufExtLower) &&
+        !store.is_directory(target_path)) {
         return Result<ResolvedOllamaSpec>::failure(
             ErrorCode::InvalidArgument,
             "raw .gguf files are not supported directly (automatic 'ollama "
@@ -615,9 +611,7 @@ Result<ResolvedOllamaSpec> resolve_local_llm_spec(
                 "manifests/ and blobs/)");
     }
 
-    const std::string filename_lower =
-        to_lower_ascii(path_to_utf8(target_path.filename()));
-    if (filename_lower == kOllamaExeLower) {
+    if (equals_ascii_ci(path_to_utf8(target_path.filename()), kOllamaExeLower)) {
         ResolvedOllamaSpec spec;
         spec.mode = OllamaLaunchMode::ManagedProcess;
         spec.ollama_exe = target_path;

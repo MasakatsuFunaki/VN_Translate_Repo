@@ -64,50 +64,41 @@ void ZeroThoughtCircuitBreaker::check_response(std::string_view model,
                                                std::size_t slice_size,
                                                bool content_blocked,
                                                std::int64_t thought_tokens) {
-    if (!is_top_level || content_blocked) {
+    if (!is_top_level || content_blocked ||
+        !is_guarded_thinking_mode(model, thinking_level)) {
         return;
     }
-    if (!is_guarded_thinking_mode(model, thinking_level)) {
+    if (thought_tokens > kZeroThoughtThreshold) {
+        consecutive_top_level_zero_thoughts_ = kClearedZeroThoughtStreak;
         return;
     }
 
-    const std::string normalized_level = normalize_thinking_level(thinking_level);
     if (top_level_batches_completed_ == kInitialTopLevelBatchCount) {
-        if (slice_size >= kMinInitialBatchSliceForThoughtCheck &&
-            thought_tokens <= kZeroThoughtThreshold) {
+        if (slice_size >= kMinInitialBatchSliceForThoughtCheck) {
             throw LlmZeroThoughtError(
                 "Gemini 4 model '" + std::string(model) +
                 "' returned 0 thought tokens on initial top-level batch "
                 "(slice_size=" + std::to_string(slice_size) +
-                ") despite thinkingLevel=" + normalized_level);
-        }
-        if (thought_tokens > kZeroThoughtThreshold) {
-            consecutive_top_level_zero_thoughts_ = kClearedZeroThoughtStreak;
+                ") despite thinkingLevel=" +
+                normalize_thinking_level(thinking_level));
         }
         return;
     }
 
-    if (slice_size >= kMinSubsequentBatchSliceForThoughtCheck) {
-        if (thought_tokens <= kZeroThoughtThreshold) {
-            ++consecutive_top_level_zero_thoughts_;
-            if (consecutive_top_level_zero_thoughts_ >=
-                kConsecutiveZeroThoughtBatchLimit) {
-                throw LlmZeroThoughtError(
-                    "Gemini 4 model '" + std::string(model) + "' returned 0 "
-                    "thought tokens on " +
-                    std::to_string(consecutive_top_level_zero_thoughts_) +
-                    " consecutive top-level batches (slice_size=" +
-                    std::to_string(slice_size) +
-                    ") despite thinkingLevel=" + normalized_level);
-            }
-            return;
-        }
-        consecutive_top_level_zero_thoughts_ = kClearedZeroThoughtStreak;
+    if (slice_size < kMinSubsequentBatchSliceForThoughtCheck) {
         return;
     }
 
-    if (thought_tokens > kZeroThoughtThreshold) {
-        consecutive_top_level_zero_thoughts_ = kClearedZeroThoughtStreak;
+    ++consecutive_top_level_zero_thoughts_;
+    if (consecutive_top_level_zero_thoughts_ >=
+        kConsecutiveZeroThoughtBatchLimit) {
+        throw LlmZeroThoughtError(
+            "Gemini 4 model '" + std::string(model) + "' returned 0 "
+            "thought tokens on " +
+            std::to_string(consecutive_top_level_zero_thoughts_) +
+            " consecutive top-level batches (slice_size=" +
+            std::to_string(slice_size) + ") despite thinkingLevel=" +
+            normalize_thinking_level(thinking_level));
     }
 }
 

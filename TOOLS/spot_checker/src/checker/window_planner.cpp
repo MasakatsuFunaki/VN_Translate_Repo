@@ -220,7 +220,8 @@ std::set<int> compute_editable_ids(
     bool review_all_in_window,
     bool skip_h_scenes,
     const std::set<std::size_t>& repaired_indices,
-    const std::vector<bool>* h_scene_mask) {
+    const std::vector<bool>* h_scene_mask,
+    const std::unordered_set<std::size_t>* extra_suspect_globals) {
     std::set<int> editable;
     if (slice.target.empty()) {
         return editable;
@@ -247,10 +248,13 @@ std::set<int> compute_editable_ids(
             continue;
         }
         const std::size_t g_idx = slice.target[i].global_index;
-        if (g_idx >= novel_scores.size()) {
-            continue;
-        }
-        if (novel_scores[g_idx].total_score < kEditableSuspectScoreThreshold) {
+        const bool score_suspect =
+            g_idx < novel_scores.size() &&
+            novel_scores[g_idx].total_score >= kEditableSuspectScoreThreshold;
+        const bool extra_suspect =
+            extra_suspect_globals != nullptr &&
+            extra_suspect_globals->count(g_idx) != 0U;
+        if (!score_suspect && !extra_suspect) {
             continue;
         }
         if (i > 0 && !locked[i - 1]) {

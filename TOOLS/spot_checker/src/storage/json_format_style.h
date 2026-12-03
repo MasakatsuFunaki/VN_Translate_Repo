@@ -15,6 +15,12 @@
 #include <unordered_map>
 #include <vector>
 
+namespace boost {
+namespace json {
+class value;
+}  // namespace json
+}  // namespace boost
+
 namespace spot_checker {
 
 struct JsonFormatStyle {
@@ -27,6 +33,13 @@ struct JsonFormatStyle {
 // the first indented line, or 0 for compact single-line JSON), CRLF vs LF line
 // endings, and whether `raw_json` ends with a newline.
 JsonFormatStyle detect_json_format_style(std::string_view raw_json) noexcept;
+
+// Serializes an arbitrary `boost::json::value` tree formatted according to
+// `style` (`{}` / `[]` empty containers, `": "` key separators, recursive space
+// indentation when `indent_spaces > 0` or compact single-line when `<= 0`,
+// LF/CRLF line endings, and optional trailing newline).
+std::string serialize_json_value(const boost::json::value& val,
+                                 const JsonFormatStyle& style = {});
 
 // Insertion-order-preserving `jp -> en` string dictionary for
 // `translation_cache_*.json` files so spot-check updates never reshuffle diffs.

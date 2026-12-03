@@ -44,7 +44,6 @@ constexpr std::size_t kBackslashEscapeBytes = 2;
 constexpr std::size_t kSymmetricAsciiPairBytes = 2;
 constexpr std::size_t kMinSingleWordRomajiBytes = 4;
 constexpr std::size_t kMaxSingleWordRomajiBytes = 14;
-constexpr std::size_t kEstimatedBytesPerJpCp = 2;
 constexpr std::size_t kMinRepeatedMoanPairCount = 2;
 constexpr std::size_t kMinElongatedRepeatTwo = 2;
 constexpr std::size_t kMinElongatedRepeatThree = 3;
@@ -199,35 +198,6 @@ bool starts_with_sv(std::string_view text, std::string_view prefix) noexcept {
 bool ends_with_sv(std::string_view text, std::string_view suffix) noexcept {
     return text.size() >= suffix.size() &&
            text.compare(text.size() - suffix.size(), suffix.size(), suffix) == 0;
-}
-
-bool starts_with_ascii_ci(std::string_view text, std::string_view prefix) noexcept {
-    if (text.size() < prefix.size()) {
-        return false;
-    }
-    for (std::size_t i = 0; i < prefix.size(); ++i) {
-        if (lower_ascii_char(text[i]) != lower_ascii_char(prefix[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool ends_with_ascii_ci(std::string_view text, std::string_view suffix) noexcept {
-    if (text.size() < suffix.size()) {
-        return false;
-    }
-    const std::size_t offset = text.size() - suffix.size();
-    for (std::size_t i = 0; i < suffix.size(); ++i) {
-        if (lower_ascii_char(text[offset + i]) != lower_ascii_char(suffix[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool equals_ascii_ci(std::string_view a, std::string_view b) noexcept {
-    return a.size() == b.size() && starts_with_ascii_ci(a, b);
 }
 
 bool is_horizontal_trim_cp(char32_t cp) noexcept {
@@ -661,123 +631,92 @@ std::string strip_echoed_speaker_labels(std::string_view raw_body,
     return current;
 }
 
+constexpr char32_t kStreamBoundaryCp = 0xFFFFFFFFU;
+
 bool is_jp_interjection_open_boundary(char32_t cp) noexcept {
-    return cp == U'「' || cp == U'『' || cp == U'（' || cp == U'(' ||
-           cp == U'、' || cp == U'。' || cp == U'…' || cp == U'・' ||
-           cp == U'！' || cp == U'？' || cp == U'!' || cp == U'?' ||
-           cp == U'ー' || cp == U'〜' || cp == U'～' || cp == U'っ' ||
-           is_trim_cp(cp);
+    return cp == kStreamBoundaryCp || cp == U'「' || cp == U'『' ||
+           cp == U'（' || cp == U'(' || cp == U'、' || cp == U'。' ||
+           cp == U'…' || cp == U'・' || cp == U'！' || cp == U'？' ||
+           cp == U'!' || cp == U'?' || cp == U'ー' || cp == U'〜' ||
+           cp == U'～' || cp == U'っ' || is_trim_cp(cp);
 }
 
 bool is_jp_interjection_close_boundary(char32_t cp) noexcept {
-    return cp == U'」' || cp == U'』' || cp == U'）' || cp == U')' ||
-           cp == U'、' || cp == U'。' || cp == U'…' || cp == U'・' ||
-           cp == U'！' || cp == U'？' || cp == U'!' || cp == U'?' ||
-           cp == U'ー' || cp == U'〜' || cp == U'～' || cp == U'♡' ||
-           cp == U'♥' || cp == U'♪' || is_trim_cp(cp);
+    return cp == kStreamBoundaryCp || cp == U'」' || cp == U'』' ||
+           cp == U'）' || cp == U')' || cp == U'、' || cp == U'。' ||
+           cp == U'…' || cp == U'・' || cp == U'！' || cp == U'？' ||
+           cp == U'!' || cp == U'?' || cp == U'ー' || cp == U'〜' ||
+           cp == U'～' || cp == U'♡' || cp == U'♥' || cp == U'♪' ||
+           is_trim_cp(cp);
 }
 
-std::size_t consume_char_run(std::string_view w,
-                             std::size_t& pos,
-                             char target) noexcept {
-    const std::size_t start = pos;
-    while (pos < w.size() && lower_ascii_char(w[pos]) == target) {
-        ++pos;
-    }
-    return pos - start;
-}
-
-bool is_elongated_erotic_word(std::string_view w) noexcept {
-    {
-        std::size_t p = 0;
-        const std::size_t a_cnt = consume_char_run(w, p, 'a');
-        const std::size_t g_cnt = consume_char_run(w, p, 'g');
-        const std::size_t h_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && a_cnt >= 1U && g_cnt >= 1U &&
-            h_cnt >= kMinElongatedRepeatThree) {
-            return true;
-        }
-    }
-    {
-        std::size_t p = 0;
-        const std::size_t k_cnt = consume_char_run(w, p, 'k');
-        const std::size_t u_cnt = consume_char_run(w, p, 'u');
-        const std::size_t h_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && k_cnt >= 1U && u_cnt >= 1U &&
-            (h_cnt >= kMinElongatedRepeatThree ||
-             (u_cnt >= kMinElongatedRepeatTwo &&
-              h_cnt >= kMinElongatedRepeatTwo))) {
-            return true;
-        }
-    }
-    {
-        std::size_t p = 0;
-        const std::size_t h1_cnt = consume_char_run(w, p, 'h');
-        const std::size_t a_cnt = consume_char_run(w, p, 'a');
-        const std::size_t h2_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && h1_cnt >= 1U &&
-            ((h2_cnt >= 1U &&
-              (a_cnt >= kMinElongatedRepeatThree ||
-               h2_cnt >= kMinElongatedRepeatThree ||
-               (a_cnt >= kMinElongatedRepeatTwo &&
-                h2_cnt >= kMinElongatedRepeatTwo))) ||
-             (h2_cnt == 0U && a_cnt >= kMinElongatedRepeatThree))) {
-            return true;
-        }
-    }
-    {
-        std::size_t p = 0;
-        const std::size_t a_cnt = consume_char_run(w, p, 'a');
-        const std::size_t h_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && a_cnt >= 1U && h_cnt >= 1U &&
-            (a_cnt >= kMinElongatedRepeatThree ||
-             h_cnt >= kMinElongatedRepeatThree)) {
-            return true;
-        }
-    }
-    {
-        std::size_t p = 0;
-        static_cast<void>(consume_char_run(w, p, 'h'));
-        const std::size_t n_cnt = consume_char_run(w, p, 'n');
-        const std::size_t g_cnt = consume_char_run(w, p, 'g');
-        const std::size_t h_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && n_cnt >= 1U && g_cnt >= 1U && h_cnt >= 1U) {
-            return true;
-        }
-    }
-    {
-        std::size_t p = 0;
-        const std::size_t m_cnt = consume_char_run(w, p, 'm');
-        const std::size_t p_cnt = consume_char_run(w, p, 'p');
-        const std::size_t h_cnt = consume_char_run(w, p, 'h');
-        if (p == w.size() && m_cnt >= kMinElongatedRepeatTwo &&
-            p_cnt >= 1U && h_cnt >= 1U) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool has_elongated_erotic_vocalization_en(std::string_view en_body) noexcept {
-    std::size_t i = 0;
-    while (i < en_body.size()) {
-        while (i < en_body.size() && !is_ascii_alpha(en_body[i])) {
-            ++i;
-        }
-        const std::size_t start = i;
-        while (i < en_body.size() && is_ascii_alpha(en_body[i])) {
-            ++i;
-        }
-        if (i > start &&
-            is_elongated_erotic_word(en_body.substr(start, i - start))) {
-            return true;
-        }
-    }
-    return false;
-}
-
-bool has_repeated_moan_pair_en(std::string_view en_body) noexcept {
+struct CharRun {
+    char ch = '\0';
     std::size_t count = 0;
+};
+
+// Single-pass Run-Length Quotient Automaton over lowercase ASCII letters:
+// every accepted elongated vocalization decomposes into 2..4 maximal runs.
+bool is_elongated_erotic_word(std::string_view w) noexcept {
+    constexpr std::size_t kMaxAcceptedRuns = 4;
+    std::array<CharRun, kMaxAcceptedRuns> runs{};
+    std::size_t n_runs = 0;
+    for (char raw : w) {
+        const char ch = lower_ascii_char(raw);
+        if (n_runs > 0U && runs[n_runs - 1U].ch == ch) {
+            ++runs[n_runs - 1U].count;
+            continue;
+        }
+        if (n_runs == kMaxAcceptedRuns) {
+            return false;
+        }
+        runs[n_runs++] = CharRun{ch, 1U};
+    }
+
+    if (n_runs == 2U) {
+        if (runs[0].ch == 'h' && runs[1].ch == 'a') {
+            return runs[1].count >= kMinElongatedRepeatThree;
+        }
+        if (runs[0].ch == 'a' && runs[1].ch == 'h') {
+            return runs[0].count >= kMinElongatedRepeatThree ||
+                   runs[1].count >= kMinElongatedRepeatThree;
+        }
+        return false;
+    }
+    if (n_runs == 3U) {
+        if (runs[0].ch == 'a' && runs[1].ch == 'g' && runs[2].ch == 'h') {
+            return runs[2].count >= kMinElongatedRepeatThree;
+        }
+        if (runs[0].ch == 'k' && runs[1].ch == 'u' && runs[2].ch == 'h') {
+            return runs[2].count >= kMinElongatedRepeatThree ||
+                   (runs[1].count >= kMinElongatedRepeatTwo &&
+                    runs[2].count >= kMinElongatedRepeatTwo);
+        }
+        if (runs[0].ch == 'h' && runs[1].ch == 'a' && runs[2].ch == 'h') {
+            return runs[1].count >= kMinElongatedRepeatThree ||
+                   runs[2].count >= kMinElongatedRepeatThree ||
+                   (runs[1].count >= kMinElongatedRepeatTwo &&
+                    runs[2].count >= kMinElongatedRepeatTwo);
+        }
+        if (runs[0].ch == 'n' && runs[1].ch == 'g' && runs[2].ch == 'h') {
+            return true;
+        }
+        if (runs[0].ch == 'm' && runs[1].ch == 'p' && runs[2].ch == 'h') {
+            return runs[0].count >= kMinElongatedRepeatTwo;
+        }
+        return false;
+    }
+    if (n_runs == 4U) {
+        return runs[0].ch == 'h' && runs[1].ch == 'n' && runs[2].ch == 'g' &&
+               runs[3].ch == 'h';
+    }
+    return false;
+}
+
+// Banana-Split fused `[A-Za-z]+` scan evaluating both elongated vocalizations
+// and repeated short moan pairs in a single pass over `en_body`.
+bool has_erotic_vocal_pattern_en(std::string_view en_body) noexcept {
+    std::size_t moan_count = 0;
     std::size_t i = 0;
     while (i < en_body.size()) {
         while (i < en_body.size() && !is_ascii_alpha(en_body[i])) {
@@ -791,10 +730,13 @@ bool has_repeated_moan_pair_en(std::string_view en_body) noexcept {
             break;
         }
         const std::string_view token = en_body.substr(start, i - start);
+        if (is_elongated_erotic_word(token)) {
+            return true;
+        }
         for (const std::string_view moan : kEnglishRepeatedMoanWords) {
             if (equals_ascii_ci(token, moan)) {
-                ++count;
-                if (count >= kMinRepeatedMoanPairCount) {
+                ++moan_count;
+                if (moan_count >= kMinRepeatedMoanPairCount) {
                     return true;
                 }
                 break;
@@ -848,50 +790,63 @@ struct JpVocalScan {
     bool has_bounded_breath_or_gasp = false;
 };
 
-JpVocalScan scan_jp_vocalizations(std::string_view jp_body) {
-    JpVocalScan res;
-    if (jp_body.empty()) {
-        return res;
-    }
-    std::vector<char32_t> cps;
-    cps.reserve(jp_body.size() / kEstimatedBytesPerJpCp + 1U);
-    std::size_t idx = 0;
-    while (idx < jp_body.size()) {
-        cps.push_back(utf8_next(jp_body, idx));
-    }
+struct CpLookaheadWindow {
+    char32_t prev = kStreamBoundaryCp;
+    char32_t c0 = kStreamBoundaryCp;
+    char32_t c1 = kStreamBoundaryCp;
+};
 
-    std::size_t moan_interjection_count = 0;
-    for (std::size_t i = 0; i + 1U < cps.size(); ++i) {
-        const bool open_ok =
-            (i == 0U) || is_jp_interjection_open_boundary(cps[i - 1U]);
-        const bool close_ok =
-            (i + kSymmetricAsciiPairBytes >= cps.size()) ||
-            is_jp_interjection_close_boundary(cps[i + kSymmetricAsciiPairBytes]);
-
-        if (cps[i] == U'ん' && cps[i + 1U] == U'っ' &&
-            (open_ok || cps[i - 1U] == U'ん')) {
-            res.has_nasal_or_repeated_moan = true;
-            ++moan_interjection_count;
-            continue;
-        }
-
-        if (open_ok && close_ok) {
-            if ((cps[i] == U'あ' &&
-                 (cps[i + 1U] == U'っ' || cps[i + 1U] == U'ぁ'))) {
-                res.has_bounded_breath_or_gasp = true;
-                ++moan_interjection_count;
-            } else if ((cps[i] == U'は' && cps[i + 1U] == U'ぁ') ||
-                       (cps[i] == U'く' &&
-                        (cps[i + 1U] == U'ぅ' || cps[i + 1U] == U'っ'))) {
-                res.has_bounded_breath_or_gasp = true;
+class JpVocalAccumulator {
+public:
+    void step(char32_t prev, char32_t c0, char32_t c1, char32_t c2) noexcept {
+        const bool open_ok = is_jp_interjection_open_boundary(prev);
+        if (c0 == U'ん' && c1 == U'っ' && (open_ok || prev == U'ん')) {
+            result_.has_nasal_or_repeated_moan = true;
+            ++moan_count_;
+        } else if (open_ok && is_jp_interjection_close_boundary(c2)) {
+            if (c0 == U'あ' && (c1 == U'っ' || c1 == U'ぁ')) {
+                result_.has_bounded_breath_or_gasp = true;
+                ++moan_count_;
+            } else if ((c0 == U'は' && c1 == U'ぁ') ||
+                       (c0 == U'く' && (c1 == U'ぅ' || c1 == U'っ'))) {
+                result_.has_bounded_breath_or_gasp = true;
             }
         }
     }
 
-    if (moan_interjection_count >= kMinRepeatedMoanPairCount) {
-        res.has_nasal_or_repeated_moan = true;
+    JpVocalScan finish() const noexcept {
+        JpVocalScan out = result_;
+        if (moan_count_ >= kMinRepeatedMoanPairCount) {
+            out.has_nasal_or_repeated_moan = true;
+        }
+        return out;
     }
-    return res;
+
+private:
+    JpVocalScan result_{};
+    std::size_t moan_count_ = 0;
+};
+
+JpVocalScan scan_jp_vocalizations(std::string_view jp_body) noexcept {
+    std::size_t idx = 0;
+    if (idx >= jp_body.size()) {
+        return {};
+    }
+    CpLookaheadWindow win;
+    win.c0 = utf8_next(jp_body, idx);
+    if (idx >= jp_body.size()) {
+        return {};
+    }
+    win.c1 = utf8_next(jp_body, idx);
+
+    JpVocalAccumulator acc;
+    while (idx < jp_body.size()) {
+        const char32_t c2 = utf8_next(jp_body, idx);
+        acc.step(win.prev, win.c0, win.c1, c2);
+        win = CpLookaheadWindow{win.c0, win.c1, c2};
+    }
+    acc.step(win.prev, win.c0, win.c1, kStreamBoundaryCp);
+    return acc.finish();
 }
 
 }  // namespace
@@ -1327,8 +1282,7 @@ HSceneCueTier classify_h_scene_cue(std::string_view speaker,
             return HSceneCueTier::EroticVocalOrSfx;
         }
     }
-    if (has_elongated_erotic_vocalization_en(en_body) ||
-        has_repeated_moan_pair_en(en_body)) {
+    if (has_erotic_vocal_pattern_en(en_body)) {
         return HSceneCueTier::EroticVocalOrSfx;
     }
 
@@ -1353,6 +1307,13 @@ HSceneCueTier classify_h_scene_cue(std::string_view speaker,
     return HSceneCueTier::None;
 }
 
+HSceneCueTier classify_entry_h_scene_cue(const ScriptEntry& entry) {
+    const std::string jp_body = strip_inline_control_wrappers(
+        strip_speaker_prefix_body(entry.jp_text));
+    const std::string en_body = strip_speaker_prefix_body(entry.current_en);
+    return classify_h_scene_cue(entry.speaker, jp_body, en_body);
+}
+
 std::vector<std::pair<std::size_t, std::size_t>> detect_h_scene_spans(
     const std::vector<ScriptEntry>& entries) {
     std::vector<std::pair<std::size_t, std::size_t>> spans;
@@ -1362,11 +1323,7 @@ std::vector<std::pair<std::size_t, std::size_t>> detect_h_scene_spans(
 
     std::vector<HSceneCueTier> tiers(entries.size(), HSceneCueTier::None);
     for (std::size_t i = 0; i < entries.size(); ++i) {
-        const std::string jp_body = strip_inline_control_wrappers(
-            strip_speaker_prefix_body(entries[i].jp_text));
-        const std::string en_body =
-            strip_speaker_prefix_body(entries[i].current_en);
-        tiers[i] = classify_h_scene_cue(entries[i].speaker, jp_body, en_body);
+        tiers[i] = classify_entry_h_scene_cue(entries[i]);
     }
 
     auto maybe_emit_cluster = [&](std::size_t first_cue, std::size_t last_cue) {
@@ -1472,6 +1429,26 @@ bool contains_translator_romaji_note(std::string_view en_body) noexcept {
         }
     }
     return false;
+}
+
+std::string escape_prompt_newlines(std::string_view text) {
+    std::string out;
+    out.reserve(text.size());
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '\r') {
+            out.append(kLiteralCrlfEscape);
+            if (i + 1U < text.size() && text[i + 1U] == '\n') {
+                ++i;
+            }
+            continue;
+        }
+        if (text[i] == '\n') {
+            out.append(kLiteralNewlineEscape);
+            continue;
+        }
+        out.push_back(text[i]);
+    }
+    return out;
 }
 
 std::string unescape_llm_newlines(std::string_view candidate,

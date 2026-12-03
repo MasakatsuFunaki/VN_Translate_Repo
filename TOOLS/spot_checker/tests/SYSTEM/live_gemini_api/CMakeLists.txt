@@ -23,5 +23,5 @@ add_custom_command(TARGET st_spot_check_live_api POST_BUILD
 
 gtest_discover_tests(st_spot_check_live_api
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
-    PROPERTIES LABELS "SYSTEM;LIVE_API"
+    PROPERTIES LABELS "SYSTEM\;LIVE_API"
 )

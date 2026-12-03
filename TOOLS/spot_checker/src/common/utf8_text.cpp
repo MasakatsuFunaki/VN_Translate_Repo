@@ -417,6 +417,15 @@ bool has_cjk_or_fullwidth_punctuation(std::string_view text) noexcept {
     return false;
 }
 
+std::string_view strip_utf8_bom(std::string_view text) noexcept {
+    constexpr std::string_view kUtf8Bom = "\xEF\xBB\xBF";
+    if (text.size() >= kUtf8Bom.size() &&
+        text.compare(0, kUtf8Bom.size(), kUtf8Bom) == 0) {
+        text.remove_prefix(kUtf8Bom.size());
+    }
+    return text;
+}
+
 std::string_view trim_ascii_view(std::string_view text) noexcept {
     std::size_t begin = 0;
     std::size_t end = text.size();
@@ -480,6 +489,33 @@ std::string to_lower_ascii(std::string_view text) {
         c = static_cast<char>(to_lower_ascii_byte(static_cast<unsigned char>(c)));
     }
     return out;
+}
+
+bool starts_with_ascii_ci(std::string_view text,
+                          std::string_view prefix) noexcept {
+    if (text.size() < prefix.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < prefix.size(); ++i) {
+        if (to_lower_ascii_byte(static_cast<unsigned char>(text[i])) !=
+            to_lower_ascii_byte(static_cast<unsigned char>(prefix[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ends_with_ascii_ci(std::string_view text,
+                        std::string_view suffix) noexcept {
+    if (text.size() < suffix.size()) {
+        return false;
+    }
+    return starts_with_ascii_ci(text.substr(text.size() - suffix.size()),
+                                suffix);
+}
+
+bool equals_ascii_ci(std::string_view lhs, std::string_view rhs) noexcept {
+    return lhs.size() == rhs.size() && starts_with_ascii_ci(lhs, rhs);
 }
 
 bool is_word_byte(unsigned char b) noexcept {
