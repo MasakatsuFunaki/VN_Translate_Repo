@@ -1632,7 +1632,46 @@ int translate_all(const TranslateOptions& opt) {
         std::size_t last_rate_limited_start = static_cast<std::size_t>(-1);
         int rate_limit_cooldowns_for_batch = 0;
         const std::size_t batch_sz = static_cast<std::size_t>(opt.batch_size);
-        const std::size_t est_total_batches = (uncached + batch_sz - 1u) / batch_sz;
+        const std::size_t est_total_batches = [&]() -> std::size_t {
+            std::size_t batches = 0u;
+            std::size_t sim_i = 0u;
+            while (sim_i < work.size()) {
+                while (sim_i < work.size() && !needs_fresh_translation_in_run(work[sim_i])) {
+                    ++sim_i;
+                }
+                if (sim_i >= work.size()) {
+                    break;
+                }
+                const std::uint32_t sim_scene = scene_of_line(*work[sim_i]);
+                std::size_t sim_targets = 0u;
+                std::size_t sim_pending_ro = 0u;
+                while (sim_i < work.size() &&
+                       scene_of_line(*work[sim_i]) == sim_scene &&
+                       sim_targets < batch_sz) {
+                    if (needs_fresh_translation_in_run(work[sim_i])) {
+                        sim_pending_ro = 0u;
+                        ++sim_targets;
+                        ++sim_i;
+                    } else {
+                        ++sim_pending_ro;
+                        ++sim_i;
+                        if (sim_pending_ro > kMaxInlineReadOnlyBridgeLines) {
+                            sim_i -= sim_pending_ro;
+                            sim_pending_ro = 0u;
+                            break;
+                        }
+                    }
+                }
+                if (sim_pending_ro > 0u) {
+                    sim_i -= sim_pending_ro;
+                }
+                if (sim_targets == 0u) {
+                    break;
+                }
+                ++batches;
+            }
+            return batches;
+        }();
         auto start = std::chrono::steady_clock::now();
         long long done = 0;
 
@@ -1781,11 +1820,6 @@ int translate_all(const TranslateOptions& opt) {
                 }
                 batch_thoughts = summary.total_usage.thought_tokens;
 
-                const double spend_usd =
-                    vn::llm::estimate_cost_usd(cumulative_usage, active_model);
-                const double spend_eur =
-                    vn::llm::estimate_cost_eur(cumulative_usage, active_model);
-
                 bj::object telemetry;
                 telemetry["model"] = active_model;
                 telemetry["thinking_level"] = active_thinking;
@@ -1801,8 +1835,6 @@ int translate_all(const TranslateOptions& opt) {
                 telemetry["cache_read_input_tokens"] =
                     summary.total_usage.cache_read_input_tokens;
                 telemetry["cumulative_thought_tokens"] = cumulative_usage.thought_tokens;
-                telemetry["cumulative_cost_usd"] = spend_usd;
-                telemetry["cumulative_cost_eur"] = spend_eur;
                 write_file_atomic_text(telemetry_path.u8string(),
                                        json_pretty(bj::value(std::move(telemetry)),
                                                    kDefaultPrettyIndent));
@@ -1958,19 +1990,15 @@ int translate_all(const TranslateOptions& opt) {
             const double elapsed =
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
             const double rate = elapsed > 0.0 ? static_cast<double>(done) / elapsed : 0.0;
-            const double total_usd =
-                vn::llm::estimate_cost_usd(cumulative_usage, active_model);
-            const double total_eur =
-                vn::llm::estimate_cost_eur(cumulative_usage, active_model);
             char buf[kProgressBufferBytes];
             std::snprintf(
                 buf, sizeof(buf),
                 "  [Batch %d/%zu] +%lld lines (%lld/%zu, cache=%zu) | %.0fs | "
-                "thoughts=%lld (cum=%lld) | spend=$%.3f (EUR %.3f) | %.1f l/s",
+                "thoughts=%lld (cum=%lld) | %.1f l/s",
                 batch_index, est_total_batches, translated_now, done, uncached,
                 cache.size(), elapsed, static_cast<long long>(batch_thoughts),
                 static_cast<long long>(cumulative_usage.thought_tokens),
-                total_usd, total_eur, rate);
+                rate);
             log_info(buf);
 
             if (stopped_by_budget) {

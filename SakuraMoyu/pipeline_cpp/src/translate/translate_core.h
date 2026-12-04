@@ -5,20 +5,20 @@
 // Not licensed for use as training data for machine learning or generative
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
-// The whole translation step: the cast-roster gate, the batched translation,
-// translated_text.json, and the runtime table the game loads.
+// The whole translation step: the cast-roster gate, scene-bounded batched
+// translation, translated_text.json, and the runtime table the game loads.
 //
-// Translates Sakura.hcb strings in stream order (the order they appear in the
-// bytecode, which is roughly story order), with a rolling context window of
-// previous translations for continuity.  Resume-safe cache keyed by JP
-// content.  Materialises translated_text.json where every line gains a
-// 'translated' field, then builds translation_table.tsv from it -- a
-// translation the game never sees is not a translation, so the table is not a
-// second command someone has to remember.
+// Translates Sakura.hcb strings in stream order within 0x01 scene boundaries,
+// supplying rolling <previous_context>, inline [READ-ONLY CONTEXT] mid-window
+// anchors, and <context_after> lookahead.  Preserves per-offset translations in
+// translated_text.json alongside an insertion-ordered JP resume cache
+// (translation_cache_gemini.json), then builds translation_table.tsv from both.
 //
-// Unlike the other games in this repo there are no [Speaker] tags: the FVP engine
-// does not tag per-line speakers, so Gemini infers them from prose context
-// plus the <character_dossier> in the system prompt.
+// Spoken turns carry [Speaker] prefixes resolved from FVP speaker subroutines
+// and character-prefixed voice opcodes (analyze_hcb_metadata) across
+// <previous_context>, <lines_to_translate>, and <context_after>, while any
+// echoed [Speaker] or [READ-ONLY CONTEXT] tags in model responses are stripped
+// via strip_speaker_tags before pre-cache validation.
 #pragma once
 
 #include "gemini_client.h"
@@ -66,7 +66,8 @@ private:
     std::map<std::string, std::size_t> index_;
 };
 
-// True when the text contains hiragana / katakana / CJK.
+// True when trimmed `text` is non-empty, neither a sprite tag (`_` prefix) nor
+// an asset path (contains `/`), and contains hiragana, katakana, or CJK.
 bool needs_translation(const std::string& text);
 
 // Remove leading [Speaker] tags (ASCII or glossary Japanese speaker names)
@@ -97,6 +98,10 @@ bool is_ascii_clean(std::string_view text) noexcept;
 // Unicode-aware whitespace strip -- U+3000 included (see common/util.h).
 std::string strip(const std::string& s);
 
+// Loads an insertion-ordered JSON object cache from `cache_file` (returning an
+// empty `Cache` when `cache_file` does not exist; throws `std::runtime_error`
+// on malformed JSON or a non-object root). `save_cache` writes pretty-printed
+// CRLF JSON atomically via a `.tmp` staging rename.
 Cache load_cache(const std::string& cache_file);
 void save_cache(const Cache& cache, const std::string& cache_file);
 
@@ -230,9 +235,24 @@ BatchResult call_gemini_batch(
     const std::string& model = MODEL,
     const std::string& thinking_level = gemini::kDefaultThinkingLevel);
 
-// One API round trip.  batch_lines: JP content (optionally [Speaker]-prefixed).
-// previous_context: prior EN.  context_after: upcoming JP lookahead.
-// Throws ZeroThoughtError, gemini::RateLimitError, or gemini::ApiError.
+// Executes one synchronous batch translation round trip on `client` using the
+// default `MODEL` ("gemini-4-carbon"), `gemini::kDefaultThinkingLevel`
+// ("MEDIUM"), `SYSTEM_PROMPT`, and `maxOutputTokens = 65536`.
+//   - Preconditions: `batch_lines` holds the target JP lines (optionally
+//     `[Speaker]`-prefixed); `previous_context` holds prior turns (capped to
+//     the last `CONTEXT_WINDOW` entries); `context_after` holds upcoming JP
+//     lookahead lines (capped to the first `CONTEXT_AFTER` entries).
+//   - Postconditions: returns the 1-based `1..N` map produced by
+//     `extract_usable_batch_translations` (echoed `[Speaker]` tags stripped and
+//     typographic punctuation/ruby folded to 7-bit ASCII; empty map when
+//     `batch_lines` is empty, `stop_reason == "refusal"`, or `end_turn` line
+//     numbering/count is non-contiguous; salvaged complete prefix `1..M` on
+//     `stop_reason == "max_tokens"`).
+//   - Errors: throws `ZeroThoughtError` when `is_zero_thought_violation` holds
+//     (`batch_lines.size() >= kZeroThoughtMinBatchLines` and
+//     `thought_tokens <= 0` on an unblocked guarded Gemini 4 call),
+//     `gemini::RateLimitError` on HTTP 429, or `gemini::ApiError` on transport,
+//     wire, or disallowed-model errors.
 std::map<int, std::string> call_gemini(
     gemini::Client& client, const std::vector<std::string>& batch_lines,
     const std::vector<std::string>& previous_context,

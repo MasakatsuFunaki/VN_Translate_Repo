@@ -170,6 +170,17 @@ constexpr std::size_t kIdxSharkPunLine = 6U;
 constexpr std::size_t kIdxSkincareLine = 7U;
 constexpr std::size_t kShortVectorDropCount = 1U;
 
+constexpr std::size_t kZeroRuleCount = 0U;
+constexpr std::size_t kDefensiveNonZeroRuleCount = 3U;
+constexpr std::size_t kDefinedRejectReasonCount = 15U;
+constexpr int kOutOfRangeRejectReasonRaw = 255;
+
+constexpr std::size_t kInitialDecodeOffset = 0U;
+constexpr std::size_t kFirstDecodedByteOffset = 1U;
+constexpr std::size_t kSecondDecodedByteOffset = 2U;
+constexpr char32_t kUntouchedCodepointSentinel = 0x1234U;
+constexpr char32_t kAsciiCodepointLimit = 0x80U;
+
 class ScopedTempDir {
 public:
     ScopedTempDir() {
@@ -873,6 +884,68 @@ TEST(ModelBaselineGauntletUt, AcceptsValidBaselineAndRejectsAllSixDegradationMod
     EXPECT_FALSE(short_verdict.failures.empty());
 }
 
+TEST(TextGuardUt, VerdictBoolConversionAndRejectReasonNamesSatisfyContract) {
+    static_assert(static_cast<bool>(PreCacheVerdict{}));
+    static_assert(!static_cast<bool>(
+        PreCacheVerdict{false, PreCacheRejectReason::EmptyTranslation, {}}));
+
+    const PreCacheVerdict accepted = PreCacheVerdict::accept();
+    EXPECT_TRUE(accepted.accepted);
+    EXPECT_TRUE(static_cast<bool>(accepted));
+    EXPECT_EQ(accepted.reason, PreCacheRejectReason::None);
+    EXPECT_TRUE(accepted.detail.empty());
+
+    const PreCacheVerdict rejected = PreCacheVerdict::reject(
+        PreCacheRejectReason::LeakedJapanese, "kanji U+4EBA leaked");
+    EXPECT_FALSE(rejected.accepted);
+    EXPECT_FALSE(static_cast<bool>(rejected));
+    EXPECT_EQ(rejected.reason, PreCacheRejectReason::LeakedJapanese);
+    EXPECT_EQ(rejected.detail, "kanji U+4EBA leaked");
+
+    struct ReasonNameCase {
+        PreCacheRejectReason reason;
+        std::string_view expected_name;
+    };
+    constexpr ReasonNameCase kReasonCases[] = {
+        {PreCacheRejectReason::None, "None"},
+        {PreCacheRejectReason::EmptyTranslation, "EmptyTranslation"},
+        {PreCacheRejectReason::EmbeddedNullByte, "EmbeddedNullByte"},
+        {PreCacheRejectReason::UntranslatedEcho, "UntranslatedEcho"},
+        {PreCacheRejectReason::LeakedJapanese, "LeakedJapanese"},
+        {PreCacheRejectReason::RomajiPronoun, "RomajiPronoun"},
+        {PreCacheRejectReason::RomajiOreHomograph, "RomajiOreHomograph"},
+        {PreCacheRejectReason::RomajiKinshipOrInterjection,
+         "RomajiKinshipOrInterjection"},
+        {PreCacheRejectReason::TranslatorNote, "TranslatorNote"},
+        {PreCacheRejectReason::GlossaryForbiddenDrift,
+         "GlossaryForbiddenDrift"},
+        {PreCacheRejectReason::GlossaryMissingCanonical,
+         "GlossaryMissingCanonical"},
+        {PreCacheRejectReason::GlossaryUnknownAlias, "GlossaryUnknownAlias"},
+        {PreCacheRejectReason::ControlTokenMismatch, "ControlTokenMismatch"},
+        {PreCacheRejectReason::UnbalancedQuotes, "UnbalancedQuotes"},
+        {PreCacheRejectReason::OuterQuoteEnvelopeMismatch,
+         "OuterQuoteEnvelopeMismatch"},
+    };
+    static_assert(std::size(kReasonCases) == kDefinedRejectReasonCount);
+
+    for (std::size_t i = 0U; i < std::size(kReasonCases); ++i) {
+        SCOPED_TRACE(kReasonCases[i].expected_name);
+        const std::string_view actual =
+            reject_reason_name(kReasonCases[i].reason);
+        EXPECT_EQ(actual, kReasonCases[i].expected_name);
+        EXPECT_NE(actual, "Unknown");
+        for (std::size_t j = i + 1U; j < std::size(kReasonCases); ++j) {
+            EXPECT_NE(kReasonCases[i].reason, kReasonCases[j].reason);
+            EXPECT_NE(actual, reject_reason_name(kReasonCases[j].reason));
+        }
+    }
+
+    EXPECT_EQ(reject_reason_name(
+                  static_cast<PreCacheRejectReason>(kOutOfRangeRejectReasonRaw)),
+              "Unknown");
+}
+
 TEST(TextGuardUt, RomajiAndNoteGuardEnforcesWordBoundariesMineralExemptionAndWhitelist) {
     struct RomajiCase {
         const char* label;
@@ -1126,6 +1199,83 @@ TEST(TextGuardUt, LeakedJapaneseScannerCoversAllSixBlocksBoundariesAndUtf8Seams)
                                       tc.reject_fullwidth_ascii),
                   tc.expected_leaked);
     }
+
+    struct OptionsCase {
+        const char* label;
+        std::string_view en;
+        LeakedJapaneseOptions opts;
+        bool expected_leaked;
+    };
+    constexpr OptionsCase kOptionsCases[] = {
+        {"leading_u3000_rejected_when_allow_leading_space_false",
+         "\xE3\x80\x80Hello, world.",
+         {/*allow_outer_corner_quotes=*/false,
+          /*reject_fullwidth_ascii=*/true,
+          /*allow_leading_fullwidth_space=*/false,
+          /*allow_siglus_namae_macros=*/false,
+          /*reject_malformed_utf8=*/true},
+         true},
+        {"leading_u3000_accepted_when_allow_leading_space_true",
+         "\xE3\x80\x80\xE3\x80\x80Hello, world.",
+         {false, true, true, false, true},
+         false},
+        {"leading_u3000_before_outer_corner_quotes_accepted_when_both_enabled",
+         "\xE3\x80\x80「Hello, world.」",
+         {true, true, true, false, true},
+         false},
+        {"interior_u3000_still_rejected_when_allow_leading_space_true",
+         "Hello\xE3\x80\x80world.",
+         {false, true, true, false, true},
+         true},
+        {"trailing_u3000_still_rejected_when_allow_leading_space_true",
+         "Hello, world.\xE3\x80\x80",
+         {false, true, true, false, true},
+         true},
+        {"siglus_namae_macros_rejected_when_option_false",
+         "\"Good morning, ＊Ａ and ＊Ｂ.\"",
+         {false, true, false, false, true},
+         true},
+        {"siglus_namae_macros_accepted_when_option_true",
+         "\"Good morning, ＊Ａ and ＊Ｂ.\"",
+         {false, true, false, true, true},
+         false},
+        {"non_namae_fullwidth_c_macro_still_rejected_when_namae_option_true",
+         "\"Good morning, ＊Ｃ.\"",
+         {false, true, false, true, true},
+         true},
+        {"fullwidth_upper_boundary_u_ff65_rejected_when_reject_fullwidth_true",
+         "Dot \xEF\xBD\xA5",
+         {false, true, false, false, true},
+         true},
+        {"fullwidth_upper_boundary_u_ff65_accepted_when_reject_fullwidth_false",
+         "Dot \xEF\xBD\xA5",
+         {false, false, false, false, true},
+         false},
+        {"halfwidth_katakana_lower_boundary_u_ff66_rejected_even_when_fullwidth_false",
+         "Kana \xEF\xBD\xA6",
+         {false, false, false, false, true},
+         true},
+        {"malformed_0xff_rejected_when_reject_malformed_utf8_true",
+         "Bad \xFF byte",
+         {false, true, false, false, true},
+         true},
+        {"malformed_0xff_ignored_when_reject_malformed_utf8_false",
+         "Bad \xFF byte",
+         {false, true, false, false, false},
+         false},
+        {"truncated_three_byte_eof_ignored_when_reject_malformed_utf8_false",
+         "Truncated \xE4\xBA",
+         {false, true, false, false, false},
+         false},
+        {"dfa_recovers_after_0xff_and_catches_subsequent_kanji_when_malformed_false",
+         "Bad \xFF then 人",
+         {false, true, false, false, false},
+         true},
+    };
+    for (const auto& tc : kOptionsCases) {
+        SCOPED_TRACE(tc.label);
+        EXPECT_EQ(has_leaked_japanese(tc.en, tc.opts), tc.expected_leaked);
+    }
 }
 
 TEST(TextGuardUt, GlossaryDriftGuardEnforcesForbiddenDriftsPronounSafetyAndClauseOpeners) {
@@ -1225,10 +1375,50 @@ TEST(TextGuardUt, GlossaryDriftGuardEnforcesForbiddenDriftsPronounSafetyAndClaus
     for (const auto& tc : kCases) {
         SCOPED_TRACE(tc.label);
         const PreCacheVerdict v = check_glossary_drift(tc.jp, tc.en, rules);
-        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
-            << v.detail;
+        const bool expected_accepted =
+            (tc.expected_reason == PreCacheRejectReason::None);
+        EXPECT_EQ(v.accepted, expected_accepted) << v.detail;
+        EXPECT_EQ(static_cast<bool>(v), expected_accepted) << v.detail;
         EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
     }
+
+    const PreCacheVerdict null_zero = check_glossary_drift(
+        "兎蛙は微笑んだ。", "Togawa smiled.", nullptr, kZeroRuleCount);
+    EXPECT_TRUE(static_cast<bool>(null_zero));
+    EXPECT_EQ(null_zero.reason, PreCacheRejectReason::None);
+
+    const PreCacheVerdict null_nonzero = check_glossary_drift(
+        "兎蛙は微笑んだ。", "Togawa smiled.", nullptr,
+        kDefensiveNonZeroRuleCount);
+    EXPECT_TRUE(static_cast<bool>(null_nonzero));
+    EXPECT_EQ(null_nonzero.reason, PreCacheRejectReason::None);
+
+    const PreCacheVerdict valid_ptr_zero_count = check_glossary_drift(
+        "兎蛙は微笑んだ。", "Togawa smiled.", rules.data(), kZeroRuleCount);
+    EXPECT_TRUE(static_cast<bool>(valid_ptr_zero_count));
+    EXPECT_EQ(valid_ptr_zero_count.reason, PreCacheRejectReason::None);
+
+    const std::vector<std::string_view> extra_nouns = {"Tanaka"};
+    const PreCacheVerdict unlisted_without_extra = check_glossary_drift(
+        "兎蛙は門の前で挨拶した。", "He greeted Tanaka-san at the gate.",
+        rules.data(), rules.size());
+    EXPECT_FALSE(static_cast<bool>(unlisted_without_extra));
+    EXPECT_EQ(unlisted_without_extra.reason,
+              PreCacheRejectReason::GlossaryUnknownAlias);
+
+    const PreCacheVerdict registered_in_extra = check_glossary_drift(
+        "兎蛙は門の前で挨拶した。", "He greeted Tanaka-san at the gate.",
+        rules.data(), rules.size(), extra_nouns);
+    EXPECT_TRUE(static_cast<bool>(registered_in_extra))
+        << registered_in_extra.detail;
+    EXPECT_EQ(registered_in_extra.reason, PreCacheRejectReason::None);
+
+    const PreCacheVerdict unlisted_with_extra = check_glossary_drift(
+        "兎蛙は門の前で挨拶した。", "He greeted Suzuki-san at the gate.",
+        rules.data(), rules.size(), extra_nouns);
+    EXPECT_FALSE(static_cast<bool>(unlisted_with_extra));
+    EXPECT_EQ(unlisted_with_extra.reason,
+              PreCacheRejectReason::GlossaryUnknownAlias);
 }
 
 TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnvelopes) {
@@ -1271,6 +1461,30 @@ TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnve
          "待って[r]行くよ[p]",
          "Wait[r] let's go",
          PreCacheRejectReason::ControlTokenMismatch},
+        {"literal_two_char_backslash_n_preserved",
+         "一行目\\n二行目",
+         "Line one\\nLine two",
+         PreCacheRejectReason::None},
+        {"literal_backslash_n_vs_raw_lf_mismatch_rejected",
+         "一行目\\n二行目",
+         "Line one\nLine two",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"escaped_double_backslash_before_n_not_miscounted_as_newline",
+         "パスはC:\\\\newだ。",
+         "The path is C:\\\\new.",
+         PreCacheRejectReason::None},
+        {"escaped_double_backslash_n_cannot_satisfy_literal_backslash_n",
+         "一行目\\n二行目",
+         "Line one\\\\nLine two",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"escaped_double_backslash_before_at_not_miscounted_as_backslash_at",
+         "記号テスト",
+         "Literal \\\\@ sequence.",
+         PreCacheRejectReason::None},
+        {"escaped_double_backslash_at_cannot_satisfy_unescaped_backslash_at",
+         "待機\\@次へ",
+         "Wait\\\\@next",
+         PreCacheRejectReason::ControlTokenMismatch},
         {"siglus_namae_macros_a_and_b_preserved",
          "「おはよう、＊Ａ、＊Ｂ」",
          "\"Good morning, ＊Ａ, ＊Ｂ.\"",
@@ -1283,6 +1497,42 @@ TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnve
          "「おはよう」",
          "\"Good morning.",
          PreCacheRejectReason::UnbalancedQuotes},
+        {"balanced_curly_quotes_in_jp_still_reject_dropped_closing_quote",
+         "誰かが“それでいい”と言った。",
+         "Someone said, \"That is fine.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"balanced_double_prime_quotes_in_jp_reject_dropped_closing_quote",
+         "誰かが〝それでいい〟と言った。",
+         "Someone said, \"That is fine.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"balanced_low_double_prime_u301f_in_jp_rejects_dropped_closing_quote",
+         "誰かが〝それでいい〞と言った。",
+         "Someone said, \"That is fine.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"split_opening_curly_quote_across_textboxes_accepted",
+         "誰かが、“なるほどお前はこの程度の困難ならクリアできるわけか。",
+         "Someone sneered, \"Oh, I see, so you can clear a hurdle like this.",
+         PreCacheRejectReason::None},
+        {"split_closing_double_prime_quote_across_textboxes_accepted",
+         "ならばもう少しだけ大きな苦労にも耐えて見せろよ〟と……。",
+         "Then let's see you endure a slightly bigger hardship,\" and...",
+         PreCacheRejectReason::None},
+        {"split_closing_low_double_prime_u301f_across_textboxes_accepted",
+         "もう少しだけ耐えて見せろよ〞と……。",
+         "Endure it just a little longer,\" and...",
+         PreCacheRejectReason::None},
+        {"split_opening_corner_quote_across_textboxes_accepted",
+         "「ここから先は長い話になるけれど、",
+         "\"From here on it gets to be a long story, though,",
+         PreCacheRejectReason::None},
+        {"split_closing_corner_quote_across_textboxes_accepted",
+         "まだ話は途中なのに」",
+         "even though we're mid-talk.\"",
+         PreCacheRejectReason::None},
+        {"split_unclosed_ascii_quote_in_jp_across_textboxes_accepted",
+         "看板には\"立入禁止と書かれていた……",
+         "The sign read \"Keep Out...",
+         PreCacheRejectReason::None},
         {"escaped_inner_double_quotes_stay_balanced",
          "「『挨拶』だ」",
          "\"It is \\\"greeting\\\" time.\"",
@@ -1290,6 +1540,14 @@ TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnve
         {"jp_single_corner_brackets_require_outer_double_quotes",
          "「おはよう」",
          "Good morning.",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
+        {"jp_single_corner_brackets_reject_outer_single_quotes",
+         "「おはよう」",
+         "'Good morning.'",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
+        {"jp_double_corner_brackets_reject_unquoted_prose",
+         "『さよなら』",
+         "Goodbye.",
          PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
         {"jp_double_corner_brackets_accept_single_quotes",
          "『さよなら』",
@@ -1299,6 +1557,10 @@ TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnve
          "『さよなら』",
          "\"Goodbye.\"",
          PreCacheRejectReason::None},
+        {"outer_corner_quotes_rejected_when_allow_outer_corner_quotes_false",
+         "「おはよう」",
+         "「Good morning.」",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
         {"unbracketed_narration_with_contraction_apostrophe_accepted",
          "まだ終わっていない。",
          "It isn't over yet.",
@@ -1308,24 +1570,134 @@ TEST(TextGuardUt, ControlAndQuoteParityEnforcesInlineTokensBalancedQuotesAndEnve
     for (const auto& tc : kCases) {
         SCOPED_TRACE(tc.label);
         const PreCacheVerdict v = check_control_and_quote_parity(tc.jp, tc.en);
-        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
-            << v.detail;
+        const bool expected_accepted =
+            (tc.expected_reason == PreCacheRejectReason::None);
+        EXPECT_EQ(v.accepted, expected_accepted) << v.detail;
+        EXPECT_EQ(static_cast<bool>(v), expected_accepted) << v.detail;
         EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
     }
 
-    ControlQuoteParityOptions soft_wrap_opts;
-    soft_wrap_opts.check_newline_parity = false;
-    const PreCacheVerdict rewrapped = check_control_and_quote_parity(
-        "一行目\n二行目", "Single reflowed English line.", soft_wrap_opts);
-    EXPECT_TRUE(rewrapped.accepted) << rewrapped.detail;
+    ControlQuoteParityOptions corner_quote_opts;
+    corner_quote_opts.allow_outer_corner_quotes = true;
+    struct CornerQuoteEnvelopeCase {
+        const char* label;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason expected_reason;
+    };
+    constexpr CornerQuoteEnvelopeCase kCornerEnvelopeCases[] = {
+        {"single_corner_envelope_accepted_when_enabled",
+         "「おはよう」",
+         "「Good morning.」",
+         PreCacheRejectReason::None},
+        {"double_corner_envelope_accepted_when_enabled",
+         "『さよなら』",
+         "『Goodbye.』",
+         PreCacheRejectReason::None},
+        {"single_jp_corner_still_rejects_double_en_corner_when_enabled",
+         "「おはよう」",
+         "『Good morning.』",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
+    };
+    for (const auto& tc : kCornerEnvelopeCases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict v =
+            check_control_and_quote_parity(tc.jp, tc.en, corner_quote_opts);
+        const bool expected_accepted =
+            (tc.expected_reason == PreCacheRejectReason::None);
+        EXPECT_EQ(v.accepted, expected_accepted) << v.detail;
+        EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
+    }
+
+    struct DisabledToggleCase {
+        const char* label;
+        bool ControlQuoteParityOptions::* toggle;
+        std::string_view jp;
+        std::string_view en;
+        PreCacheRejectReason default_reject_reason;
+    };
+    constexpr DisabledToggleCase kDisabledToggleCases[] = {
+        {"disable_check_percent_tokens",
+         &ControlQuoteParityOptions::check_percent_tokens,
+         "第一位%N第二位",
+         "1st Place / 2nd Place",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_dollar_tokens",
+         &ControlQuoteParityOptions::check_dollar_tokens,
+         "$&と$str01",
+         "Hero and item",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_bracket_tags",
+         &ControlQuoteParityOptions::check_bracket_tags,
+         "待って[r]行くよ[p]",
+         "Wait, let's go.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_newline_parity",
+         &ControlQuoteParityOptions::check_newline_parity,
+         "一行目\n二行目",
+         "Single reflowed English line.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_backslash_at",
+         &ControlQuoteParityOptions::check_backslash_at,
+         "待機\\@次へ",
+         "Wait then next.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_siglus_namae",
+         &ControlQuoteParityOptions::check_siglus_namae,
+         "こんにちは、＊Ａ。",
+         "Hello there.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_angle_n_token",
+         &ControlQuoteParityOptions::check_angle_n_token,
+         "おはよう、<N>。",
+         "Good morning.",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"disable_check_balanced_ascii_quotes",
+         &ControlQuoteParityOptions::check_balanced_ascii_quotes,
+         "彼は笑った。",
+         "He said, \"Hello.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"disable_require_outer_quotes_when_jp_bracketed",
+         &ControlQuoteParityOptions::require_outer_quotes_when_jp_bracketed,
+         "「おはよう」",
+         "Good morning.",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
+    };
+    for (const auto& tc : kDisabledToggleCases) {
+        SCOPED_TRACE(tc.label);
+        const PreCacheVerdict strict_verdict =
+            check_control_and_quote_parity(tc.jp, tc.en);
+        EXPECT_FALSE(static_cast<bool>(strict_verdict));
+        EXPECT_EQ(strict_verdict.reason, tc.default_reject_reason);
+
+        ControlQuoteParityOptions relaxed_opts;
+        relaxed_opts.*(tc.toggle) = false;
+        const PreCacheVerdict relaxed_verdict =
+            check_control_and_quote_parity(tc.jp, tc.en, relaxed_opts);
+        EXPECT_TRUE(static_cast<bool>(relaxed_verdict))
+            << relaxed_verdict.detail;
+        EXPECT_EQ(relaxed_verdict.reason, PreCacheRejectReason::None);
+    }
 }
 
 TEST(TextGuardUt, UnifiedPreCacheGuardIntegratesAllChecksAndSiglusMacrosEndToEnd) {
-    PreCacheGuardOptions opts;
-    opts.glossary_rules = {
+    PreCacheGuardOptions opts_strict;
+    opts_strict.glossary_rules = {
         {"兎蛙", {"Toa"}, {"Towa", "Togawa", "Usagawa", "Usakawa"}, {}, true},
         {"人見", {"Hitomi"}, {}, {}, true},
+        {"夜月神社", {"Yozuki Shrine"}, {"Yotsuki"}, {}, false},
     };
+
+    PreCacheGuardOptions opts_forwarded = opts_strict;
+    opts_forwarded.allowed_romaji_tokens = {"aniki"};
+    opts_forwarded.known_proper_nouns = {"Tanaka"};
+    opts_forwarded.allow_leading_fullwidth_space = true;
+    opts_forwarded.allow_outer_corner_quotes = true;
+    opts_forwarded.reject_fullwidth_ascii = false;
+    opts_forwarded.parity.check_newline_parity = false;
+
+    PreCacheGuardOptions opts_parity_corner = opts_strict;
+    opts_parity_corner.parity.allow_outer_corner_quotes = true;
 
     static constexpr char kEmbeddedNulEnRaw[] = "Hello\0world";
     constexpr std::string_view kEmbeddedNulEn(
@@ -1333,44 +1705,159 @@ TEST(TextGuardUt, UnifiedPreCacheGuardIntegratesAllChecksAndSiglusMacrosEndToEnd
 
     struct UnifiedCase {
         const char* label;
+        const PreCacheGuardOptions* options;
         std::string_view jp;
         std::string_view en;
         PreCacheRejectReason expected_reason;
     };
     const UnifiedCase cases[] = {
         {"empty_en_for_non_empty_jp_rejected",
+         &opts_strict,
          "おはよう。",
          "   \t\r\n ",
          PreCacheRejectReason::EmptyTranslation},
         {"embedded_nul_in_en_rejected",
+         &opts_strict,
          "おはよう。",
          kEmbeddedNulEn,
          PreCacheRejectReason::EmbeddedNullByte},
         {"untranslated_exact_jp_echo_rejected",
+         &opts_strict,
          "「……どうして？」",
          "「……どうして？」",
          PreCacheRejectReason::UntranslatedEcho},
         {"pure_ascii_identity_line_accepted",
+         &opts_strict,
          "OK",
          "OK",
          PreCacheRejectReason::None},
-        {"punctuation_folded_jp_echo_rejected",
+        {"guard1_romaji_pronoun_boku_rejected",
+         &opts_strict,
+         "ぼくは知らない。",
+         "Wait, boku did not know.",
+         PreCacheRejectReason::RomajiPronoun},
+        {"guard1_translator_note_tl_note_rejected",
+         &opts_strict,
+         "ひどいサメ肌。",
+         "Terrible sharkskin (TL note: rough skin).",
+         PreCacheRejectReason::TranslatorNote},
+        {"guard1_unwhitelisted_aniki_rejected",
+         &opts_strict,
+         "「兄貴、待ってくれ」",
+         "\"Wait up, aniki!\"",
+         PreCacheRejectReason::RomajiKinshipOrInterjection},
+        {"guard2_punctuation_folded_jp_echo_rejected",
+         &opts_strict,
          "「……どうして？」",
          "\"...どうして?\"",
          PreCacheRejectReason::LeakedJapanese},
-        {"partial_cjk_leak_rejected",
+        {"guard2_partial_cjk_leak_rejected",
+         &opts_strict,
          "こんにちは、人見先生。",
          "Hello, 人見.",
          PreCacheRejectReason::LeakedJapanese},
+        {"guard2_malformed_utf8_rejected",
+         &opts_strict,
+         "おはよう。",
+         "Good \xFF morning.",
+         PreCacheRejectReason::LeakedJapanese},
+        {"guard2_leading_fullwidth_space_rejected_when_option_false",
+         &opts_strict,
+         "　おはよう。",
+         "　Good morning.",
+         PreCacheRejectReason::LeakedJapanese},
+        {"guard2_outer_corner_quotes_rejected_when_option_false",
+         &opts_strict,
+         "「おはよう」",
+         "「Good morning.」",
+         PreCacheRejectReason::LeakedJapanese},
+        {"guard2_fullwidth_ascii_rejected_when_option_true",
+         &opts_strict,
+         "ランクＡ",
+         "Rank Ａ",
+         PreCacheRejectReason::LeakedJapanese},
+        {"guard3_forbidden_drift_yotsuki_rejected",
+         &opts_strict,
+         "夜月神社へ向かう。",
+         "We headed toward Yotsuki Shrine.",
+         PreCacheRejectReason::GlossaryForbiddenDrift},
+        {"guard3_missing_canonical_place_rejected",
+         &opts_strict,
+         "夜月神社へ向かう。",
+         "We headed toward the old hill shrine.",
+         PreCacheRejectReason::GlossaryMissingCanonical},
+        {"guard3_unknown_alias_tanaka_san_rejected",
+         &opts_strict,
+         "兎蛙は挨拶した。",
+         "He greeted Tanaka-san warmly.",
+         PreCacheRejectReason::GlossaryUnknownAlias},
+        {"guard4_control_token_siglus_namae_mismatch_rejected",
+         &opts_strict,
+         "「おはよう、＊Ａ」",
+         "\"Good morning, ＊Ｂ.\"",
+         PreCacheRejectReason::ControlTokenMismatch},
+        {"guard4_unbalanced_quotes_rejected",
+         &opts_strict,
+         "「おはよう」",
+         "\"Good morning.",
+         PreCacheRejectReason::UnbalancedQuotes},
+        {"guard4_outer_quote_envelope_mismatch_rejected",
+         &opts_strict,
+         "『おはよう』",
+         "Good morning.",
+         PreCacheRejectReason::OuterQuoteEnvelopeMismatch},
         {"siglus_namae_macro_in_jp_and_en_accepted_end_to_end",
+         &opts_strict,
          "「おはよう、＊Ａ」",
          "\"Good morning, ＊Ａ.\"",
          PreCacheRejectReason::None},
         {"spurious_siglus_namae_macro_not_in_jp_rejected",
+         &opts_strict,
          "「おはよう」",
          "\"Good morning, ＊Ａ.\"",
          PreCacheRejectReason::LeakedJapanese},
+        {"forward_allowed_romaji_tokens_accepts_whitelisted_aniki",
+         &opts_forwarded,
+         "「兄貴、待ってくれ」",
+         "\"Wait up, aniki!\"",
+         PreCacheRejectReason::None},
+        {"forward_known_proper_nouns_accepts_tanaka_san",
+         &opts_forwarded,
+         "兎蛙は挨拶した。",
+         "He greeted Tanaka-san warmly.",
+         PreCacheRejectReason::None},
+        {"forward_allow_leading_fullwidth_space_when_jp_indented",
+         &opts_forwarded,
+         "　おはよう。",
+         "　Good morning.",
+         PreCacheRejectReason::None},
+        {"forward_leading_fullwidth_space_still_rejected_when_jp_unindented",
+         &opts_forwarded,
+         "おはよう。",
+         "　Good morning.",
+         PreCacheRejectReason::LeakedJapanese},
+        {"forward_allow_outer_corner_quotes_to_leaked_and_parity_guards",
+         &opts_forwarded,
+         "「おはよう」",
+         "「Good morning.」",
+         PreCacheRejectReason::None},
+        {"forward_parity_allow_outer_corner_quotes_also_enables_leaked_guard",
+         &opts_parity_corner,
+         "『おはよう』",
+         "『Good morning.』",
+         PreCacheRejectReason::None},
+        {"forward_reject_fullwidth_ascii_false_accepts_fullwidth_latin",
+         &opts_forwarded,
+         "ランクＡ",
+         "Rank Ａ",
+         PreCacheRejectReason::None},
+        {"forward_parity_options_accepts_reflowed_newline",
+         &opts_forwarded,
+         "一行目\n二行目",
+         "Single reflowed English line.",
+         PreCacheRejectReason::None},
         {"valid_line_after_failures_accepted",
+         &opts_strict,
          "「兎蛙、おはよう%N元気？」",
          "\"Good morning, Toa.%NHow are you?\"",
          PreCacheRejectReason::None},
@@ -1378,30 +1865,36 @@ TEST(TextGuardUt, UnifiedPreCacheGuardIntegratesAllChecksAndSiglusMacrosEndToEnd
 
     for (const auto& tc : cases) {
         SCOPED_TRACE(tc.label);
-        const PreCacheVerdict v = check_pre_cache_line(tc.jp, tc.en, opts);
-        EXPECT_EQ(v.accepted, tc.expected_reason == PreCacheRejectReason::None)
-            << v.detail;
+        const PreCacheVerdict v =
+            check_pre_cache_line(tc.jp, tc.en, *tc.options);
+        const bool expected_accepted =
+            (tc.expected_reason == PreCacheRejectReason::None);
+        EXPECT_EQ(v.accepted, expected_accepted) << v.detail;
+        EXPECT_EQ(static_cast<bool>(v), expected_accepted) << v.detail;
         EXPECT_EQ(v.reason, tc.expected_reason) << v.detail;
-        if (!v.accepted) {
-            EXPECT_FALSE(reject_reason_name(v.reason).empty());
-            EXPECT_FALSE(v.detail.empty());
-        }
+        EXPECT_EQ(v.detail.empty(), expected_accepted) << v.detail;
     }
+
+    const PreCacheVerdict default_opts_verdict =
+        check_pre_cache_line("おはよう。", "Good morning.");
+    EXPECT_TRUE(static_cast<bool>(default_opts_verdict))
+        << default_opts_verdict.detail;
+    EXPECT_EQ(default_opts_verdict.reason, PreCacheRejectReason::None);
 }
 
 TEST(BatchTextCodecUt, TryDecodeUtf8CodepointEnforcesRfc3629SeamsAndRecoversAfterInvalidByte) {
     static constexpr char kNulAndMaxAscii[] = "\0\x7F";
     const std::string_view nul_and_del(kNulAndMaxAscii, sizeof(kNulAndMaxAscii) - 1U);
-    std::size_t idx = 0U;
+    std::size_t idx = kInitialDecodeOffset;
     char32_t cp = U'X';
     ASSERT_TRUE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
     EXPECT_EQ(cp, U'\0');
-    EXPECT_EQ(idx, 1U);
+    EXPECT_EQ(idx, kFirstDecodedByteOffset);
     ASSERT_TRUE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
     EXPECT_EQ(cp, U'\x7F');
-    EXPECT_EQ(idx, 2U);
+    EXPECT_EQ(idx, kSecondDecodedByteOffset);
     EXPECT_FALSE(try_decode_utf8_codepoint(nul_and_del, idx, cp));
-    EXPECT_EQ(idx, 2U);
+    EXPECT_EQ(idx, kSecondDecodedByteOffset);
 
     struct ValidScalarCase {
         const char* label;
@@ -1449,22 +1942,22 @@ TEST(BatchTextCodecUt, TryDecodeUtf8CodepointEnforcesRfc3629SeamsAndRecoversAfte
     };
     for (const auto& tc : kInvalidCases) {
         SCOPED_TRACE(tc.label);
-        std::size_t pos = 0U;
-        char32_t sentinel = 0x1234U;
+        std::size_t pos = kInitialDecodeOffset;
+        char32_t sentinel = kUntouchedCodepointSentinel;
         EXPECT_FALSE(try_decode_utf8_codepoint(tc.bytes, pos, sentinel));
-        EXPECT_EQ(pos, 0U);
-        EXPECT_EQ(sentinel, 0x1234U);
+        EXPECT_EQ(pos, kInitialDecodeOffset);
+        EXPECT_EQ(sentinel, kUntouchedCodepointSentinel);
     }
 
     // Valid -> Failing -> Valid stream seam: stepping 1 byte past ill-formed lead
     // resumes clean decoding on the immediately following valid scalar.
     const std::string_view mixed = "A\xC3(é";
-    std::size_t stream_pos = 0U;
+    std::size_t stream_pos = kInitialDecodeOffset;
     char32_t decoded = 0U;
     ASSERT_TRUE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
     EXPECT_EQ(decoded, U'A');
     EXPECT_FALSE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
-    EXPECT_EQ(stream_pos, 1U);
+    EXPECT_EQ(stream_pos, kFirstDecodedByteOffset);
     ++stream_pos;
     ASSERT_TRUE(try_decode_utf8_codepoint(mixed, stream_pos, decoded));
     EXPECT_EQ(decoded, U'(');
@@ -1476,7 +1969,7 @@ TEST(BatchTextCodecUt, TryDecodeUtf8CodepointEnforcesRfc3629SeamsAndRecoversAfte
 TEST(BatchTextCodecUt, FoldedLatinAndTypographyCanonicalizePinnedVectorsIdempotentlyAndPreserveEngineTokens) {
     auto fold_sample = [](std::string_view src) {
         std::string out;
-        std::size_t i = 0U;
+        std::size_t i = kInitialDecodeOffset;
         while (i < src.size()) {
             const std::size_t start = i;
             char32_t cp = 0U;
@@ -1484,7 +1977,7 @@ TEST(BatchTextCodecUt, FoldedLatinAndTypographyCanonicalizePinnedVectorsIdempote
                 out.push_back(src[i++]);
                 continue;
             }
-            if (cp < 0x80U) {
+            if (cp < kAsciiCodepointLimit) {
                 out.push_back(static_cast<char>(cp));
                 continue;
             }
@@ -1565,7 +2058,9 @@ TEST(BatchTextCodecUt, ParseNumberedLineOpenerSeparatesValidOpenersFromMalformed
         {"fullwidth_digits_and_dot", "１０．　Fullwidth body　", NumberedOpenerKind::ValidItem, 10, "Fullwidth body"},
         {"fullwidth_paren_and_colon", "２） Paren", NumberedOpenerKind::ValidItem, 2, "Paren"},
         {"zero_index_preserved_for_strict_caller_rejection", "0. Zero item", NumberedOpenerKind::ValidItem, 0, "Zero item"},
-        {"int32_max_boundary_accepted", "2147483647. Max int", NumberedOpenerKind::ValidItem, 2147483647, "Max int"},
+        {"int32_max_boundary_accepted", "2147483647. Max int",
+         NumberedOpenerKind::ValidItem, std::numeric_limits<int>::max(),
+         "Max int"},
         {"int32_max_plus_one_rejected_as_malformed", "2147483648. Overflow", NumberedOpenerKind::MalformedOpener, 0, ""},
         {"uint64_overflow_rejected_as_malformed", "99999999999999999999. Overflow", NumberedOpenerKind::MalformedOpener, 0, ""},
         {"negative_opener_rejected_as_malformed", "-1. Negative", NumberedOpenerKind::MalformedOpener, 0, ""},

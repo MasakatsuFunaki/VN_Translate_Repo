@@ -1,19 +1,22 @@
-# End-to-end system tests for the FAVORITE proxy DLL.
+# End-to-end system tests for the packaged FAVORITE proxy DLL (`winmm.dll`).
 #
-# Two binaries:
-#   favorite_driver -- isolated host EXE; loads staged winmm.dll from a sandbox,
-#                      verifies module path, forwards timeGetTime and
-#                      mmioOpenA/mmioClose, and cleanly unloads via FreeLibrary.
-#   favorite_dll    -- GoogleTest SYSTEM runner:
-#                        1. Staged proxy DLL lifecycle, TSV load, WinMM
-#                           forwarding, log hygiene, and VN_DUMP_RUNTIME gating.
-#                        2. Real-game FVP .bin archive TOC binary search via
-#                           HookedFvpArchiveStrcmpiA (gated on VN_GAME_DIR).
+# Strict Clean-Room ST isolation (`clean-room-st` Rule 1):
+#   - Neither `favorite_driver` nor `favorite_dll` links `translator_runtime`
+#     or `translator_logic` or recompiles any production `.cpp` file.
+#   - `favorite_driver` is a standalone Win32 host executable (linked at FVP's
+#     canonical 0x00400000 image base) that loads the staged `winmm.dll` via
+#     `LoadLibraryW` out-of-process, exercises WinMM export forwarding, and (in
+#     live-hook modes) exposes FVP's exact RVA hook sites (`0x033610` TextPrint
+#     and `0x05D0DC`/`0x05D088` IAT slots) so the real packaged `winmm.dll`
+#     installs its live x86 inline detour, trampoline, and IAT hooks inside a
+#     separate OS process.
+#   - `favorite_dll` is the GoogleTest SYSTEM runner orchestrating sandboxed
+#     `favorite_driver` processes and verifying outputs, telemetry, and logs.
 
 include(GoogleTest)
 
 add_executable(favorite_driver driver_exe.cpp)
-target_link_libraries(favorite_driver PRIVATE shell32)
+target_link_libraries(favorite_driver PRIVATE shell32 gdi32 user32)
 target_compile_definitions(favorite_driver PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX
@@ -21,11 +24,17 @@ target_compile_definitions(favorite_driver PRIVATE
     _UNICODE
     _CRT_SECURE_NO_WARNINGS
 )
+if(MSVC)
+    target_link_options(favorite_driver PRIVATE
+        /BASE:0x00400000
+        /DYNAMICBASE:NO
+        /FIXED
+    )
+endif()
 add_dependencies(favorite_driver proxy)
 
 add_executable(favorite_dll favorite_dll.cpp)
 target_link_libraries(favorite_dll PRIVATE
-    translator_runtime
     GTest::gtest
     GTest::gtest_main
 )

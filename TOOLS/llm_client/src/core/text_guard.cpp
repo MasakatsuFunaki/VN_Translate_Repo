@@ -44,6 +44,11 @@ constexpr std::string_view kCornerQuoteSingleOpen = "\xE3\x80\x8C";
 constexpr std::string_view kCornerQuoteSingleClose = "\xE3\x80\x8D";
 constexpr std::string_view kCornerQuoteDoubleOpen = "\xE3\x80\x8E";
 constexpr std::string_view kCornerQuoteDoubleClose = "\xE3\x80\x8F";
+constexpr std::string_view kCurlyDoubleQuoteOpen = "\xE2\x80\x9C";
+constexpr std::string_view kCurlyDoubleQuoteClose = "\xE2\x80\x9D";
+constexpr std::string_view kDoublePrimeQuoteOpen = "\xE3\x80\x9D";
+constexpr std::string_view kDoublePrimeQuoteClose1 = "\xE3\x80\x9E";
+constexpr std::string_view kDoublePrimeQuoteClose2 = "\xE3\x80\x9F";
 constexpr std::string_view kSiglusNamaeA = "\xEF\xBC\x8A\xEF\xBC\xA1";
 constexpr std::string_view kSiglusNamaeB = "\xEF\xBC\x8A\xEF\xBC\xA2";
 constexpr std::string_view kMetalinguisticRomajiJp = "ローマ字";
@@ -946,6 +951,47 @@ PreCacheVerdict check_glossary_drift(
     return PreCacheVerdict::accept();
 }
 
+[[nodiscard]] static std::size_t count_non_overlapping(
+    std::string_view text,
+    std::string_view needle) noexcept {
+    if (needle.empty() || text.size() < needle.size()) {
+        return 0U;
+    }
+    std::size_t count = 0U;
+    std::size_t pos = 0U;
+    while ((pos = text.find(needle, pos)) != std::string_view::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
+}
+
+[[nodiscard]] static bool has_unbalanced_source_quotes(
+    std::string_view jp,
+    std::size_t jp_unescaped_ascii_double_quotes) noexcept {
+    if ((jp_unescaped_ascii_double_quotes & 1U) != 0U) {
+        return true;
+    }
+    if (count_non_overlapping(jp, kCornerQuoteSingleOpen) !=
+        count_non_overlapping(jp, kCornerQuoteSingleClose)) {
+        return true;
+    }
+    if (count_non_overlapping(jp, kCornerQuoteDoubleOpen) !=
+        count_non_overlapping(jp, kCornerQuoteDoubleClose)) {
+        return true;
+    }
+    if (count_non_overlapping(jp, kCurlyDoubleQuoteOpen) !=
+        count_non_overlapping(jp, kCurlyDoubleQuoteClose)) {
+        return true;
+    }
+    const std::size_t prime_open =
+        count_non_overlapping(jp, kDoublePrimeQuoteOpen);
+    const std::size_t prime_close =
+        count_non_overlapping(jp, kDoublePrimeQuoteClose1) +
+        count_non_overlapping(jp, kDoublePrimeQuoteClose2);
+    return prime_open != prime_close;
+}
+
 PreCacheVerdict check_control_and_quote_parity(
     std::string_view jp,
     std::string_view en,
@@ -976,7 +1022,8 @@ PreCacheVerdict check_control_and_quote_parity(
     }
 
     if (opts.check_balanced_ascii_quotes &&
-        (en_prof.unescaped_double_quotes & 1U) != 0U) {
+        (en_prof.unescaped_double_quotes & 1U) != 0U &&
+        !has_unbalanced_source_quotes(jp, jp_prof.unescaped_double_quotes)) {
         return PreCacheVerdict::reject(
             PreCacheRejectReason::UnbalancedQuotes,
             "unbalanced unescaped ASCII '\"' count in en (" +
