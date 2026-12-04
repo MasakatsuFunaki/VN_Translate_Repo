@@ -9,18 +9,25 @@
 // invariants, prompt construction, response parsing, ASCII sanitization, and
 // synthetic cast-roster bytecode gating (translate/{glossary,speaker_gate,translate_core}.h).
 #include "common/util.h"
+#include "translate/gemini_client.h"
 #include "translate/glossary.h"
 #include "translate/speaker_gate.h"
 #include "translate/translate_core.h"
 
+#include <boost/json.hpp>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <iterator>
 #include <limits>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -37,6 +44,9 @@ constexpr std::size_t kExpectedThreeLines = 3u;
 constexpr std::size_t kExpectedTwoLines = 2u;
 constexpr std::size_t kExpectedSingleLine = 1u;
 constexpr std::size_t kExpectedEmptyCount = 0u;
+constexpr std::size_t kFirstItemIndex = 0u;
+constexpr std::size_t kSecondItemIndex = 1u;
+constexpr int kZeroJpChars = 0;
 constexpr int kFirstNumberedLine = 1;
 constexpr int kSecondNumberedLine = 2;
 constexpr int kThirdNumberedLine = 3;
@@ -46,6 +56,10 @@ constexpr int kMinBatchSize = 1;
 constexpr int kSampleBatchCap = 4;
 constexpr int kZeroLimit = 0;
 constexpr int kNegativeValue = -1;
+constexpr int kExpectedCastPlateOccurrences = 2;
+constexpr int kFailedRosterCoverageCheck = 1;
+constexpr std::size_t kExpectedSpeakerPlateOffsetCount = 5u;
+constexpr std::size_t kExpectedPurgedEntryCount = 7u;
 constexpr std::size_t kThresholdExceedIncrement = 1u;
 constexpr std::size_t kSamplePaidCacheLines = 56103u;
 constexpr int kLookaheadOverflowCount = 5;
@@ -149,6 +163,9 @@ TEST(Translate, StripSpeakerTagsRemovesEchoedTagsAndPreservesMarkup) {
         {"macron_speaker_tag_folded_and_stripped",
          "[Tōya] Hi.",
          "Hi."},
+        {"leading_question_masked_speaker_tag_stripped",
+         "[?Kuro] \"Good evening.\"",
+         "\"Good evening.\""},
         {"surrounding_unicode_and_ascii_whitespace",
          "\u3000 [Kuro]  Good evening. \t\u3000",
          "Good evening."},
@@ -506,12 +523,41 @@ TEST(Translate, CachePreservesInsertionOrderAndSetDefaultIsNonOverwriting) {
     c.set("a", "A");
     c.set("b", "B2");
     ASSERT_EQ(c.size(), kExpectedTwoLines);
-    EXPECT_EQ(c.items()[0].first, "b");
-    EXPECT_EQ(c.items()[0].second, "B2");
-    EXPECT_EQ(c.items()[1].first, "a");
+    EXPECT_EQ(c.items()[kFirstItemIndex].first, "b");
+    EXPECT_EQ(c.items()[kFirstItemIndex].second, "B2");
+    EXPECT_EQ(c.items()[kSecondItemIndex].first, "a");
     c.set_default("a", "IGNORED");
     EXPECT_EQ(*c.get("a"), "A");
     EXPECT_EQ(c.get("missing"), nullptr);
+
+    // Ephemeral disk persistence: missing file returns 0/empty, atomic save+load
+    // preserves exact insertion order, and non-object JSON root throws.
+    const std::filesystem::path temp_dir =
+        std::filesystem::temp_directory_path() / "fav_ut_cache_roundtrip";
+    struct TempDirCleanup {
+        std::filesystem::path dir;
+        ~TempDirCleanup() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    } cleanup{temp_dir};
+    std::error_code ec;
+    std::filesystem::remove_all(temp_dir, ec);
+    std::filesystem::create_directories(temp_dir, ec);
+
+    const std::string missing_file = (temp_dir / "missing_cache.json").u8string();
+    EXPECT_EQ(tr::cache_entry_count(missing_file), kExpectedEmptyCount);
+    EXPECT_EQ(tr::load_cache(missing_file).size(), kExpectedEmptyCount);
+
+    const std::string saved_file = (temp_dir / "cache.json").u8string();
+    tr::save_cache(c, saved_file);
+    EXPECT_EQ(tr::cache_entry_count(saved_file), kExpectedTwoLines);
+    const tr::Cache reloaded = tr::load_cache(saved_file);
+    EXPECT_EQ(reloaded.items(), c.items());
+
+    const std::string array_file = (temp_dir / "invalid_array.json").u8string();
+    write_file(array_file, std::string("[\"not\", \"an\", \"object\"]"));
+    EXPECT_THROW((void)tr::load_cache(array_file), std::runtime_error);
 }
 
 TEST(Translate, GlossaryEntriesAreUniqueNonEmptyAndStrictlySevenBitAscii) {
@@ -525,7 +571,7 @@ TEST(Translate, GlossaryEntriesAreUniqueNonEmptyAndStrictlySevenBitAscii) {
         EXPECT_FALSE(jp.empty());
         EXPECT_FALSE(tr::strip(en).empty());
         EXPECT_TRUE(tr::is_ascii_clean(en)) << "Non-ASCII glossary EN: " << en;
-        EXPECT_EQ(jp_char_count(en), 0) << "Leaked JP in glossary EN: " << en;
+        EXPECT_EQ(jp_char_count(en), kZeroJpChars) << "Leaked JP in glossary EN: " << en;
         EXPECT_NE(en, "boku") << "Romaji pronoun 'boku' must never appear in glossary";
     }
     ASSERT_NE(map.find("ぼく"), map.end());
@@ -535,24 +581,138 @@ TEST(Translate, GlossaryEntriesAreUniqueNonEmptyAndStrictlySevenBitAscii) {
     EXPECT_EQ(map.find("…"), map.end());
     EXPECT_EQ(map.find("！？"), map.end());
 
+    EXPECT_EQ(tr::name_translations_ordered(), ordered);
+    EXPECT_EQ(tr::name_translations(), map);
+
+    EXPECT_EQ(tr::resolve_speaker_nameplate(""), std::nullopt);
+    EXPECT_EQ(tr::resolve_speaker_nameplate("　  \t　"), std::nullopt);
+    EXPECT_EQ(tr::resolve_speaker_nameplate("???"), std::optional<std::string>("???"));
     EXPECT_EQ(tr::resolve_speaker_nameplate("？？？"), std::optional<std::string>("???"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("　？クロ　　"), std::optional<std::string>("?Kuro"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("？サブ５"), std::optional<std::string>("?Sub 5"));
     EXPECT_EQ(tr::resolve_speaker_nameplate("クロ？"), std::optional<std::string>("Kuro?"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("？クロ？"), std::optional<std::string>("?Kuro?"));
+    EXPECT_EQ(tr::resolve_speaker_nameplate("？見知らぬ文字列"), std::nullopt);
     EXPECT_EQ(tr::resolve_speaker_nameplate("見知らぬ文字列"), std::nullopt);
 
+    EXPECT_FALSE(tr::is_known_speaker_label(""));
+    EXPECT_TRUE(tr::is_known_speaker_label("NARRATION"));
+    EXPECT_TRUE(tr::is_known_speaker_label("READ-ONLY CONTEXT"));
+    EXPECT_TRUE(tr::is_known_speaker_label("TRANSLATE"));
+    EXPECT_TRUE(tr::is_known_speaker_label("?Kuro"));
+    EXPECT_TRUE(tr::is_known_speaker_label("Toya"));
+    EXPECT_FALSE(tr::is_known_speaker_label("Tōya"));
+    EXPECT_TRUE(tr::is_known_speaker_label("クロ"));
+    EXPECT_TRUE(tr::is_known_speaker_label("？サブ５"));
+    EXPECT_FALSE(tr::is_known_speaker_label("April 15"));
+    EXPECT_FALSE(tr::is_known_speaker_label("Chapter 1"));
+    EXPECT_FALSE(tr::is_known_speaker_label("Phone"));
+    EXPECT_FALSE(tr::is_known_speaker_label("？見知らぬ"));
+
+    // Table 3 (`ExactUiOverrides`) is intentionally empty in SakuraMoyu so zero
+    // glossary or UI strings are seeded into the dialogue translation cache.
+    const auto& ui_overrides = tr::exact_ui_overrides();
+    EXPECT_TRUE(ui_overrides.empty());
+
     const std::string_view sys_prompt(tr::SYSTEM_PROMPT);
+    const std::string_view neutral_prompt(tr::NEUTRAL_SYSTEM_PROMPT);
     EXPECT_NE(sys_prompt.find("[ふりがな|漢字]"), std::string_view::npos);
     EXPECT_NE(sys_prompt.find("[READ-ONLY CONTEXT]"), std::string_view::npos);
-    for (const char* req : {"Toa", "Hiiragi", "Ando", "Yozuki", "Fuyutsuki",
-                            "Himukai", "Tooya", "Hiyo-chan", "Tomo-kun"}) {
-        EXPECT_NE(sys_prompt.find(req), std::string_view::npos) << req;
-    }
-
-    const std::string_view neutral_prompt(tr::NEUTRAL_SYSTEM_PROMPT);
+    EXPECT_NE(sys_prompt.find("<character_dossier>"), std::string_view::npos);
+    EXPECT_NE(sys_prompt.find("<terminology>"), std::string_view::npos);
     EXPECT_NE(neutral_prompt.find("<name_reference>"), std::string_view::npos);
     EXPECT_NE(neutral_prompt.find("<terminology>"), std::string_view::npos);
-    for (const char* req : {"Toa", "Yozuki Shrine", "Tooya", "Hiyo-chan", "Tomo-kun"}) {
-        EXPECT_NE(neutral_prompt.find(req), std::string_view::npos) << req;
+
+    // Table 1 (`PromptGlossary` guard rules) whole-table declarative invariants:
+    // unique non-empty JP keys, 7-bit ASCII canonical/forbidden spellings with
+    // zero overlap, universal presence in both SYSTEM_PROMPT and
+    // NEUTRAL_SYSTEM_PROMPT, and cross-table consistency with speaker nameplates.
+    const auto& rules = tr::prompt_glossary_rules();
+    ASSERT_FALSE(rules.empty());
+    std::unordered_set<std::string_view> seen_rule_jps;
+    for (const auto& rule : rules) {
+        SCOPED_TRACE(std::string(rule.jp));
+        EXPECT_FALSE(rule.jp.empty());
+        EXPECT_TRUE(seen_rule_jps.insert(rule.jp).second)
+            << "Duplicate rule.jp in prompt_glossary_rules(): " << rule.jp;
+        EXPECT_FALSE(rule.canonical_en.empty());
+        EXPECT_NE(sys_prompt.find(rule.jp), std::string_view::npos)
+            << "Missing rule.jp in SYSTEM_PROMPT: " << rule.jp;
+        EXPECT_NE(neutral_prompt.find(rule.jp), std::string_view::npos)
+            << "Missing rule.jp in NEUTRAL_SYSTEM_PROMPT: " << rule.jp;
+
+        for (const std::string_view canon : rule.canonical_en) {
+            EXPECT_FALSE(canon.empty());
+            EXPECT_TRUE(tr::is_ascii_clean(canon)) << canon;
+            EXPECT_NE(sys_prompt.find(canon), std::string_view::npos)
+                << "Missing canonical_en in SYSTEM_PROMPT: " << canon;
+            EXPECT_NE(neutral_prompt.find(canon), std::string_view::npos)
+                << "Missing canonical_en in NEUTRAL_SYSTEM_PROMPT: " << canon;
+            for (const std::string_view drift : rule.forbidden_drifts) {
+                EXPECT_NE(canon, drift)
+                    << "Glossary rule overlaps canonical and forbidden drift: " << canon;
+            }
+        }
+        for (const std::string_view drift : rule.forbidden_drifts) {
+            EXPECT_FALSE(drift.empty());
+            EXPECT_TRUE(tr::is_ascii_clean(drift)) << drift;
+        }
+        for (const std::string_view neg_jp : rule.negative_jp_guards) {
+            EXPECT_FALSE(neg_jp.empty());
+            EXPECT_NE(neg_jp, rule.jp);
+        }
+
+        if (const auto plate_it = map.find(std::string(rule.jp));
+            plate_it != map.end()) {
+            const std::string& plate_en = plate_it->second;
+            const bool consistent = std::any_of(
+                rule.canonical_en.begin(), rule.canonical_en.end(),
+                [&](std::string_view canon) {
+                    return canon == plate_en ||
+                           canon.find(plate_en) != std::string_view::npos;
+                });
+            EXPECT_TRUE(consistent)
+                << "Speaker nameplate '" << plate_en
+                << "' is inconsistent with canonical_en for " << rule.jp;
+        }
     }
+    EXPECT_EQ(seen_rule_jps.size(), rules.size());
+
+    // Whole-struct invariants on `sakura_pre_cache_guard_options()`.
+    const vn::llm::PreCacheGuardOptions& guard_opts =
+        tr::sakura_pre_cache_guard_options();
+    EXPECT_TRUE(guard_opts.allowed_romaji_tokens.empty());
+    EXPECT_EQ(guard_opts.glossary_rules.size(), rules.size());
+    ASSERT_FALSE(guard_opts.known_proper_nouns.empty());
+    std::unordered_set<std::string_view> seen_proper_nouns;
+    for (const std::string_view noun : guard_opts.known_proper_nouns) {
+        SCOPED_TRACE(std::string(noun));
+        EXPECT_FALSE(noun.empty());
+        EXPECT_TRUE(tr::is_ascii_clean(noun)) << noun;
+        EXPECT_EQ(jp_char_count(std::string(noun)), kZeroJpChars) << noun;
+        EXPECT_TRUE(seen_proper_nouns.insert(noun).second)
+            << "Duplicate entry in known_proper_nouns: " << noun;
+    }
+    EXPECT_EQ(seen_proper_nouns.size(), guard_opts.known_proper_nouns.size());
+
+    EXPECT_TRUE(guard_opts.parity.check_percent_tokens);
+    EXPECT_TRUE(guard_opts.parity.check_dollar_tokens);
+    EXPECT_TRUE(guard_opts.parity.check_bracket_tags);
+    EXPECT_FALSE(guard_opts.parity.check_newline_parity);
+    EXPECT_TRUE(guard_opts.parity.check_backslash_at);
+    EXPECT_TRUE(guard_opts.parity.check_siglus_namae);
+    EXPECT_TRUE(guard_opts.parity.check_angle_n_token);
+    EXPECT_TRUE(guard_opts.parity.check_balanced_ascii_quotes);
+    EXPECT_FALSE(guard_opts.parity.require_outer_quotes_when_jp_bracketed);
+    EXPECT_FALSE(guard_opts.parity.allow_outer_corner_quotes);
+    EXPECT_FALSE(guard_opts.allow_outer_corner_quotes);
+    EXPECT_TRUE(guard_opts.reject_fullwidth_ascii);
+    EXPECT_FALSE(guard_opts.allow_leading_fullwidth_space);
+    EXPECT_FALSE(vn::llm::LeakedJapaneseOptions{}.allow_siglus_namae_macros);
+    EXPECT_FALSE(
+        vn::llm::check_pre_cache_line("「おはよう」", "\"Good morning, ＊Ａ.\"",
+                                      guard_opts)
+            .accepted);
 }
 
 TEST(Translate, ValidateOptionsRefusesInvalidAndNonFiniteCaps) {
@@ -623,7 +783,16 @@ TEST(Translate, SpeakerGatePassesValidCastAndFailsEmptyOrUnknownCastBytecode) {
         Bytes body;
         body.push_back(kFaceGraphicOpcode);
         body.push_back(kSampleByteOperand);
-        append_push_string(body, "　クロ　");
+        append_push_string(body, "　 ？？？ 　");
+        body.push_back(kFaceGraphicOpcode);
+        body.push_back(kSampleByteOperand);
+        append_push_string(body, "　？クロ　　");
+        body.push_back(kFaceGraphicOpcode);
+        body.push_back(kSampleByteOperand);
+        append_push_string(body, "　クロ？　");
+        body.push_back(kFaceGraphicOpcode);
+        body.push_back(kSampleByteOperand);
+        append_push_string(body, "　 ？ハル 　");
         body.push_back(kFaceGraphicOpcode);
         body.push_back(kSampleByteOperand);
         append_push_string(body, "　ハル　");
@@ -634,8 +803,8 @@ TEST(Translate, SpeakerGatePassesValidCastAndFailsEmptyOrUnknownCastBytecode) {
         const Bytes hcb = build_synthetic_hcb(body);
         const auto cast = tr::cast_registry(hcb);
         ASSERT_EQ(cast.size(), kExpectedTwoLines);
-        EXPECT_EQ(cast.at("クロ"), 1);
-        EXPECT_EQ(cast.at("ハル"), 1);
+        EXPECT_EQ(cast.at("クロ"), kExpectedCastPlateOccurrences);
+        EXPECT_EQ(cast.at("ハル"), kExpectedCastPlateOccurrences);
 
         const tr::SpeakerCheckReport report = tr::run_speaker_checks(hcb);
         EXPECT_TRUE(report.passed) << report.reason;
@@ -650,7 +819,7 @@ TEST(Translate, SpeakerGatePassesValidCastAndFailsEmptyOrUnknownCastBytecode) {
         EXPECT_TRUE(tr::cast_registry(empty_hcb).empty());
         const tr::SpeakerCheckReport empty_report = tr::run_speaker_checks(empty_hcb);
         EXPECT_FALSE(empty_report.passed);
-        EXPECT_EQ(empty_report.failed_check, 1);
+        EXPECT_EQ(empty_report.failed_check, kFailedRosterCoverageCheck);
         EXPECT_EQ(empty_report.registry_names, kExpectedEmptyCount);
     }
 
@@ -664,7 +833,7 @@ TEST(Translate, SpeakerGatePassesValidCastAndFailsEmptyOrUnknownCastBytecode) {
         const tr::SpeakerCheckReport unknown_report =
             tr::run_speaker_checks(build_synthetic_hcb(body));
         EXPECT_FALSE(unknown_report.passed);
-        EXPECT_EQ(unknown_report.failed_check, 1);
+        EXPECT_EQ(unknown_report.failed_check, kFailedRosterCoverageCheck);
         EXPECT_EQ(unknown_report.registry_names, kExpectedSingleLine);
         EXPECT_FALSE(unknown_report.reason.empty());
     }
@@ -677,6 +846,8 @@ TEST(Translate, MapLineSpeakersResolvesUnambiguousSubroutinesAndIgnoresNonSpeake
     body.push_back(kFuncHeaderOpcode);
     body.push_back(kSampleByteOperand);
     body.push_back(kSampleByteOperand);
+    append_push_string(body, "　 ？？？ 　");
+    append_push_string(body, "　？クロ　　");
     append_push_string(body, "　クロ　");
     body.push_back(kReturnOpcode);
 
@@ -790,7 +961,7 @@ TEST(Translate, AnalyzeHcbMetadataDisambiguatesSharedVoiceSubroutinesAndTracksSc
     body.push_back(kReturnOpcode);
 
     const tr::HcbMetadata meta = tr::analyze_hcb_metadata(build_synthetic_hcb(body));
-    EXPECT_EQ(meta.speaker_plate_offsets.size(), 5u);
+    EXPECT_EQ(meta.speaker_plate_offsets.size(), kExpectedSpeakerPlateOffsetCount);
 
     EXPECT_EQ(meta.line_speakers.find(unvoiced_sub5_line), meta.line_speakers.end());
     ASSERT_NE(meta.line_speakers.find(voiced_usausa_line), meta.line_speakers.end());
@@ -906,7 +1077,7 @@ TEST(Translate, PurgeFailedEntriesRemovesAllUnusableCategoriesPreservingOrderAnd
     cache.set("bg152n", "bg152n");
     cache.set("クロ", "Kuro");
 
-    EXPECT_EQ(tr::purge_failed_entries(cache), 7u);
+    EXPECT_EQ(tr::purge_failed_entries(cache), kExpectedPurgedEntryCount);
     const std::vector<std::pair<std::string, std::string>> expected = {
         {"朝が来た。", "Morning came."},
         {"OK", "OK"},
@@ -1105,4 +1276,240 @@ TEST(Translate, EmptyCandidateErrorMessageMatcherCoversCaseAndUnrelatedErrors) {
         SCOPED_TRACE(tc.name);
         EXPECT_EQ(tr::is_empty_candidate_error_message(tc.message), tc.expected);
     }
+}
+
+TEST(Translate, CallGeminiSendsDefaultWireEnvelopeAndExtractsSingleMultiAndBatchUsage) {
+    namespace bj = boost::json;
+    namespace gm = fav::gemini;
+
+    constexpr std::int64_t kZeroTokens = 0;
+    constexpr std::int64_t kSinglePromptTokens = 900;
+    constexpr std::int64_t kSingleCandidateTokens = 18;
+    constexpr std::int64_t kSingleThoughtTokens = 240;
+    constexpr std::int64_t kSingleExpectedOutputTokens = 258;
+    constexpr std::int64_t kSingleCachedTokens = 600;
+
+    constexpr std::int64_t kMultiPromptTokens = 1400;
+    constexpr std::int64_t kMultiCandidateTokens = 52;
+    constexpr std::int64_t kMultiThoughtTokens = 380;
+    constexpr std::int64_t kMultiExpectedOutputTokens = 432;
+    constexpr std::int64_t kMultiCachedTokens = 950;
+
+    constexpr std::int64_t kExpectedTotalInputTokens = 2300;
+    constexpr std::int64_t kExpectedTotalOutputTokens = 690;
+    constexpr std::int64_t kExpectedTotalThoughtTokens = 620;
+    constexpr std::int64_t kExpectedTotalCachedTokens = 1550;
+
+    auto build_wire_reply = [](std::string_view finish_reason,
+                               std::int64_t prompt_toks,
+                               std::int64_t cand_toks,
+                               std::int64_t thought_toks,
+                               std::int64_t cached_toks,
+                               std::string_view visible_text) {
+        bj::object part;
+        part["text"] = visible_text;
+        bj::object content;
+        content["role"] = "model";
+        content["parts"] = bj::array{std::move(part)};
+        bj::object candidate;
+        candidate["content"] = std::move(content);
+        candidate["finishReason"] = finish_reason;
+        bj::object usage;
+        usage["promptTokenCount"] = prompt_toks;
+        usage["candidatesTokenCount"] = cand_toks;
+        usage["thoughtsTokenCount"] = thought_toks;
+        usage["cachedContentTokenCount"] = cached_toks;
+        bj::object root;
+        root["candidates"] = bj::array{std::move(candidate)};
+        root["usageMetadata"] = std::move(usage);
+        return root;
+    };
+
+    class LocalGeminiEndpoint final : public gm::Endpoint {
+    public:
+        struct RecordedCall {
+            std::string model;
+            bj::object wire_request;
+            int timeout_sec = 0;
+        };
+
+        void enqueue(bj::value response) {
+            responses_.push_back(std::move(response));
+        }
+
+        bj::value generate_content(std::string_view model,
+                                   const bj::object& wire_request,
+                                   int timeout_sec) override {
+            calls_.push_back(RecordedCall{std::string(model), wire_request, timeout_sec});
+            const std::size_t idx = call_idx_++;
+            const bj::value& reply =
+                idx < responses_.size() ? responses_[idx] : responses_.back();
+            const gm::Usage delta =
+                gm::extract_usage(gm::parse_generate_content_response(reply));
+            accumulated_usage_.input_tokens += delta.input_tokens;
+            accumulated_usage_.output_tokens += delta.output_tokens;
+            accumulated_usage_.thought_tokens += delta.thought_tokens;
+            accumulated_usage_.cache_read_input_tokens += delta.cache_read_input_tokens;
+            accumulated_usage_.cache_creation_input_tokens +=
+                delta.cache_creation_input_tokens;
+            return reply;
+        }
+
+        const std::vector<RecordedCall>& calls() const noexcept { return calls_; }
+        const gm::Usage& accumulated_usage() const noexcept { return accumulated_usage_; }
+
+    private:
+        std::vector<bj::value> responses_;
+        std::vector<RecordedCall> calls_;
+        std::size_t call_idx_ = 0u;
+        gm::Usage accumulated_usage_;
+    };
+
+    auto extract_wire_str = [](const bj::value& v) {
+        return std::string(v.as_string().data(), v.as_string().size());
+    };
+
+    auto assert_default_wire_envelope = [&](const LocalGeminiEndpoint::RecordedCall& call) {
+        EXPECT_EQ(call.model, tr::MODEL);
+        EXPECT_EQ(call.timeout_sec, gm::kDefaultTimeoutSec);
+
+        ASSERT_NE(call.wire_request.if_contains("systemInstruction"), nullptr);
+        const std::string sys_text = extract_wire_str(
+            call.wire_request.at("systemInstruction").as_object()
+                .at("parts").as_array().at(kFirstItemIndex).as_object()
+                .at("text"));
+        EXPECT_EQ(sys_text, tr::SYSTEM_PROMPT);
+
+        ASSERT_NE(call.wire_request.if_contains("generationConfig"), nullptr);
+        const bj::object& gen_cfg = call.wire_request.at("generationConfig").as_object();
+        EXPECT_EQ(gen_cfg.at("maxOutputTokens").to_number<std::int64_t>(),
+                  gm::kMaxOutputTokens);
+        EXPECT_EQ(gen_cfg.if_contains("thinkingBudget"), nullptr);
+        ASSERT_NE(gen_cfg.if_contains("thinkingConfig"), nullptr);
+        const bj::object& thinking_cfg = gen_cfg.at("thinkingConfig").as_object();
+        EXPECT_EQ(thinking_cfg.if_contains("thinkingBudget"), nullptr);
+        ASSERT_EQ(thinking_cfg.size(), kExpectedSingleLine);
+        EXPECT_EQ(extract_wire_str(thinking_cfg.at("thinkingLevel")), "MEDIUM");
+    };
+
+    LocalGeminiEndpoint endpoint;
+    // Call 0: single-line `call_gemini` with echoed speaker tag + curly quotes/ellipsis.
+    endpoint.enqueue(build_wire_reply(
+        "STOP", kSinglePromptTokens, kSingleCandidateTokens, kSingleThoughtTokens,
+        kSingleCachedTokens, "1. [Kuro] “Good morning…”\n"));
+    // Call 1: 4-line `call_gemini` with 0 thought tokens -> throws ZeroThoughtError.
+    endpoint.enqueue(build_wire_reply(
+        "STOP", kZeroTokens, kZeroTokens, kZeroTokens, kZeroTokens,
+        "1. \"A\"\n2. \"B\"\n3. \"C\"\n4. \"D\"\n"));
+    // Call 2: multi-line `call_gemini` recovery with wrapped continuations + speaker tags.
+    endpoint.enqueue(build_wire_reply(
+        "STOP", kMultiPromptTokens, kMultiCandidateTokens, kMultiThoughtTokens,
+        kMultiCachedTokens,
+        "1. \"Wait here for\n20 minutes until\n10:30 PM.\"\n"
+        "2. [Taiga] \"Got it.\"\n"
+        "3. The night breeze stirred the cherry blossoms.\n"));
+
+    gm::Client client(&endpoint);
+
+    const std::vector<std::string> prev_ctx = {
+        "[Taiga] JP: 「起きたか」 | EN: \"Are you awake?\"",
+    };
+    const std::vector<std::string> after_ctx = {
+        "[Kuro] 「朝ごはんにしよう」",
+    };
+
+    // 1. Single-line `call_gemini` round trip.
+    const std::map<int, std::string> single_map =
+        tr::call_gemini(client, {"[Kuro] 「おはよう」"}, prev_ctx, after_ctx);
+    ASSERT_EQ(endpoint.calls().size(), kExpectedSingleLine);
+    assert_default_wire_envelope(endpoint.calls()[kFirstItemIndex]);
+    const std::string user_prompt_0 = extract_wire_str(
+        endpoint.calls()[kFirstItemIndex].wire_request
+            .at("contents").as_array().at(kFirstItemIndex).as_object()
+            .at("parts").as_array().at(kFirstItemIndex).as_object()
+            .at("text"));
+    EXPECT_NE(user_prompt_0.find("<previous_context>\n"
+                                 "[Taiga] JP: 「起きたか」 | EN: \"Are you awake?\"\n"
+                                 "</previous_context>"),
+              std::string::npos) << user_prompt_0;
+    EXPECT_NE(user_prompt_0.find("<lines_to_translate>\n"
+                                 "1. [Kuro] 「おはよう」\n"
+                                 "</lines_to_translate>"),
+              std::string::npos) << user_prompt_0;
+    EXPECT_NE(user_prompt_0.find("<context_after>\n"
+                                 "[Kuro] 「朝ごはんにしよう」\n"
+                                 "</context_after>"),
+              std::string::npos) << user_prompt_0;
+    EXPECT_NE(user_prompt_0.find("Output EXACTLY 1 numbered translations"),
+              std::string::npos) << user_prompt_0;
+    ASSERT_EQ(single_map.size(), kExpectedSingleLine);
+    EXPECT_EQ(single_map.at(kFirstNumberedLine), "\"Good morning...\"");
+
+    // 2. Valid -> Failing -> Valid seam: 4-line zero-thought batch throws ZeroThoughtError.
+    EXPECT_THROW(
+        (void)tr::call_gemini(client,
+                              {"「一」", "「二」", "「三」", "「四」"},
+                              prev_ctx, after_ctx),
+        tr::ZeroThoughtError);
+    ASSERT_EQ(endpoint.calls().size(), kExpectedTwoLines);
+
+    // 3. Multi-line `call_gemini` recovery on the same `Client` instance.
+    const std::vector<std::string> multi_lines = {
+        "[Chiwa] 「ここで二十分待って」",
+        "[Taiga] 「わかった」",
+        "　夜風が桜を揺らした。",
+    };
+    const std::map<int, std::string> multi_map =
+        tr::call_gemini(client, multi_lines, prev_ctx, after_ctx);
+    ASSERT_EQ(endpoint.calls().size(), kExpectedThreeLines);
+    assert_default_wire_envelope(endpoint.calls()[kExpectedTwoLines]);
+    const std::string user_prompt_2 = extract_wire_str(
+        endpoint.calls()[kExpectedTwoLines].wire_request
+            .at("contents").as_array().at(kFirstItemIndex).as_object()
+            .at("parts").as_array().at(kFirstItemIndex).as_object()
+            .at("text"));
+    EXPECT_NE(user_prompt_2.find("1. [Chiwa] 「ここで二十分待って」\n"
+                                 "2. [Taiga] 「わかった」\n"
+                                 "3. 　夜風が桜を揺らした。\n"),
+              std::string::npos) << user_prompt_2;
+    EXPECT_NE(user_prompt_2.find("Output EXACTLY 3 numbered translations"),
+              std::string::npos) << user_prompt_2;
+
+    ASSERT_EQ(multi_map.size(), kExpectedThreeLines);
+    EXPECT_EQ(multi_map.at(kFirstNumberedLine),
+              "\"Wait here for 20 minutes until 10:30 PM.\"");
+    EXPECT_EQ(multi_map.at(kSecondNumberedLine), "\"Got it.\"");
+    EXPECT_EQ(multi_map.at(kThirdNumberedLine),
+              "The night breeze stirred the cherry blossoms.");
+
+    // Verify accumulated `gemini::Usage` across all completed responses
+    // (`output_tokens == candidatesTokenCount + thoughtsTokenCount`).
+    const gm::Usage& total_usage = endpoint.accumulated_usage();
+    EXPECT_EQ(total_usage.input_tokens, kExpectedTotalInputTokens);
+    EXPECT_EQ(total_usage.output_tokens, kExpectedTotalOutputTokens);
+    EXPECT_EQ(total_usage.thought_tokens, kExpectedTotalThoughtTokens);
+    EXPECT_EQ(total_usage.cache_read_input_tokens, kExpectedTotalCachedTokens);
+    EXPECT_EQ(total_usage.cache_creation_input_tokens, kZeroTokens);
+
+    // Direct `call_gemini_batch` usage parity check on single + multi responses.
+    LocalGeminiEndpoint batch_ep;
+    batch_ep.enqueue(build_wire_reply(
+        "STOP", kSinglePromptTokens, kSingleCandidateTokens, kSingleThoughtTokens,
+        kSingleCachedTokens, "1. \"Good morning.\"\n"));
+    batch_ep.enqueue(build_wire_reply(
+        "STOP", kMultiPromptTokens, kMultiCandidateTokens, kMultiThoughtTokens,
+        kMultiCachedTokens, "1. \"Line one.\"\n2. \"Line two.\"\n"));
+    gm::Client batch_client(&batch_ep);
+    const tr::BatchResult b1 =
+        tr::call_gemini_batch(batch_client, {"[Kuro] 「おはよう」"}, prev_ctx, after_ctx);
+    const tr::BatchResult b2 = tr::call_gemini_batch(
+        batch_client, {"[Kuro] 「一」", "[Taiga] 「二」"}, prev_ctx, after_ctx);
+    EXPECT_EQ(b1.usage.output_tokens, kSingleExpectedOutputTokens);
+    EXPECT_EQ(b2.usage.output_tokens, kMultiExpectedOutputTokens);
+    EXPECT_EQ(b1.usage.input_tokens + b2.usage.input_tokens, kExpectedTotalInputTokens);
+    EXPECT_EQ(b1.usage.output_tokens + b2.usage.output_tokens, kExpectedTotalOutputTokens);
+    EXPECT_EQ(b1.usage.thought_tokens + b2.usage.thought_tokens,
+              kExpectedTotalThoughtTokens);
+    EXPECT_EQ(b1.usage.cache_read_input_tokens + b2.usage.cache_read_input_tokens,
+              kExpectedTotalCachedTokens);
 }

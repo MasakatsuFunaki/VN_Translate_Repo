@@ -601,10 +601,14 @@ TEST(TranslatePipelineCt, SubsequentBatchBelowSixteenLineSeamAllowsZeroThoughtCo
 
 TEST(TranslatePipelineCt,
      RejectsNonAsciiAndNulTranslationsBeforeCachingAndFeedsCleanTsvIntoProxyConsumer) {
-    constexpr int kSixLineBatch = 6;
-    constexpr std::size_t kExpectedSingleCall = 1u;
-    constexpr std::size_t kExpectedTwoCalls = 2u;
+    constexpr std::size_t kExpectedPass1Calls = 2u;
+    constexpr std::size_t kExpectedPass2TotalCalls = 4u;
+    constexpr std::size_t kMinExpectedPass1TsvRows = 3u;
     constexpr std::size_t kFvpGridColumns = 58u;
+    constexpr char kEmbeddedNulPayload[] = "Hello\0world";
+    constexpr std::size_t kEmbeddedNulPayloadLen =
+        sizeof(kEmbeddedNulPayload) - kNulTerminatorBytes;
+    static_assert(kEmbeddedNulPayloadLen == 11u);
 
     const ScopedTempDir sandbox("fav_ct_ascii_gate_and_proxy_consumer");
     const fs::path& dir = sandbox.path();
@@ -626,6 +630,10 @@ TEST(TranslatePipelineCt,
         "　夜風に乗って薄紅色の花びらがふわりと揺れた。";
     constexpr const char* kJpLine6QuietNight =
         "「静かな夜だね、大雅」";
+    constexpr const char* kJpLine7EmbeddedNul =
+        "「挨拶の声が途中で途切れた」";
+    constexpr const char* kJpLine8RawHighByte =
+        "「遠い電波が夜空に混じった」";
 
     {
         fav::Bytes body;
@@ -633,6 +641,8 @@ TEST(TranslatePipelineCt,
         const std::uint32_t chiwa_sub = append_speaker_subroutine(body, "　千和　");
         const std::uint32_t taiga_sub = append_speaker_subroutine(body, "　大雅　");
 
+        // Scene 1 (`0x01` #1): 3 foldable ASCII lines + 4 per-line poison classes
+        // (`€`, emoji, leaked kana/kanji, and embedded `0x00` NUL).
         body.push_back(kFuncHeaderOp);
         body.push_back(kZeroOperand);
         body.push_back(kZeroOperand);
@@ -642,30 +652,50 @@ TEST(TranslatePipelineCt,
         append_spoken_line(body, taiga_sub, kJpLine4TicketPrice);
         append_hcb_push_string(body, kJpLine5NightPetals);
         append_spoken_line(body, kuro_sub, kJpLine6QuietNight);
+        append_spoken_line(body, taiga_sub, kJpLine7EmbeddedNul);
+        body.push_back(kReturnOp);
+
+        // Scene 2 (`0x01` #2): exercises raw ill-formed UTF-8 `0xFF` wire byte
+        // without aborting Scene 1's per-line validation commit.
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        append_spoken_line(body, kuro_sub, kJpLine8RawHighByte);
         body.push_back(kReturnOp);
         fav::write_file(hcb_path, finalize_hcb(body));
     }
 
     ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
 
-    // Pass 1 response: Lines 1-3 fold cleanly to 7-bit ASCII (including macrons,
-    // NBSP, Japanese corner quotes, and degree symbols); Lines 4-6 contain
-    // unmappable UTF-8 (`€`, emoji) or leaked kanji and must be rejected before
-    // entering cache.json or translation_table.tsv.
-    const std::string pass1_visible =
+    // Pass 1 responses:
+    //   - Scene 1 Lines 1-3 fold cleanly to 7-bit ASCII (macrons, NBSP, corner quotes,
+    //     degree symbols); Lines 4-7 contain unmappable UTF-8 (`€`, emoji), leaked
+    //     kana/kanji (`夜のさくら`), and an actual embedded `0x00` NUL byte
+    //     (`std::string("Hello\0world", 11)`).
+    //   - Scene 2 Line 8 contains a raw ill-formed UTF-8 high byte (`\xFF`).
+    std::string pass1_scene1_visible =
         "1. [Kuro] It’s okay. I promise, I promise. I won’t ever let you be alone.\n"
         "2. <Cherry blossoms|さくら> drifted quietly past the café window.\n"
         "3. [十夜] 「Tōya\u00A0waited at 18°C in front of the school gate.」\n"
         "4. It says tonight's train ticket costs 100€.\n"
         "5. Pale pink petals swayed gently on the night breeze 🌸\n"
-        "6. It is a quiet 夜, Taiga.\n";
+        "6. It is a quiet 夜のさくら, Taiga.\n"
+        "7. ";
+    pass1_scene1_visible.append(kEmbeddedNulPayload, kEmbeddedNulPayloadLen);
+    pass1_scene1_visible.push_back('\n');
+
+    constexpr char kRawHighByteResponse[] = "1. \"Static in the night sky \xFF\"\n";
+    const std::string_view pass1_scene2_visible(
+        kRawHighByteResponse, sizeof(kRawHighByteResponse) - kNulTerminatorBytes);
 
     QueuedEndpoint endpoint;
     endpoint.enqueue(kJpLine1KuroPromise, make_wire_response(
-        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass1_visible));
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass1_scene1_visible));
+    endpoint.enqueue(kJpLine8RawHighByte, make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass1_scene2_visible));
 
     tr::TranslateOptions opt;
-    opt.batch_size = kSixLineBatch;
+    opt.batch_size = vn::llm::kDefaultBatchSize;
     opt.model = "gemini-4-carbon";
     opt.thinking_level = "MEDIUM";
     opt.endpoint = &endpoint;
@@ -677,7 +707,7 @@ TEST(TranslatePipelineCt,
     opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
 
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    ASSERT_EQ(endpoint.call_count(), kExpectedSingleCall);
+    ASSERT_EQ(endpoint.call_count(), kExpectedPass1Calls);
     EXPECT_FALSE(has_any_tmp_files(dir));
 
     const tr::Cache pass1_cache = tr::load_cache(cache_path);
@@ -693,6 +723,8 @@ TEST(TranslatePipelineCt,
     EXPECT_FALSE(pass1_cache.contains(kJpLine4TicketPrice));
     EXPECT_FALSE(pass1_cache.contains(kJpLine5NightPetals));
     EXPECT_FALSE(pass1_cache.contains(kJpLine6QuietNight));
+    EXPECT_FALSE(pass1_cache.contains(kJpLine7EmbeddedNul));
+    EXPECT_FALSE(pass1_cache.contains(kJpLine8RawHighByte));
 
     // Verify every English column emitted in Pass 1 TSV is strictly 7-bit ASCII.
     const fav::Bytes pass1_tsv_raw = fav::read_file(tsv_path);
@@ -702,6 +734,8 @@ TEST(TranslatePipelineCt,
     EXPECT_EQ(pass1_tsv.find(kJpLine4TicketPrice), std::string::npos);
     EXPECT_EQ(pass1_tsv.find(kJpLine5NightPetals), std::string::npos);
     EXPECT_EQ(pass1_tsv.find(kJpLine6QuietNight), std::string::npos);
+    EXPECT_EQ(pass1_tsv.find(kJpLine7EmbeddedNul), std::string::npos);
+    EXPECT_EQ(pass1_tsv.find(kJpLine8RawHighByte), std::string::npos);
 
     std::size_t pos = 0u;
     std::size_t pass1_tsv_rows = 0u;
@@ -728,39 +762,53 @@ TEST(TranslatePipelineCt,
             EXPECT_LT(b, kAsciiCeiling) << "Non-ASCII byte in TSV English column: " << en_col;
         }
     }
-    ASSERT_GE(pass1_tsv_rows, 3u);
+    ASSERT_GE(pass1_tsv_rows, kMinExpectedPass1TsvRows);
 
-    // Pass 2 (Resume): only the 3 rejected lines must be re-requested, and clean
-    // ASCII replacements complete the runtime TSV.
-    const std::string pass2_visible =
+    // Pass 2 (Resume): only the 4 rejected Scene 1 lines + 1 rejected Scene 2 line
+    // are re-requested, and clean ASCII replacements complete the runtime TSV.
+    const std::string pass2_scene1_visible =
         "1. It says tonight's train ticket costs 100 EUR.\n"
         "2. Pale pink petals swayed gently on the night breeze.\n"
-        "3. It is a quiet night, Taiga.\n";
+        "3. It is a quiet night, Taiga.\n"
+        "4. \"Hello world.\"\n";
+    const std::string pass2_scene2_visible =
+        "1. \"Distant radio waves mingled in the night sky.\"\n";
     endpoint.enqueue(kJpLine4TicketPrice, make_wire_response(
-        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass2_visible));
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass2_scene1_visible));
+    endpoint.enqueue(kJpLine8RawHighByte, make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts, pass2_scene2_visible));
 
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    ASSERT_EQ(endpoint.call_count(), kExpectedTwoCalls);
+    ASSERT_EQ(endpoint.call_count(), kExpectedPass2TotalCalls);
 
-    const bj::object& first_wire = endpoint.recorded_requests().at(0u);
-    EXPECT_EQ(extract_wire_max_output_tokens(first_wire), gm::kMaxOutputTokens);
-    const bj::object& second_wire = endpoint.recorded_requests().at(1u);
-    EXPECT_EQ(extract_wire_max_output_tokens(second_wire), gm::kMaxOutputTokens);
-    const std::string second_prompt = extract_wire_user_prompt(second_wire);
-    EXPECT_NE(second_prompt.find("Output EXACTLY 3 numbered translations"), std::string::npos)
-        << second_prompt;
+    for (std::size_t c = 0u; c < kExpectedPass2TotalCalls; ++c) {
+        EXPECT_EQ(extract_wire_max_output_tokens(endpoint.recorded_requests().at(c)),
+                  gm::kMaxOutputTokens) << "call=" << c;
+    }
+    const std::string pass2_scene1_prompt =
+        extract_wire_user_prompt(endpoint.recorded_requests().at(kExpectedPass1Calls));
+    EXPECT_NE(pass2_scene1_prompt.find("Output EXACTLY 4 numbered translations"),
+              std::string::npos) << pass2_scene1_prompt;
     // Cached lines 1-3 appear in `<previous_context>` as `[Speaker] JP: ... | EN: ...`
     // and never re-enter `<lines_to_translate>`.
-    const std::size_t lines_tag = second_prompt.find("<lines_to_translate>");
+    const std::size_t lines_tag = pass2_scene1_prompt.find("<lines_to_translate>");
     ASSERT_NE(lines_tag, std::string::npos);
-    EXPECT_NE(second_prompt.find(
+    EXPECT_NE(pass2_scene1_prompt.find(
                   "[Chiwa] JP: " + std::string(kJpLine3ToyaGate) +
                   " | EN: \"Toya waited at 18 deg C in front of the school gate.\""),
               std::string::npos)
-        << second_prompt;
-    EXPECT_NE(second_prompt.find(kJpLine4TicketPrice, lines_tag), std::string::npos);
-    EXPECT_EQ(second_prompt.find(kJpLine3ToyaGate, lines_tag), std::string::npos);
-    EXPECT_EQ(second_prompt.find("1. [Kuro] 「大丈夫。"), std::string::npos);
+        << pass2_scene1_prompt;
+    EXPECT_NE(pass2_scene1_prompt.find(kJpLine4TicketPrice, lines_tag), std::string::npos);
+    EXPECT_NE(pass2_scene1_prompt.find(kJpLine7EmbeddedNul, lines_tag), std::string::npos);
+    EXPECT_EQ(pass2_scene1_prompt.find(kJpLine3ToyaGate, lines_tag), std::string::npos);
+    EXPECT_EQ(pass2_scene1_prompt.find("1. [Kuro] 「大丈夫。"), std::string::npos);
+
+    const std::string pass2_scene2_prompt =
+        extract_wire_user_prompt(endpoint.recorded_requests().at(kExpectedPass1Calls + 1u));
+    EXPECT_NE(pass2_scene2_prompt.find("Output EXACTLY 1 numbered translations"),
+              std::string::npos) << pass2_scene2_prompt;
+    EXPECT_NE(pass2_scene2_prompt.find(kJpLine8RawHighByte), std::string::npos)
+        << pass2_scene2_prompt;
 
     // Producer -> Real Proxy Consumer (`translator_logic`) verification:
     // Load the generated TSV, re-key JP UTF-8 -> CP932 using `Utf8ToCp932Strict`
@@ -826,6 +874,21 @@ TEST(TranslatePipelineCt,
     const std::string* ticket_en = translator_logic::FindTranslation(cp932_map, runtime_ticket);
     ASSERT_NE(ticket_en, nullptr);
     EXPECT_EQ(*ticket_en, "It says tonight's train ticket costs 100 EUR.");
+
+    std::string runtime_nul_recovered;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(kJpLine7EmbeddedNul, runtime_nul_recovered));
+    const std::string* nul_recovered_en =
+        translator_logic::FindTranslation(cp932_map, runtime_nul_recovered);
+    ASSERT_NE(nul_recovered_en, nullptr);
+    EXPECT_EQ(*nul_recovered_en, "\"Hello world.\"");
+
+    std::string runtime_high_byte_recovered;
+    ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(
+        kJpLine8RawHighByte, runtime_high_byte_recovered));
+    const std::string* high_byte_recovered_en =
+        translator_logic::FindTranslation(cp932_map, runtime_high_byte_recovered);
+    ASSERT_NE(high_byte_recovered_en, nullptr);
+    EXPECT_EQ(*high_byte_recovered_en, "\"Distant radio waves mingled in the night sky.\"");
 }
 
 TEST(TranslatePipelineCt,
@@ -1022,6 +1085,7 @@ TEST(TranslatePipelineCt, RefusedSpeakerGateStopsBeforeSpendingOrMutatingExistin
 
 TEST(TranslatePipelineCt, BatchOneZeroThoughtAbortsWithoutMutatingCacheOrCallingNextBatch) {
     constexpr int kBatchSize = 4;
+    constexpr int kTotalTwoBatchLines = 8;
 
     const ScopedTempDir sandbox("fav_ct_batch1_zero_thought_abort");
     const fs::path& dir = sandbox.path();
@@ -1037,7 +1101,7 @@ TEST(TranslatePipelineCt, BatchOneZeroThoughtAbortsWithoutMutatingCacheOrCalling
         body.push_back(kFuncHeaderOp);
         body.push_back(kZeroOperand);
         body.push_back(kZeroOperand);
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < kTotalTwoBatchLines; ++i) {
             append_spoken_line(
                 body, kuro_sub, "「夜の桜が揺れる場面番号" + std::to_string(i + 1) + "」");
         }
@@ -1083,6 +1147,9 @@ TEST(TranslatePipelineCt, BatchOneZeroThoughtAbortsWithoutMutatingCacheOrCalling
 
 TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZeroThoughtBreaker) {
     constexpr int kBatchSize = 4;
+    constexpr std::size_t kBatchLineCount = 4u;
+    constexpr std::size_t kRescuedSiblingCount = 3u;
+    constexpr std::size_t kExpectedBlockedLeafCount = 1u;
 
     const ScopedTempDir sandbox("fav_ct_refusal_bisection");
     const fs::path& dir = sandbox.path();
@@ -1124,7 +1191,8 @@ TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZero
     // adjacent `kLines[3]` on a single-line probe (testing Step 2.1 narrowed context recovery).
     class ContentDispatchingRefusalEndpoint final : public gm::Endpoint {
     public:
-        explicit ContentDispatchingRefusalEndpoint(const char* const (&lines)[4])
+        explicit ContentDispatchingRefusalEndpoint(
+            const char* const (&lines)[kBatchLineCount])
             : lines_(lines) {}
 
         bj::value generate_content(std::string_view /*model*/,
@@ -1134,24 +1202,24 @@ TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZero
             const std::string usr = extract_wire_user_prompt(wire_request);
             const std::string targets = extract_lines_to_translate_section(usr);
 
-            if (targets.find(lines_[3]) != std::string::npos) {
+            if (targets.find(lines_[kRescuedSiblingCount]) != std::string::npos) {
                 return make_wire_response(
                     "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, "");
             }
-            if (targets.find(lines_[2]) != std::string::npos &&
-                usr.find(lines_[3]) != std::string::npos) {
+            if (targets.find(lines_[kRescuedSiblingCount - 1u]) != std::string::npos &&
+                usr.find(lines_[kRescuedSiblingCount]) != std::string::npos) {
                 return make_wire_response(
                     "PROHIBITED_CONTENT", kPromptTokens, kZeroTokens, kZeroTokens, "");
             }
 
-            static constexpr const char* kTranslations[3] = {
+            static constexpr const char* kTranslations[kRescuedSiblingCount] = {
                 "\"Cherry blossoms sway outside the window.\"",
                 "\"A quiet night breeze brushed my cheek.\"",
                 "\"Toa Azusaki's shadow overlapped in the hallway.\"",
             };
             std::string out;
             int n = 0;
-            for (std::size_t i = 0u; i < 3u; ++i) {
+            for (std::size_t i = 0u; i < kRescuedSiblingCount; ++i) {
                 if (targets.find(lines_[i]) != std::string::npos) {
                     ++n;
                     out += std::to_string(n) + ". " + kTranslations[i] + "\n";
@@ -1165,7 +1233,7 @@ TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZero
         }
 
     private:
-        const char* const (&lines_)[4];
+        const char* const (&lines_)[kBatchLineCount];
         std::vector<bj::object> recorded_requests_;
     };
 
@@ -1233,8 +1301,9 @@ TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZero
     const fs::path blocked_path = fs::u8path(log_dir) / "blocked_lines.json";
     ASSERT_TRUE(fs::exists(blocked_path));
     const bj::array blocked = fav::json_parse_file(blocked_path.u8string()).as_array();
-    ASSERT_EQ(blocked.size(), 1u);
-    EXPECT_EQ(std::string(blocked[0].as_object().at("jp").as_string()), kLines[3]);
+    ASSERT_EQ(blocked.size(), kExpectedBlockedLeafCount);
+    EXPECT_EQ(std::string(blocked[0].as_object().at("jp").as_string()),
+              kLines[kRescuedSiblingCount]);
     EXPECT_EQ(std::string(blocked[0].as_object().at("reason").as_string()),
               "PROHIBITED_CONTENT");
 }
@@ -1242,6 +1311,9 @@ TEST(TranslatePipelineCt, RefusalBisectionRescuesSiblingLinesWithoutTrippingZero
 TEST(TranslatePipelineCt,
      EmptyCandidateApiErrorSplitsImmediatelyRescuesSiblingsAndRecordsNoTextLeaf) {
     constexpr int kBatchSize = 4;
+    constexpr std::size_t kBatchLineCount = 4u;
+    constexpr std::size_t kRescuedSiblingCount = 3u;
+    constexpr std::size_t kExpectedBlockedLeafCount = 1u;
 
     const ScopedTempDir sandbox("fav_ct_empty_candidate_bisection");
     const fs::path& dir = sandbox.path();
@@ -1276,7 +1348,8 @@ TEST(TranslatePipelineCt,
     // whenever `kLines[3]` is an active translation target inside `<lines_to_translate>`.
     class ContentDispatchingThoughtSpiralEndpoint final : public gm::Endpoint {
     public:
-        explicit ContentDispatchingThoughtSpiralEndpoint(const char* const (&lines)[4])
+        explicit ContentDispatchingThoughtSpiralEndpoint(
+            const char* const (&lines)[kBatchLineCount])
             : lines_(lines) {}
 
         bj::value generate_content(std::string_view /*model*/,
@@ -1286,7 +1359,7 @@ TEST(TranslatePipelineCt,
             const std::string usr = extract_wire_user_prompt(wire_request);
             const std::string targets = extract_lines_to_translate_section(usr);
 
-            if (targets.find(lines_[3]) != std::string::npos) {
+            if (targets.find(lines_[kRescuedSiblingCount]) != std::string::npos) {
                 bj::object thought_part;
                 thought_part["thought"] = true;
                 thought_part["text"] = "internal reasoning exhausted token ceiling...";
@@ -1303,7 +1376,7 @@ TEST(TranslatePipelineCt,
                 bj::object usage;
                 usage["promptTokenCount"] = kPromptTokens;
                 usage["candidatesTokenCount"] = kZeroTokens;
-                usage["thoughtsTokenCount"] = 16384;
+                usage["thoughtsTokenCount"] = gm::kMinOutputTokens;
                 usage["cachedContentTokenCount"] = kZeroTokens;
                 bj::object response;
                 response["candidates"] = std::move(candidates);
@@ -1311,14 +1384,14 @@ TEST(TranslatePipelineCt,
                 return response;
             }
 
-            static constexpr const char* kTranslations[3] = {
+            static constexpr const char* kTranslations[kRescuedSiblingCount] = {
                 "\"Cherry blossom petals danced by the window.\"",
                 "\"The clock ticked through the quiet night.\"",
                 "\"Our promise still lingers in my heart.\"",
             };
             std::string out;
             int n = 0;
-            for (std::size_t i = 0u; i < 3u; ++i) {
+            for (std::size_t i = 0u; i < kRescuedSiblingCount; ++i) {
                 if (targets.find(lines_[i]) != std::string::npos) {
                     ++n;
                     out += std::to_string(n) + ". " + kTranslations[i] + "\n";
@@ -1333,7 +1406,7 @@ TEST(TranslatePipelineCt,
         }
 
     private:
-        const char* const (&lines_)[4];
+        const char* const (&lines_)[kBatchLineCount];
         std::vector<bj::object> recorded_requests_;
     };
 
@@ -1392,8 +1465,9 @@ TEST(TranslatePipelineCt,
     const fs::path blocked_path = fs::u8path(log_dir) / "blocked_lines.json";
     ASSERT_TRUE(fs::exists(blocked_path));
     const bj::array blocked = fav::json_parse_file(blocked_path.u8string()).as_array();
-    ASSERT_EQ(blocked.size(), 1u);
-    EXPECT_EQ(std::string(blocked[0].as_object().at("jp").as_string()), kLines[3]);
+    ASSERT_EQ(blocked.size(), kExpectedBlockedLeafCount);
+    EXPECT_EQ(std::string(blocked[0].as_object().at("jp").as_string()),
+              kLines[kRescuedSiblingCount]);
     EXPECT_EQ(std::string(blocked[0].as_object().at("reason").as_string()), "NO_TEXT_OUTPUT");
 }
 
@@ -1402,6 +1476,9 @@ TEST(TranslatePipelineCt, ConsecutiveApiErrorsAbortWithCacheFlushAndResetOnProgr
     constexpr int kTotalBatches = 12;
     constexpr int kTotalLines = kBatchSize * kTotalBatches;
     constexpr std::size_t kExpectedCallsBeforeAbort = 11u;
+    constexpr std::size_t kBatchSixFirstLineIdx = 10u;
+    constexpr std::size_t kBatchSixSecondLineIdx = 11u;
+    constexpr std::size_t kUnreachedBatchTwelveIdx = 22u;
 
     const ScopedTempDir sandbox("fav_ct_consecutive_api_error_breaker");
     const fs::path& dir = sandbox.path();
@@ -1449,7 +1526,7 @@ TEST(TranslatePipelineCt, ConsecutiveApiErrorsAbortWithCacheFlushAndResetOnProgr
                     "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
                     "1. \"Batch one line one.\"\n2. \"Batch one line two.\"\n");
             }
-            if (targets.find(lines_[10u]) != std::string::npos) {
+            if (targets.find(lines_[kBatchSixFirstLineIdx]) != std::string::npos) {
                 return make_wire_response(
                     "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
                     "1. \"Batch six line one.\"\n2. \"Batch six line two.\"\n");
@@ -1486,7 +1563,7 @@ TEST(TranslatePipelineCt, ConsecutiveApiErrorsAbortWithCacheFlushAndResetOnProgr
         // Verify Batch 12 (`jp_lines[22]`) was never dispatched after Batch 11 tripped the breaker.
         const std::string targets =
             extract_lines_to_translate_section(extract_wire_user_prompt(req));
-        EXPECT_EQ(targets.find(jp_lines[22u]), std::string::npos);
+        EXPECT_EQ(targets.find(jp_lines[kUnreachedBatchTwelveIdx]), std::string::npos);
     }
     EXPECT_FALSE(has_any_tmp_files(dir));
 
@@ -1497,16 +1574,17 @@ TEST(TranslatePipelineCt, ConsecutiveApiErrorsAbortWithCacheFlushAndResetOnProgr
     EXPECT_EQ(*saved.get(jp_lines[0]), "\"Batch one line one.\"");
     ASSERT_NE(saved.get(jp_lines[1]), nullptr);
     EXPECT_EQ(*saved.get(jp_lines[1]), "\"Batch one line two.\"");
-    ASSERT_NE(saved.get(jp_lines[10]), nullptr);
-    EXPECT_EQ(*saved.get(jp_lines[10]), "\"Batch six line one.\"");
-    ASSERT_NE(saved.get(jp_lines[11]), nullptr);
-    EXPECT_EQ(*saved.get(jp_lines[11]), "\"Batch six line two.\"");
+    ASSERT_NE(saved.get(jp_lines[kBatchSixFirstLineIdx]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[kBatchSixFirstLineIdx]), "\"Batch six line one.\"");
+    ASSERT_NE(saved.get(jp_lines[kBatchSixSecondLineIdx]), nullptr);
+    EXPECT_EQ(*saved.get(jp_lines[kBatchSixSecondLineIdx]), "\"Batch six line two.\"");
     EXPECT_FALSE(saved.contains(jp_lines[2]));
-    EXPECT_FALSE(saved.contains(jp_lines[22]));
+    EXPECT_FALSE(saved.contains(jp_lines[kUnreachedBatchTwelveIdx]));
 }
 
 TEST(TranslatePipelineCt, MaxBudgetEurCapStopsCleanlyAfterFirstBatchAndFlushesCache) {
     constexpr int kBatchSize = 4;
+    constexpr int kTotalBudgetTestLines = 8;
     constexpr std::int64_t kHighPromptTokens = 5000;
     constexpr std::int64_t kHighCandidateTokens = 1000;
     constexpr std::int64_t kHighThoughtTokens = 1000;
@@ -1527,7 +1605,7 @@ TEST(TranslatePipelineCt, MaxBudgetEurCapStopsCleanlyAfterFirstBatchAndFlushesCa
         body.push_back(kFuncHeaderOp);
         body.push_back(kZeroOperand);
         body.push_back(kZeroOperand);
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < kTotalBudgetTestLines; ++i) {
             const std::string jp = "「予算上限テストの台詞" + std::to_string(i + 1) + "」";
             lines.push_back(jp);
             append_spoken_line(body, kuro_sub, jp);
@@ -1614,8 +1692,9 @@ TEST(TranslatePipelineCt, NonDialogueAssetPathsAndSpriteTagsBypassLlmCacheAndTsv
         "1. \"The cherry blossoms are lovely tonight.\"\n"
         "2. \"Will you stay right beside me?\"\n"));
 
+    constexpr int kAssetImmunityBatchSize = 10;
     tr::TranslateOptions opt;
-    opt.batch_size = 10;
+    opt.batch_size = kAssetImmunityBatchSize;
     opt.model = "gemini-4-carbon";
     opt.thinking_level = "MEDIUM";
     opt.endpoint = &endpoint;
@@ -1696,19 +1775,23 @@ TEST(TranslatePipelineCt, RebuildTableShrinkingSetAndCachePurgeRemovesStaleCorru
     dirty_cache.set("「十夜」", "Tōya");
     tr::save_cache(dirty_cache, cache_path);
 
+    constexpr std::size_t kExpectedPass1ValidRows = 2u;
+    constexpr std::size_t kExpectedPurgedDirtyEntries = 3u;
+    constexpr std::size_t kExpectedShrunkRows = 1u;
+
     ASSERT_EQ(fav::build_tsv::run_build(translated_path, cache_path, tsv_path),
               kSuccessExitCode);
     {
         translator_logic::TranslationMap pass1_map;
         ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, pass1_map));
-        ASSERT_EQ(pass1_map.size(), 2u);
+        ASSERT_EQ(pass1_map.size(), kExpectedPass1ValidRows);
         EXPECT_EQ(translator_logic::FindTranslation(pass1_map, "「十夜」"), nullptr);
     }
 
     // Purge dirty cache and shrink translated_text.json to only line 1 -> Pass 2 rebuild
     // must drop the removed line and keep zero stale/corrupt/asset rows.
     tr::Cache cleaned = tr::load_cache(cache_path);
-    EXPECT_EQ(tr::purge_failed_entries(cleaned), 3u);
+    EXPECT_EQ(tr::purge_failed_entries(cleaned), kExpectedPurgedDirtyEntries);
     tr::save_cache(cleaned, cache_path);
 
     fav::write_file(translated_path, make_doc(bj::array{
@@ -1720,7 +1803,7 @@ TEST(TranslatePipelineCt, RebuildTableShrinkingSetAndCachePurgeRemovesStaleCorru
 
     translator_logic::TranslationMap utf8_map;
     ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
-    ASSERT_EQ(utf8_map.size(), 1u);
+    ASSERT_EQ(utf8_map.size(), kExpectedShrunkRows);
     ASSERT_NE(translator_logic::FindTranslation(utf8_map, "「おはよう」"), nullptr);
     EXPECT_EQ(*translator_logic::FindTranslation(utf8_map, "「おはよう」"),
               "\"Good morning.\"");
@@ -2071,7 +2154,7 @@ TEST(TranslatePipelineCt,
         "3. \"Yeah, totally!\"\n"));
 
     tr::TranslateOptions opt;
-    opt.batch_size = 40;
+    opt.batch_size = vn::llm::kDefaultBatchSize;
     opt.model = "gemini-4-carbon";
     opt.thinking_level = "MEDIUM";
     opt.endpoint = &endpoint;
@@ -2082,8 +2165,9 @@ TEST(TranslatePipelineCt,
     opt.tsv_file = tsv_path;
     opt.last_translate_dir = (dir / "last_gemini_translate").u8string();
 
+    constexpr std::size_t kExpectedTwoSceneCalls = 2u;
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    ASSERT_EQ(endpoint.call_count(), 2u);
+    ASSERT_EQ(endpoint.call_count(), kExpectedTwoSceneCalls);
 
     // Assert Scene 1 prompt: inline [READ-ONLY CONTEXT], no Scene 2 bleed in <context_after>,
     // and zero speaker plates in <lines_to_translate>.
@@ -2192,8 +2276,12 @@ TEST(TranslatePipelineCt,
         "3. \"The hands of the clock have stopped.\"\n"
         "4. \"...Huh?\"\n"));
 
+    constexpr std::size_t kExpectedSinglePass1Call = 1u;
+    constexpr std::size_t kExpectedThreeSceneCalls = 3u;
+    constexpr int kPerFrameRedrawCount = 3;
+
     tr::TranslateOptions opt;
-    opt.batch_size = 40;
+    opt.batch_size = vn::llm::kDefaultBatchSize;
     opt.model = "gemini-4-carbon";
     opt.thinking_level = "MEDIUM";
     opt.endpoint = &endpoint;
@@ -2207,17 +2295,17 @@ TEST(TranslatePipelineCt,
     // Pass 1 (Mid-run stop after Scene 1 via `--test 1`): translates Scene 1's `"「……え？」"`
     // while Scenes 2 & 3 remain untranslated on disk.
     opt.test_mode = true;
-    opt.num_batches = 1;
+    opt.num_batches = tr::kDefaultTranslateNumBatches;
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    ASSERT_EQ(endpoint.call_count(), 1u);
+    ASSERT_EQ(endpoint.call_count(), kExpectedSinglePass1Call);
 
     // Pass 2 (Mid-run Resume): MUST NOT collapse Scenes 2 & 3's untranslated `< 25`-cp
     // `"「……え？」"` offsets to Scene 1's cached value -- translates Scenes 2 & 3 in-context!
     opt.test_mode = false;
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    ASSERT_EQ(endpoint.call_count(), 3u);
+    ASSERT_EQ(endpoint.call_count(), kExpectedThreeSceneCalls);
 
-    for (std::size_t c = 0u; c < 3u; ++c) {
+    for (std::size_t c = 0u; c < kExpectedThreeSceneCalls; ++c) {
         const bj::object& req = endpoint.recorded_requests().at(c);
         EXPECT_EQ(extract_wire_max_output_tokens(req), gm::kMaxOutputTokens) << "call=" << c;
         EXPECT_NE(extract_wire_system_prompt(req).find("<character_dossier>"),
@@ -2240,7 +2328,7 @@ TEST(TranslatePipelineCt,
     // `translated_text.json`, so Pass 3 makes 0 API calls and preserves `tsv_path` byte-for-byte.
     const fav::Bytes pass2_tsv_bytes = fav::read_file(tsv_path);
     ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
-    EXPECT_EQ(endpoint.call_count(), 3u);
+    EXPECT_EQ(endpoint.call_count(), kExpectedThreeSceneCalls);
     EXPECT_EQ(fav::read_file(tsv_path), pass2_tsv_bytes);
 
     // Every TSV line must have strictly 1 tab, and re-key cleanly to CP932 for `proxy_dll`.
@@ -2273,7 +2361,7 @@ TEST(TranslatePipelineCt,
     // Scene 1 turn + idempotent redraws
     ring.ObserveMainDialogueTurn(
         translator_logic::NormalizeCp932LookupKey(pred1_raw.data(), pred1_raw.size()));
-    for (int redraw = 0; redraw < 3; ++redraw) {
+    for (int redraw = 0; redraw < kPerFrameRedrawCount; ++redraw) {
         ring.ObserveMainDialogueTurn(homograph_norm);
         bool used_ctx = false;
         const std::string* resolved = translator_logic::FindTranslationContextual(
@@ -2307,5 +2395,233 @@ TEST(TranslatePipelineCt,
         ASSERT_NE(resolved, nullptr);
         EXPECT_FALSE(used_ctx);
         EXPECT_EQ(*resolved, "\"...Huh?\"");
+    }
+}
+
+TEST(TranslatePipelineCt,
+     SparseMultiSceneResumeEstimatesExactSceneBatchesOmitsSpendAndPreservesSplitQuotes) {
+    // One past `CONTEXT_AFTER` (20) inline read-only bridge limit forces a window split
+    // inside Scene 1, while Scene 2's `0x01` boundary forces a third batch (`3` total,
+    // never naive `ceil(6 / 40) == 1`).
+    constexpr std::size_t kCachedBridgeRunCount =
+        static_cast<std::size_t>(tr::CONTEXT_AFTER) + 1u;
+    constexpr std::size_t kExpectedSceneBatches = 3u;
+    constexpr std::int64_t kExpectedScene2TargetLines = 3;
+    constexpr std::int64_t kExpectedCumulativeThoughts = 960;
+
+    const ScopedTempDir sandbox("fav_ct_sparse_scene_batches_and_split_quotes");
+    const fs::path& dir = sandbox.path();
+    const std::string hcb_path = (dir / "Sakura.hcb").u8string();
+    const std::string extracted_path = (dir / "extracted_text.json").u8string();
+    const std::string cache_path = (dir / "translation_cache_gemini.json").u8string();
+    const std::string output_path = (dir / "translated_text.json").u8string();
+    const std::string tsv_path = (dir / "translation_table.tsv").u8string();
+    const std::string log_dir = (dir / "last_gemini_translate").u8string();
+
+    constexpr const char* kSplitQuoteBox1 =
+        "　誰かが、“なるほどお前はこの程度の困難ならクリアできるわけか。";
+    constexpr const char* kSplitQuoteBox2 =
+        "　ならばもう少しだけ大きな苦労にも耐えて見せろよ”と……。";
+    constexpr const char* kScene1TailMiss =
+        "「夜月神社の桜並木を歩こう」";
+    constexpr const char* kScene2LeadingCached =
+        "「おはよう、大雅先輩」";
+    constexpr const char* kScene2WaitTimeMiss =
+        "「ここで二十分、夜の十時半まで待っていてくれ」";
+    constexpr const char* kScene2MaskedKuroMiss =
+        "「わかったよ」";
+    constexpr const char* kScene2TailMiss =
+        "「どうして今はお兄ちゃんじゃなくて、先輩になっちゃったんだろうなあ。少しさみしい」";
+
+    std::vector<std::pair<std::string, std::string>> cached_bridge_pairs;
+    cached_bridge_pairs.reserve(kCachedBridgeRunCount);
+    for (std::size_t k = 0u; k < kCachedBridgeRunCount; ++k) {
+        cached_bridge_pairs.emplace_back(
+            "　静かな春の夜風が桜の枝を揺らして通り過ぎていった場面その" +
+                std::to_string(k + 1u) + "。",
+            "A quiet spring night breeze rustled the cherry branches as it passed scene " +
+                std::to_string(k + 1u) + ".");
+    }
+
+    {
+        fav::Bytes body;
+        const std::uint32_t himeori_sub = append_speaker_subroutine(body, "　？姫織　　");
+        const std::uint32_t kuro_masked_sub = append_speaker_subroutine(body, "　？クロ　　");
+        const std::uint32_t taiga_sub = append_speaker_subroutine(body, "　大雅　");
+
+        // Scene 1 (`0x01` #1): 2 split-quote misses + 21 cached bridge lines (CONTEXT_AFTER + 1)
+        // + 1 shrine miss.
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        append_hcb_push_string(body, kSplitQuoteBox1);
+        append_hcb_push_string(body, kSplitQuoteBox2);
+        for (const auto& [jp, _] : cached_bridge_pairs) {
+            append_hcb_push_string(body, jp);
+        }
+        append_spoken_line(body, himeori_sub, kScene1TailMiss);
+        body.push_back(kReturnOp);
+
+        // Scene 2 (`0x01` #2): 1 cached opener + 3 uncached dialogue lines exercising
+        // digit-/time-leading wrapped continuations and echoed `[?Kuro]` / `[READ-ONLY CONTEXT]`.
+        body.push_back(kFuncHeaderOp);
+        body.push_back(kZeroOperand);
+        body.push_back(kZeroOperand);
+        append_spoken_line(body, himeori_sub, kScene2LeadingCached);
+        append_spoken_line(body, taiga_sub, kScene2WaitTimeMiss);
+        append_spoken_line(body, kuro_masked_sub, kScene2MaskedKuroMiss);
+        append_spoken_line(body, taiga_sub, kScene2TailMiss);
+        body.push_back(kReturnOp);
+
+        fav::write_file(hcb_path, finalize_hcb(body));
+    }
+    ASSERT_EQ(fav::extract::run_extract(hcb_path, extracted_path), kSuccessExitCode);
+
+    tr::Cache seeded;
+    for (const auto& [jp, en] : cached_bridge_pairs) {
+        seeded.set(jp, en);
+    }
+    seeded.set(kScene2LeadingCached, "\"Good morning, Taiga-senpai.\"");
+    tr::save_cache(seeded, cache_path);
+
+    constexpr const char* kSplitEn1 =
+        "Someone sneered, \"Oh, I see, so you can clear a hurdle like this.";
+    constexpr const char* kSplitEn2 =
+        "Then let's see you endure a slightly bigger hardship,\" and...";
+    constexpr const char* kShrineEn =
+        "\"Let's walk down the cherry-tree path to Yozuki Shrine.\"";
+    constexpr const char* kWaitTimeEn =
+        "\"Wait here for 20 minutes until 10:30 PM.\"";
+    constexpr const char* kMaskedKuroEn =
+        "\"Understood.\"";
+    constexpr const char* kTaigaEn =
+        "\"I wonder how it went from Big Brother to Senpai now. Makes me a little lonely.\"";
+
+    QueuedEndpoint endpoint;
+    endpoint.enqueue(kSplitQuoteBox1, make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        std::string("1. ") + kSplitEn1 + "\n2. " + kSplitEn2 + "\n"));
+    endpoint.enqueue(kScene1TailMiss, make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        std::string("1. ") + kShrineEn + "\n"));
+    endpoint.enqueue(kScene2WaitTimeMiss, make_wire_response(
+        "STOP", kPromptTokens, kCandidateTokens, kHealthyThoughts,
+        std::string("1. \"Wait here for\n20 minutes until\n10:30 PM.\"\n"
+                    "2. [?Kuro] \"Understood.\"\n"
+                    "3. [READ-ONLY CONTEXT] [Taiga] ") +
+            kTaigaEn + "\n"));
+
+    tr::TranslateOptions opt;
+    opt.batch_size = vn::llm::kDefaultBatchSize;
+    opt.model = "gemini-4-carbon";
+    opt.thinking_level = "MEDIUM";
+    opt.endpoint = &endpoint;
+    opt.hcb_file = hcb_path;
+    opt.input_file = extracted_path;
+    opt.cache_file = cache_path;
+    opt.output_file = output_path;
+    opt.tsv_file = tsv_path;
+    opt.last_translate_dir = log_dir;
+
+    ASSERT_EQ(tr::translate_all(opt), kSuccessExitCode);
+    ASSERT_EQ(endpoint.call_count(), kExpectedSceneBatches);
+    EXPECT_FALSE(has_any_tmp_files(dir));
+
+    // Outbound request spy assertions across all 3 batches (`clean-room-ct` Rule 2).
+    for (std::size_t c = 0u; c < kExpectedSceneBatches; ++c) {
+        const bj::object& req = endpoint.recorded_requests().at(c);
+        EXPECT_EQ(extract_wire_max_output_tokens(req), gm::kMaxOutputTokens) << "call=" << c;
+        const bj::object& thinking_cfg =
+            req.at("generationConfig").as_object().at("thinkingConfig").as_object();
+        EXPECT_EQ(std::string(thinking_cfg.at("thinkingLevel").as_string()), "MEDIUM");
+        EXPECT_FALSE(thinking_cfg.contains("thinkingBudget"));
+        EXPECT_NE(extract_wire_system_prompt(req).find("<character_dossier>"),
+                  std::string::npos);
+    }
+
+    // Batch 1 prompt: split quotes only, `<context_after>` stays inside Scene 1.
+    const std::string req0_user = extract_wire_user_prompt(endpoint.recorded_requests().at(0u));
+    EXPECT_EQ(req0_user.find("</previous_context>"), std::string::npos);
+    EXPECT_NE(req0_user.find("Output EXACTLY 2 numbered translations"), std::string::npos);
+    EXPECT_NE(req0_user.find(cached_bridge_pairs.front().first), std::string::npos);
+    EXPECT_EQ(req0_user.find(kScene2LeadingCached), std::string::npos);
+
+    // Batch 2 prompt: 21 cached bridge lines (CONTEXT_AFTER + 1) rolled into
+    // `<previous_context>`, `[Himeori]` resolved from leading `？姫織` speaker subroutine!
+    const std::string req1_user = extract_wire_user_prompt(endpoint.recorded_requests().at(1u));
+    EXPECT_NE(req1_user.find(cached_bridge_pairs.back().second), std::string::npos);
+    EXPECT_NE(req1_user.find("1. [Himeori] 「夜月神社の桜並木を歩こう」\n"),
+              std::string::npos) << req1_user;
+    EXPECT_EQ(req1_user.find(kScene2LeadingCached), std::string::npos);
+
+    // Batch 3 prompt: `<previous_context>` reset at Scene 2 `0x01` boundary (contains Scene 2's
+    // cached line, zero Scene 1 bleed).
+    const std::string req2_user = extract_wire_user_prompt(endpoint.recorded_requests().at(2u));
+    EXPECT_NE(req2_user.find("[Himeori] JP: 「おはよう、大雅先輩」 | EN: \"Good morning, Taiga-senpai.\""),
+              std::string::npos) << req2_user;
+    EXPECT_EQ(req2_user.find(kShrineEn), std::string::npos) << req2_user;
+    EXPECT_NE(req2_user.find("1. [Taiga] 「ここで二十分、夜の十時半まで待っていてくれ」\n"
+                             "2. [Kuro] 「わかったよ」\n"
+                             "3. [Taiga] "),
+              std::string::npos) << req2_user;
+    EXPECT_NE(req2_user.find("Output EXACTLY 3 numbered translations"),
+              std::string::npos) << req2_user;
+
+    // Telemetry postconditions: exact scene-bounded `estimated_total_batches == 3`,
+    // and inaccurate USD/EUR cost fields omitted (`clean-room-ct` Rule 4).
+    const fs::path telemetry_path = fs::u8path(log_dir) / "last_batch_telemetry.json";
+    ASSERT_TRUE(fs::exists(telemetry_path));
+    const bj::object telemetry = fav::json_parse_file(telemetry_path.u8string()).as_object();
+    EXPECT_EQ(telemetry.at("batch_index").as_int64(),
+              static_cast<std::int64_t>(kExpectedSceneBatches));
+    EXPECT_EQ(telemetry.at("estimated_total_batches").as_int64(),
+              static_cast<std::int64_t>(kExpectedSceneBatches));
+    EXPECT_EQ(telemetry.at("batch_lines").as_int64(), kExpectedScene2TargetLines);
+    EXPECT_EQ(telemetry.at("thought_tokens").as_int64(), kHealthyThoughts);
+    EXPECT_EQ(telemetry.at("cumulative_thought_tokens").as_int64(),
+              kExpectedCumulativeThoughts);
+    EXPECT_FALSE(telemetry.contains("cumulative_cost_usd"));
+    EXPECT_FALSE(telemetry.contains("cumulative_cost_eur"));
+
+    // Consumer parity: rebuilt TSV loads cleanly into `translator_logic` and resolves
+    // split quotes, `?Himeori` / `?Kuro` mystery nameplates, digit/time wrapped continuations,
+    // and speaker-stripped lines within 2D box bounds.
+    translator_logic::TranslationMap utf8_map;
+    ASSERT_TRUE(translator_logic::LoadTsvFile(tsv_path, utf8_map));
+    translator_logic::TranslationMap cp932_map;
+    for (const auto& [k_utf8, v_en] : utf8_map) {
+        std::string k_cp932;
+        ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(k_utf8, k_cp932)) << k_utf8;
+        cp932_map.emplace(std::move(k_cp932), v_en);
+    }
+
+    auto expect_cp932_hit = [&](std::string_view raw_utf8, std::string_view expected_en) {
+        std::string raw_cp932;
+        ASSERT_TRUE(translator_logic::Utf8ToCp932Strict(raw_utf8, raw_cp932)) << raw_utf8;
+        const std::string norm_cp932 =
+            translator_logic::NormalizeCp932LookupKey(raw_cp932.data(), raw_cp932.size());
+        const std::string* hit =
+            translator_logic::FindTranslationContextual(cp932_map, {}, raw_cp932, norm_cp932);
+        ASSERT_NE(hit, nullptr) << "Missing in runtime TSV: " << raw_utf8;
+        EXPECT_EQ(*hit, expected_en);
+    };
+
+    expect_cp932_hit("　？姫織　　", "?Himeori");
+    expect_cp932_hit("　？クロ　　", "?Kuro");
+    expect_cp932_hit(kSplitQuoteBox1, kSplitEn1);
+    expect_cp932_hit(kSplitQuoteBox2, kSplitEn2);
+    expect_cp932_hit(kScene1TailMiss, kShrineEn);
+    expect_cp932_hit(kScene2WaitTimeMiss, kWaitTimeEn);
+    expect_cp932_hit(kScene2MaskedKuroMiss, kMaskedKuroEn);
+    expect_cp932_hit(kScene2TailMiss, kTaigaEn);
+
+    translator_logic::GdiFvpGlyphMeasurer measurer;
+    const translator_logic::FvpTextBoxMetrics dlg_box =
+        translator_logic::MakeDialogueBoxMetrics(translator_logic::kCp932FaceMsGothic);
+    for (const char* en_line :
+         {kSplitEn1, kSplitEn2, kShrineEn, kWaitTimeEn, kMaskedKuroEn, kTaigaEn}) {
+        const translator_logic::FvpLayoutResult res =
+            translator_logic::LayoutEnglishForFvpBox(en_line, dlg_box, measurer);
+        EXPECT_TRUE(res.fits_box) << en_line;
     }
 }

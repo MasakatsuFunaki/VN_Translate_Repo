@@ -48,8 +48,8 @@ const std::vector<std::pair<std::string, std::string>>& name_translations_ordere
 const std::unordered_map<std::string, std::string>& name_translations();
 
 // Resolve a trimmed Japanese speaker nameplate (including pure `？`/`?` masks
-// and `<CastName>？` masked plates) to its English badge text, or `nullopt` if
-// `jp` is not a recognized speaker nameplate.
+// and leading `？<CastName>` or trailing `<CastName>？` masked plates) to its
+// English badge text, or `nullopt` if `jp` is not a recognized speaker nameplate.
 std::optional<std::string> resolve_speaker_nameplate(std::string_view jp);
 
 // True iff `raw_label` is a removable echoed speaker/role marker (`NARRATION`,

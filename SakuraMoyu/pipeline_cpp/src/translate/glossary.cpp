@@ -52,7 +52,11 @@ bool is_all_question_marks_utf8(const std::string& s) {
     return true;
 }
 
-std::string strip_trailing_question_marks_utf8(const std::string& s) {
+std::string strip_surrounding_question_marks_utf8(const std::string& s,
+                                                  bool& had_leading,
+                                                  bool& had_trailing) {
+    had_leading = false;
+    had_trailing = false;
     std::vector<std::pair<std::size_t, char32_t>> cps;
     std::size_t idx = 0u;
     while (idx < s.size()) {
@@ -60,18 +64,28 @@ std::string strip_trailing_question_marks_utf8(const std::string& s) {
         const char32_t cp = utf8_next(s, idx);
         cps.emplace_back(start, cp);
     }
+    std::size_t first = 0u;
+    while (first < cps.size() &&
+           (cps[first].second == U'？' || cps[first].second == U'?')) {
+        ++first;
+    }
     std::size_t keep = cps.size();
-    while (keep > 0u &&
+    while (keep > first &&
            (cps[keep - 1u].second == U'？' || cps[keep - 1u].second == U'?')) {
         --keep;
     }
-    if (keep == cps.size()) {
+    had_leading = (first > 0u);
+    had_trailing = (keep < cps.size());
+    if (!had_leading && !had_trailing) {
         return s;
     }
-    if (keep == 0u) {
+    if (first >= keep) {
         return {};
     }
-    return trim(s.substr(0u, cps[keep].first));
+    const std::size_t byte_start = cps[first].first;
+    const std::size_t byte_end =
+        (keep == cps.size()) ? s.size() : cps[keep].first;
+    return trim(s.substr(byte_start, byte_end - byte_start));
 }
 
 const std::unordered_set<std::string>& known_english_speaker_labels_lower() {
@@ -156,6 +170,7 @@ const std::unordered_set<std::string>& known_english_speaker_labels_lower() {
             const std::string norm = normalize_ascii_label(en);
             if (!norm.empty()) {
                 set.insert(norm);
+                set.insert("?" + norm);
                 set.insert(norm + "?");
             }
         }
@@ -263,10 +278,21 @@ std::optional<std::string> resolve_speaker_nameplate(std::string_view jp) {
     if (is_all_question_marks_utf8(stripped)) {
         return std::string("???");
     }
-    const std::string base = strip_trailing_question_marks_utf8(stripped);
-    if (!base.empty() && base != stripped) {
+    bool had_leading = false;
+    bool had_trailing = false;
+    const std::string base =
+        strip_surrounding_question_marks_utf8(stripped, had_leading, had_trailing);
+    if (!base.empty() && (had_leading || had_trailing)) {
         if (const auto bit = dict.find(base); bit != dict.end()) {
-            return bit->second + "?";
+            std::string masked;
+            if (had_leading) {
+                masked.push_back('?');
+            }
+            masked += bit->second;
+            if (had_trailing) {
+                masked.push_back('?');
+            }
+            return masked;
         }
     }
     return std::nullopt;

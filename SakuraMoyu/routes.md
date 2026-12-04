@@ -20,7 +20,7 @@ Play from **`New Game`** until **Common Route Episode 4**, when the prompt `Shal
 
 ### 2. Himeori *(unlocked from start)*
 1. Load **Save 1**.
-2. **`Yotsuki Shrine`** → pick the remaining two in any order → **Himeori Ending**.
+2. **`Yozuki Shrine`** → pick the remaining two in any order → **Himeori Ending**.
 
 ### 3. Haru *(unlocks after clearing Chiwa + Himeori)*
 1. Load **Save 1**.

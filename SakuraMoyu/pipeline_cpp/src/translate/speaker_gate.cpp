@@ -62,7 +62,7 @@ bool is_all_question_marks(const std::string& s) {
     return true;
 }
 
-std::string strip_trailing_question_marks(const std::string& s) {
+std::string strip_surrounding_question_marks(const std::string& s) {
     std::vector<std::pair<std::size_t, char32_t>> cps;
     std::size_t idx = 0u;
     while (idx < s.size()) {
@@ -70,18 +70,26 @@ std::string strip_trailing_question_marks(const std::string& s) {
         const char32_t cp = utf8_next(s, idx);
         cps.emplace_back(start, cp);
     }
+    std::size_t first = 0u;
+    while (first < cps.size() &&
+           (cps[first].second == U'？' || cps[first].second == U'?')) {
+        ++first;
+    }
     std::size_t keep = cps.size();
-    while (keep > 0u &&
+    while (keep > first &&
            (cps[keep - 1u].second == U'？' || cps[keep - 1u].second == U'?')) {
         --keep;
     }
-    if (keep == cps.size()) {
+    if (first == 0u && keep == cps.size()) {
         return s;
     }
-    if (keep == 0u) {
+    if (first >= keep) {
         return {};
     }
-    return trim(s.substr(0u, cps[keep].first));
+    const std::size_t byte_start = cps[first].first;
+    const std::size_t byte_end =
+        (keep == cps.size()) ? s.size() : cps[keep].first;
+    return trim(s.substr(byte_start, byte_end - byte_start));
 }
 
 bool is_generic_sub_npc_label(std::string_view en) noexcept {
@@ -287,7 +295,7 @@ std::map<std::string, int> cast_registry(const Bytes& hcb) {
         if (s.rfind("_", 0u) == 0u || s.find('/') != std::string::npos) continue;
         const std::string stripped = trim(s);
         if (stripped.empty() || is_all_question_marks(stripped)) continue;
-        const std::string base = strip_trailing_question_marks(stripped);
+        const std::string base = strip_surrounding_question_marks(stripped);
         if (base.empty() || !gate_has_jp(base)) continue;
         ++cast[base];
     }
@@ -334,7 +342,7 @@ HcbMetadata analyze_hcb_metadata(const Bytes& hcb) {
             if (is_all_question_marks(raw_plate)) {
                 continue;
             }
-            const std::string base = strip_trailing_question_marks(raw_plate);
+            const std::string base = strip_surrounding_question_marks(raw_plate);
             if (base.empty()) {
                 continue;
             }
