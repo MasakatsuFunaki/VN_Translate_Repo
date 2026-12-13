@@ -9,6 +9,18 @@
 In-game Config → フォント defaults to **UD デジタル 教科書体 N** (patched in `Bootup.dat` `#00001` and `Data\sin_sysd.dat` `#00121`, and enforced at runtime by `winmm.dll`). The glyph advance is a fixed
 8px tuned to that font, so any other one renders cramped. Stored per install in `Save/SYSTEM.SAV`.
 
+## DLsite edition
+
+The DLsite download starts an outer launcher (`<install>\神学校.exe`) that runs the real game from
+`<install>\data\神学校.exe`, an Enigma-protected copy of the same build. Copy `winmm.dll`,
+`translation_table.tsv` and `menu_patch.bin` into **`<install>\data\`** (next to the inner exe), not
+the outer folder. The game code is encrypted until the protector unpacks it, so `winmm.dll` waits until
+every patch site matches (`HookGate:` lines in `data\proxy_log.txt`) before installing anything; the
+plain exe installs immediately. Only `Data\sin_sysd.dat` is menu-patched there: that edition's
+`Bootup.dat` is a different revision stored inside the protector, so the window title and Bootup
+system scripts stay as shipped (their UTF-16 strings are still translated at runtime). If text looks
+cramped, select **UD デジタル 教科書体 N** under Config → フォント once.
+
 ## Pipeline
 
 ```

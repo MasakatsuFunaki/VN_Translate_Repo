@@ -6,6 +6,7 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 #include <windows.h>
+#include "hook_gate.h"
 #include "proxy.h"
 #include "proportionalizer.h"
 #include "translator.h"
@@ -15,20 +16,23 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     switch (reason) {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hModule);
-        LogInit();
+        LogInit(hModule);
         Log("=== Shingakkou Proxy DLL loaded ===");
         ProxyInit();
-        ProportionalizerInit();
-        TranslatorInit();
+        TranslatorInit();      // VEH reentrancy TLS + (silent) crash logger
+        hook_gate::Start();    // menu auto-patch + engine patches (now or once unpacked)
         break;
 
-    case DLL_PROCESS_DETACH:
-        TranslatorShutdown();
-        ProportionalizerShutdown();
-        ProxyShutdown();
+    case DLL_PROCESS_DETACH: {
+        const bool process_terminating = (lpReserved != nullptr);
+        hook_gate::Stop(process_terminating);
+        TranslatorShutdown(process_terminating);
+        ProportionalizerShutdown(process_terminating);
+        ProxyShutdown(process_terminating);
         Log("=== Shingakkou Proxy DLL unloaded ===");
         LogClose();
         break;
+    }
     }
     return TRUE;
 }

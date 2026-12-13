@@ -19,3 +19,9 @@ add_ut_target(choice_table_ut)
 add_ut_target(line_spacing_ut)
 add_ut_target(word_wrap_ut)
 add_ut_target(menu_autopatch_ut)
+
+# Pure readiness probes (image_probe + engine_layout) live in patcher_logic.
+add_executable(image_probe_ut image_probe_ut.cpp $<TARGET_OBJECTS:patcher_logic>)
+target_link_libraries(image_probe_ut PRIVATE GTest::gtest GTest::gtest_main)
+target_include_directories(image_probe_ut PRIVATE ${CMAKE_SOURCE_DIR}/src)
+gtest_discover_tests(image_probe_ut PROPERTIES LABELS "UT")

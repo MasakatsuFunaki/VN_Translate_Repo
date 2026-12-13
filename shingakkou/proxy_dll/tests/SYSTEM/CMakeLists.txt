@@ -9,6 +9,8 @@
 
 include(GoogleTest)
 
+file(TO_CMAKE_PATH "${CMAKE_SOURCE_DIR}/../menu_patch.bin" SHIN_MENU_PATCH_BIN_PATH_FWD)
+
 add_executable(shingakkou_driver driver_exe.cpp)
 target_link_libraries(shingakkou_driver PRIVATE shell32)
 target_compile_definitions(shingakkou_driver PRIVATE
@@ -22,7 +24,7 @@ target_compile_definitions(shingakkou_dll PRIVATE
     _CRT_SECURE_NO_WARNINGS
     PROXY_DLL_PATH="$<TARGET_FILE:proxy>"
     DRIVER_EXE_PATH="$<TARGET_FILE:shingakkou_driver>"
-    LOG_FILE_PATH="proxy_log.txt"
+    SHIN_MENU_PATCH_BIN_PATH="${SHIN_MENU_PATCH_BIN_PATH_FWD}"
     EXPECTED_BANNER="=== Shingakkou Proxy DLL loaded ==="
 )
 add_dependencies(shingakkou_dll proxy shingakkou_driver)

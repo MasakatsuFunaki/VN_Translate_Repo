@@ -26,18 +26,18 @@ runs them — the pipeline's UT suites and the DLL's UT/CT/SYSTEM tiers.  When
 `--test` and `--deploy` are given together the tests gate the deploy, so a
 regression is never shipped.
 
-Deploying copies `winmm.dll` into the game folder, and nothing else: unlike the
-other games in this repo, the runtime table is not staged from the checkout.
-`02_build_tsv.exe` writes `translation_table.tsv` straight into the game
-directory, so the deploy only checks that the table is there and warns if it is
-not.  `03_find_narrative_cg.exe` likewise repacks the game's own archives in
-place; neither is a copy step.  The game folder comes from `--game-dir`, which
-has no default because the install path differs per machine.  Set VN_DIST_BUILD
-to skip the deploy, because a distribution build stages the artifacts itself and
-may run where no game is installed.
+Deploying (`--deploy`) copies `winmm.dll`, `translation_table.tsv`, and
+`menu_patch.bin` into `--game-dir`, and runs `04_patch_menus.exe --verify` when
+`Data/sin_sysd.dat` is present.  `03_find_narrative_cg.exe` repacks the game's
+narrative CG archives in place separately.  The game folder comes from
+`--game-dir`, which has no default because the install path differs per machine
+(for the DLsite edition, pass `<install>\\data` next to the inner `神学校.exe`,
+not the outer launcher directory).  Set VN_DIST_BUILD to skip the deploy,
+because a distribution build stages the artifacts itself and may run where no
+game is installed.
 
-This script builds; it never runs the pipeline executables.  Translating calls
-a paid API, so that stays an explicit, separate action.
+This script never calls a paid LLM translation API; translating stays an
+explicit, separate action.
 """
 
 import os
@@ -204,6 +204,15 @@ def deploy(game_dir):
         print("[DIST] VN_DIST_BUILD set — skipping deploy to the game folder.")
         return
 
+    sin_sysd = os.path.join(game_dir, "Data", "sin_sysd.dat")
+    nested_dlsite_sin_sysd = os.path.join(game_dir, "data", "Data", "sin_sysd.dat")
+    if not os.path.isfile(sin_sysd) and os.path.isfile(nested_dlsite_sin_sysd):
+        sys.exit(
+            f"ERROR: '{game_dir}' is the outer DLsite launcher folder "
+            "(found Data\\sin_sysd.dat under its 'data' subfolder).\n"
+            'Pass --game-dir "<install>\\data" (next to the inner 神学校.exe) instead.'
+        )
+
     print(f"\nDeploying to {game_dir}...")
 
     if not os.path.isdir(os.path.join(INSTALL_DIR, "bin")):
@@ -244,7 +253,6 @@ def deploy(game_dir):
             print(f"COPY menu_patch.bin FAILED ({exc})")
             sys.exit(1)
 
-    sin_sysd = os.path.join(game_dir, "Data", "sin_sysd.dat")
     if os.path.isfile(patch_src) and os.path.isfile(sin_sysd):
         patch_menus_exe = os.path.join(INSTALL_DIR, "bin", "04_patch_menus.exe")
         if not os.path.isfile(patch_menus_exe):
@@ -262,7 +270,7 @@ def main():
     parser.add_argument("--install", action="store_true",
                         help="stage the user-facing artifacts into build/install")
     parser.add_argument("--deploy", action="store_true",
-                        help="copy winmm.dll to the game folder")
+                        help="copy winmm.dll, translation_table.tsv, and menu_patch.bin to the game folder")
     parser.add_argument("--game-dir",
                         help="game folder to deploy into; required with --deploy")
     parser.add_argument("--clean", action="store_true",

@@ -6,6 +6,7 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 #include "proportionalizer.h"
+#include "engine_layout.h"
 #include "patcher_logic.h"
 #include "log.h"
 
@@ -38,67 +39,162 @@
 // by translator_logic::PatchMessageLineSpacing.
 // ==========================================================================
 
-// Patch a sequence of bytes in the EXE's code section at runtime.
-// Returns true if the original bytes matched and the patch was applied.
-static bool PatchCode(BYTE* base, DWORD rva,
-                      const BYTE* expected, const BYTE* replacement, size_t len)
-{
+namespace {
+
+BYTE* g_patchedBase = nullptr;
+bool g_siteApplied[3] = {false, false, false};
+
+constexpr BYTE kRenderAdvanceRepl[] = {0x6A, 0x08, 0x5B};
+constexpr BYTE kMeasureHalfRepl[] = {0xB0, 0x08};
+constexpr BYTE kLoopAdvanceRepl[] = {0x6A, 0x10, 0x5E};
+
+static_assert(sizeof(kRenderAdvanceRepl) == sizeof(engine_layout::kRenderAdvanceOrig),
+              "render advance patch length");
+static_assert(sizeof(kMeasureHalfRepl) == sizeof(engine_layout::kMeasureHalfOrig),
+              "measure half-width patch length");
+static_assert(sizeof(kLoopAdvanceRepl) == sizeof(engine_layout::kLoopAdvanceOrig),
+              "loop advance patch length");
+
+// Quiet in-memory code patch: VirtualProtect + memcpy + FlushInstructionCache
+// ONLY (zero heap, zero CRT formatting, zero Log() calls) so it is safe to
+// execute while another thread is suspended.
+ProportionalizerSiteOutcome PatchCodeQuiet(BYTE* base,
+                                           DWORD rva,
+                                           const BYTE* expected,
+                                           const BYTE* replacement,
+                                           std::size_t len) noexcept {
+    ProportionalizerSiteOutcome out{};
+    out.rva = rva;
+    out.len = len;
+    for (std::size_t i = 0; i < len && i < sizeof(out.expected); ++i) {
+        out.expected[i] = expected[i];
+    }
+
+    if (base == nullptr) {
+        return out;
+    }
+
     BYTE* addr = base + rva;
+    for (std::size_t i = 0; i < len && i < sizeof(out.found); ++i) {
+        out.found[i] = addr[i];
+    }
     if (!patcher_logic::BytesMatch(addr, expected, len)) {
-        Log("PATCH FAIL at RVA 0x%X: bytes mismatch", rva);
-        Log("  Expected: %02X %02X %02X", expected[0], expected[1],
-            len > 2 ? expected[2] : 0);
-        Log("  Found:    %02X %02X %02X", addr[0], addr[1],
-            len > 2 ? addr[2] : 0);
-        return false;
+        return out;
     }
-    DWORD oldProtect;
+    out.bytes_matched = true;
+
+    DWORD oldProtect = 0;
     if (!VirtualProtect(addr, len, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        Log("PATCH FAIL at RVA 0x%X: VirtualProtect error %u", rva, GetLastError());
-        return false;
+        out.protect_error = GetLastError();
+        return out;
     }
-    memcpy(addr, replacement, len);
+    patcher_logic::EmitBytes(addr, replacement, len);
     VirtualProtect(addr, len, oldProtect, &oldProtect);
-    Log("PATCH OK at RVA 0x%X (%zu bytes)", rva, len);
-    return true;
+    FlushInstructionCache(GetCurrentProcess(), addr, len);
+    out.applied = true;
+    return out;
 }
 
-void ProportionalizerInit() {
-    HMODULE exe = GetModuleHandleW(nullptr);
-    BYTE* base = (BYTE*)exe;
-    Log("Proportionalizer: ImageBase=0x%X", (DWORD)base);
-
-    // Patch #1: Rendering advance — use fixed 8 instead of fixed cell width 21
-    // RVA 0x178C: 8B 5F 18 (mov ebx,[edi+18h]) → 6A 08 5B (push 8; pop ebx)
-    {
-        const BYTE orig[] = { 0x8B, 0x5F, 0x18 };
-        const BYTE repl[] = { 0x6A, 0x08, 0x5B };
-        PatchCode(base, 0x178C, orig, repl, 3);
+void RestoreCodeQuiet(BYTE* base,
+                      DWORD rva,
+                      const BYTE* current_repl,
+                      const BYTE* original,
+                      std::size_t len) noexcept {
+    if (base == nullptr) {
+        return;
     }
-
-    // Patch #2: Measurement — EN half-width = 8 instead of 10
-    // RVA 0x2901: D1 F8 (sar eax,1) → B0 08 (mov al,8)
-    {
-        const BYTE orig[] = { 0xD1, 0xF8 };
-        const BYTE repl[] = { 0xB0, 0x08 };
-        PatchCode(base, 0x2901, orig, repl, 2);
+    BYTE* addr = base + rva;
+    if (!patcher_logic::BytesMatch(addr, current_repl, len)) {
+        return;
     }
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(addr, len, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return;
+    }
+    patcher_logic::EmitBytes(addr, original, len);
+    VirtualProtect(addr, len, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), addr, len);
+}
 
-    // Patch #3: Text-loop advance — load 16 instead of [esi+20h]=21
-    // In FUN_00401840, the per-glyph return value is:
-    //   fullwidth: [esi+20h] = 21     halfwidth: [esi+20h] >> 1 = 10
-    // After patch:
-    //   fullwidth: 16                 halfwidth: 16 >> 1 = 8
-    // This makes the text-loop advance (8) match rendering (#1) and
-    // measurement (#2), fixing speaker name clipping in the name box.
-    // RVA 0x27D9: 8B 76 20 (mov esi,[esi+20h]) → 6A 10 5E (push 16; pop esi)
-    {
-        const BYTE orig[] = { 0x8B, 0x76, 0x20 };
-        const BYTE repl[] = { 0x6A, 0x10, 0x5E };
-        PatchCode(base, 0x27D9, orig, repl, 3);
+}  // namespace
+
+ProportionalizerPatchReport ProportionalizerApplyQuiet(BYTE* base) noexcept {
+    using namespace engine_layout;
+
+    ProportionalizerPatchReport report{};
+    report.base = base;
+
+    // Patch #1: Rendering advance -- use fixed 8 instead of fixed cell width 21
+    // RVA 0x178C: 8B 5F 18 (mov ebx,[edi+18h]) -> 6A 08 5B (push 8; pop ebx)
+    report.sites[0] = PatchCodeQuiet(
+        base, kRenderAdvanceRva, kRenderAdvanceOrig, kRenderAdvanceRepl, sizeof(kRenderAdvanceRepl));
+
+    // Patch #2: Measurement -- EN half-width = 8 instead of 10
+    // RVA 0x2901: D1 F8 (sar eax,1) -> B0 08 (mov al,8)
+    report.sites[1] = PatchCodeQuiet(
+        base, kMeasureHalfRva, kMeasureHalfOrig, kMeasureHalfRepl, sizeof(kMeasureHalfRepl));
+
+    // Patch #3: Text-loop advance -- load 16 instead of [esi+20h]=21
+    // RVA 0x27D9: 8B 76 20 (mov esi,[esi+20h]) -> 6A 10 5E (push 16; pop esi)
+    report.sites[2] = PatchCodeQuiet(
+        base, kLoopAdvanceRva, kLoopAdvanceOrig, kLoopAdvanceRepl, sizeof(kLoopAdvanceRepl));
+
+    g_patchedBase = base;
+    g_siteApplied[0] = report.sites[0].applied;
+    g_siteApplied[1] = report.sites[1].applied;
+    g_siteApplied[2] = report.sites[2].applied;
+    report.all_ok =
+        report.sites[0].applied && report.sites[1].applied && report.sites[2].applied;
+    return report;
+}
+
+void ProportionalizerLogReport(const ProportionalizerPatchReport& report) noexcept {
+    Log("Proportionalizer: ImageBase=0x%X",
+        static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(report.base)));
+    for (const ProportionalizerSiteOutcome& site : report.sites) {
+        if (site.applied) {
+            Log("PATCH OK at RVA 0x%X (%zu bytes)",
+                static_cast<unsigned>(site.rva), site.len);
+            continue;
+        }
+        if (!site.bytes_matched) {
+            Log("PATCH FAIL at RVA 0x%X: bytes mismatch", static_cast<unsigned>(site.rva));
+            Log("  Expected: %02X %02X %02X",
+                site.expected[0], site.expected[1], site.len > 2 ? site.expected[2] : 0);
+            Log("  Found:    %02X %02X %02X",
+                site.found[0], site.found[1], site.len > 2 ? site.found[2] : 0);
+            continue;
+        }
+        Log("PATCH FAIL at RVA 0x%X: VirtualProtect error %lu",
+            static_cast<unsigned>(site.rva), site.protect_error);
     }
 }
 
-void ProportionalizerShutdown() {
-    // Patches are in-memory only; no cleanup needed.
+bool ProportionalizerInstall(BYTE* base) {
+    const ProportionalizerPatchReport report = ProportionalizerApplyQuiet(base);
+    ProportionalizerLogReport(report);
+    return report.all_ok;
+}
+
+void ProportionalizerShutdown(bool process_terminating) {
+    if (process_terminating || g_patchedBase == nullptr) {
+        return;
+    }
+    using namespace engine_layout;
+    if (g_siteApplied[0]) {
+        RestoreCodeQuiet(g_patchedBase, kRenderAdvanceRva,
+                         kRenderAdvanceRepl, kRenderAdvanceOrig, sizeof(kRenderAdvanceRepl));
+        g_siteApplied[0] = false;
+    }
+    if (g_siteApplied[1]) {
+        RestoreCodeQuiet(g_patchedBase, kMeasureHalfRva,
+                         kMeasureHalfRepl, kMeasureHalfOrig, sizeof(kMeasureHalfRepl));
+        g_siteApplied[1] = false;
+    }
+    if (g_siteApplied[2]) {
+        RestoreCodeQuiet(g_patchedBase, kLoopAdvanceRva,
+                         kLoopAdvanceRepl, kLoopAdvanceOrig, sizeof(kLoopAdvanceRepl));
+        g_siteApplied[2] = false;
+    }
+    g_patchedBase = nullptr;
 }

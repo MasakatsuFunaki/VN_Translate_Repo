@@ -11,4 +11,4 @@
 #include <windows.h>
 
 void ProxyInit();
-void ProxyShutdown();
+void ProxyShutdown(bool process_terminating = false);

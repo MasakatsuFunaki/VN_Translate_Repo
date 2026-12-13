@@ -6,6 +6,7 @@
 // AI systems; text and data mining rights are reserved.  See NOTICE.
 
 #include "proxy.h"
+#include "hook_gate.h"
 #include "log.h"
 
 // ── Complete winmm.dll proxy ───────────────────────────────────────────────
@@ -225,8 +226,8 @@ void ProxyInit() {
     Log("Proxy: loaded real winmm.dll, resolved %d/%d exports", resolved, WINMM_FUNC_COUNT);
 }
 
-void ProxyShutdown() {
-    if (g_realWinmm) {
+void ProxyShutdown(bool process_terminating) {
+    if (!process_terminating && g_realWinmm != nullptr) {
         FreeLibrary(g_realWinmm);
         g_realWinmm = nullptr;
     }
@@ -374,11 +375,32 @@ PROXY_STUB(mmioWrite, 129)
 PROXY_STUB(mmsystemGetVersion, 130)
 PROXY_STUB(sndPlaySoundA, 131)
 PROXY_STUB(sndPlaySoundW, 132)
-PROXY_STUB(timeBeginPeriod, 133)
-PROXY_STUB(timeEndPeriod, 134)
+
+// The game's own winmm imports (its IAT holds exactly these three). They are
+// typed pass-throughs rather than naked stubs so they can first give
+// hook_gate the chance to install the engine patches: on the Enigma-
+// protected DLsite edition these are the first calls that can only come
+// from the unpacked game code. Wait-free once the hooks are installed.
+using TimePeriodFn = UINT (WINAPI*)(UINT);
+using TimeGetTimeFn = DWORD (WINAPI*)();
+
+extern "C" UINT WINAPI proxy_timeBeginPeriod(UINT period) {
+    hook_gate::OnGameWinmmCall();
+    return reinterpret_cast<TimePeriodFn>(g_procs[133])(period);
+}
+extern "C" UINT WINAPI proxy_timeEndPeriod(UINT period) {
+    hook_gate::OnGameWinmmCall();
+    return reinterpret_cast<TimePeriodFn>(g_procs[134])(period);
+}
+
 PROXY_STUB(timeGetDevCaps, 135)
 PROXY_STUB(timeGetSystemTime, 136)
-PROXY_STUB(timeGetTime, 137)
+
+extern "C" DWORD WINAPI proxy_timeGetTime() {
+    hook_gate::OnGameWinmmCall();
+    return reinterpret_cast<TimeGetTimeFn>(g_procs[137])();
+}
+
 PROXY_STUB(timeKillEvent, 138)
 PROXY_STUB(timeSetEvent, 139)
 PROXY_STUB(waveInAddBuffer, 140)

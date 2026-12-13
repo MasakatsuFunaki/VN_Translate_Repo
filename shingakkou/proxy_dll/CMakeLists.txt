@@ -34,6 +34,9 @@ option(ENABLE_TESTS "Build the Google Test suite for the logic modules" ON)
 add_library(patcher_logic OBJECT
     src/patcher_logic.cpp
     src/patcher_logic.h
+    src/image_probe.cpp
+    src/image_probe.h
+    src/engine_layout.h
 )
 target_include_directories(patcher_logic PUBLIC src)
 target_compile_definitions(patcher_logic PRIVATE
@@ -70,6 +73,8 @@ add_library(proxy SHARED
     src/proxy.h
     src/iat_hook.cpp
     src/iat_hook.h
+    src/hook_gate.cpp
+    src/hook_gate.h
     src/proportionalizer.cpp
     src/proportionalizer.h
     src/translator.cpp

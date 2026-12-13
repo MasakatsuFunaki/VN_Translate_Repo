@@ -66,10 +66,9 @@ bool run_stage(const std::string& exe_stem,
 // the very executable running this, and the copy would then fail on a locked
 // binary whenever a pipeline source had changed.
 //
-// The DLL is a hard failure -- without it the game shows Japanese and nothing
-// says why.  The table is only checked: unlike the other games in this repo it
-// is not staged from the checkout, because 02_build_tsv writes it straight
-// into the game folder.
+// Both winmm.dll and menu_patch.bin are copied into the game folder; the TSV
+// table is checked in place because 02_build_tsv writes it straight into the
+// game directory.
 bool deploy(const std::string& project, const std::string& game) {
     if (const char* dist = std::getenv("VN_DIST_BUILD"); dist && *dist) {
         log_info("[DIST] VN_DIST_BUILD set -- skipping the copy to the game folder.");
@@ -103,6 +102,41 @@ bool deploy(const std::string& project, const std::string& game) {
     }
     log_info("  winmm.dll -> " + game);
 
+    fs::path menu_patch;
+    for (const auto& candidate : {project + "\\menu_patch.bin",
+                                  project + "\\build\\install\\game\\menu_patch.bin",
+                                  project + "\\game\\menu_patch.bin",
+                                  apps::exe_dir() + "\\..\\game\\menu_patch.bin"}) {
+        ec.clear();
+        if (fs::exists(fs::u8path(candidate), ec)) {
+            menu_patch = fs::u8path(candidate);
+            break;
+        }
+        if (ec) {
+            log_info("  WARN: cannot check " + candidate + ": " + ec.message());
+        }
+    }
+    if (menu_patch.empty()) {
+        log_info("[ERROR] menu_patch.bin not found.");
+        return false;
+    }
+
+    const fs::path dst_menu_patch = fs::u8path(game + "\\menu_patch.bin");
+    ec.clear();
+    const bool same_menu_patch =
+        fs::exists(dst_menu_patch, ec) && !ec && fs::equivalent(menu_patch, dst_menu_patch, ec);
+    if (!same_menu_patch) {
+        ec.clear();
+        fs::copy_file(menu_patch, dst_menu_patch,
+                      fs::copy_options::overwrite_existing, ec);
+        if (ec) {
+            log_info("[ERROR] copying menu_patch.bin failed (" + ec.message() + ").");
+            return false;
+        }
+    }
+    log_info("  menu_patch.bin -> " + game);
+
+    ec.clear();
     const bool have_table =
         fs::exists(fs::u8path(game + "\\translation_table.tsv"), ec);
     if (ec) {
