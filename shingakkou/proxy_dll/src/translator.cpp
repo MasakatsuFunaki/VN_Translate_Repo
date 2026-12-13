@@ -7,12 +7,13 @@
 
 #include "translator.h"
 
+#include "engine_layout.h"
 #include "log.h"
-#include "menu_autopatch.h"
 #include "patcher_logic.h"
 #include "translator_logic.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -87,13 +88,73 @@ static const int kMessageWrapBudgetPx = 536;
 static const BYTE kMessageRefreshTop = kMessageLineSpacing + 9;
 
 // Hook infrastructure
+static constexpr SIZE_T kDecryptTrampSize = 512u;
+static constexpr SIZE_T kJumpTrampSize = 1024u;
+static constexpr SIZE_T kReporterTrampSize = 256u;
+
 static BYTE* g_trampoline = nullptr;
+static BYTE* g_decryptPostProcess = nullptr;
 static BYTE* g_hookSite = nullptr;
 static DWORD g_savedRetAddr = 0;
-static HANDLE g_translatorThread = nullptr;
-static volatile bool g_shutdownRequested = false;
 
-// Game heap handle (global at RVA 0x91A10 in EXE)
+// Crash-logger gating. Until our hooks are live nothing of ours runs on the
+// game's code paths, so any first-chance exception is the protector's own
+// (the DLsite edition's Enigma wrapper raises and handles INT_DIVIDE_BY_ZERO
+// / ud2 ILLEGAL_INSTRUCTION as anti-debug probes) or the game's -- counted,
+// never logged, so they can neither spam the log nor burn the 3-record cap
+// reserved for a real crash. The same applies afterwards to exceptions
+// raised from protector code (main-module RVAs >= kOriginalImageSize).
+static std::atomic<bool> g_vehArmed{false};
+static std::atomic<long> g_quietExceptions{0};
+// Main-module SizeOfImage, captured when the crash logger is armed (the
+// VEH must not touch the PE header itself: a fault inside the handler
+// would re-enter it as a bogus "crash").
+static DWORD g_exeImageEnd = 0;
+
+// Reentrancy guard for internal SEH memory probes (LogBytesAt, LogWideAt,
+// ReportLogHook, ReadSizeOfImage, HookGate PE probes, and TranslatorVEH).
+// Uses explicit Win32 TlsAlloc() so pre-existing engine/protector threads are
+// 100% immune to /MT implicit-TLS quirks.
+static DWORD g_probeTlsIndex = TLS_OUT_OF_INDEXES;
+static std::atomic<long> g_probeFallbackDepth{0};
+
+ScopedTranslatorProbeGuard::ScopedTranslatorProbeGuard() noexcept
+    : saved_error_(GetLastError()) {
+    const DWORD idx = g_probeTlsIndex;
+    if (idx != TLS_OUT_OF_INDEXES) {
+        prev_ = TlsGetValue(idx);
+        const auto next = reinterpret_cast<std::uintptr_t>(prev_) + 1u;
+        TlsSetValue(idx, reinterpret_cast<LPVOID>(next));
+    } else {
+        g_probeFallbackDepth.fetch_add(1, std::memory_order_acq_rel);
+    }
+    SetLastError(saved_error_);
+}
+
+ScopedTranslatorProbeGuard::~ScopedTranslatorProbeGuard() {
+    const DWORD currentErr = GetLastError();
+    const DWORD idx = g_probeTlsIndex;
+    if (idx != TLS_OUT_OF_INDEXES) {
+        TlsSetValue(idx, prev_);
+    } else {
+        g_probeFallbackDepth.fetch_sub(1, std::memory_order_acq_rel);
+    }
+    SetLastError(currentErr);
+}
+
+static bool IsInSehProbe() noexcept {
+    const DWORD savedErr = GetLastError();
+    const DWORD idx = g_probeTlsIndex;
+    if (idx != TLS_OUT_OF_INDEXES) {
+        const bool active = (TlsGetValue(idx) != nullptr);
+        SetLastError(savedErr);
+        return active;
+    }
+    SetLastError(savedErr);
+    return g_probeFallbackDepth.load(std::memory_order_acquire) > 0;
+}
+
+// Game heap handle (global at engine_layout::kGameHeapGlobalRva)
 static HANDLE g_gameHeap = nullptr;
 static BYTE*  g_exeBase = nullptr;
 
@@ -172,9 +233,18 @@ static void LogBytesAt(const char* label, DWORD ptr, int n)
 {
     if (n > 32) n = 32;
     unsigned char b[32];
-    bool ok = true;
-    __try { memcpy(b, (const void*)ptr, (size_t)n); }
-    __except(EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    bool ok = false;
+    {
+        ScopedTranslatorProbeGuard probeGuard;
+        ok = [](unsigned char* dst, DWORD addr, int count) noexcept -> bool {
+            __try {
+                memcpy(dst, (const void*)addr, (size_t)count);
+                return true;
+            } __except (EXCEPTION_EXECUTE_HANDLER) {
+                return false;
+            }
+        }(b, ptr, n);
+    }
     if (!ok) { Log("  %s @0x%08X: <unreadable>", label, ptr); return; }
     char hex[32 * 3 + 1];
     const char* H = "0123456789ABCDEF";
@@ -196,16 +266,23 @@ static void LogWideAt(const char* label, DWORD ptr, int maxChars)
 {
     char out[160];
     int n = 0;
-    __try {
-        const wchar_t* w = (const wchar_t*)ptr;
-        for (int i = 0; i < maxChars && n < (int)sizeof(out) - 1; i++) {
-            const wchar_t c = w[i];
-            if (c == 0) break;
-            out[n++] = (c >= 0x20 && c < 0x7F) ? (char)c
-                     : (c == L'\n')            ? '|'
-                                               : '.';
-        }
-    } __except(EXCEPTION_EXECUTE_HANDLER) { /* truncate at fault */ }
+    {
+        ScopedTranslatorProbeGuard probeGuard;
+        n = [](char* dst, int cap, DWORD addr, int limit) noexcept -> int {
+            int written = 0;
+            __try {
+                const wchar_t* w = (const wchar_t*)addr;
+                for (int i = 0; i < limit && written < cap; i++) {
+                    const wchar_t c = w[i];
+                    if (c == 0) break;
+                    dst[written++] = (c >= 0x20 && c < 0x7F) ? (char)c
+                                   : (c == L'\n')            ? '|'
+                                                             : '.';
+                }
+            } __except (EXCEPTION_EXECUTE_HANDLER) { /* truncate at fault */ }
+            return written;
+        }(out, (int)sizeof(out) - 1, ptr, maxChars);
+    }
     out[n] = '\0';
     Log("  %s: \"%s\"", label, out);
 }
@@ -228,6 +305,8 @@ static const char* ExcName(DWORD code)
     }
 }
 
+static void LogFatalExceptionContext(EXCEPTION_POINTERS* ep, DWORD code) noexcept;
+
 // First-chance handler. We log every *fatal-severity* exception (top two
 // status bits set) except the MSVC C++ EH code 0xE06D7363, which the CRT
 // raises as normal control flow. A bad bytecode jump (the suspected choice
@@ -240,11 +319,27 @@ static LONG WINAPI TranslatorVEH(EXCEPTION_POINTERS* ep)
     if (!ep || !ep->ExceptionRecord || !ep->ContextRecord)
         return EXCEPTION_CONTINUE_SEARCH;
 
+    if (IsInSehProbe())
+        return EXCEPTION_CONTINUE_SEARCH;
+
     const DWORD code = ep->ExceptionRecord->ExceptionCode;
     const bool fatal = (code & 0xC0000000u) == 0xC0000000u &&
                        code != 0xE06D7363u;   // MSVC C++ EH
     if (!fatal)
         return EXCEPTION_CONTINUE_SEARCH;
+
+    if (!g_vehArmed.load(std::memory_order_acquire)) {
+        g_quietExceptions.fetch_add(1, std::memory_order_relaxed);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (g_exeBase && ep->ContextRecord->Eip >= (DWORD)g_exeBase) {
+        // Main module, but past the original sections: protector code.
+        const DWORD eipRva = ep->ContextRecord->Eip - (DWORD)g_exeBase;
+        if (eipRva >= engine_layout::kOriginalImageSize && eipRva < g_exeImageEnd) {
+            g_quietExceptions.fetch_add(1, std::memory_order_relaxed);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+    }
 
     // A genuine crash often cascades (the engine's own handler retries and
     // re-faults), flooding the log with thousands of identical records. The
@@ -254,18 +349,17 @@ static LONG WINAPI TranslatorVEH(EXCEPTION_POINTERS* ep)
     if (InterlockedIncrement(&s_fatalCount) > 3)
         return EXCEPTION_CONTINUE_SEARCH;
 
+    ScopedTranslatorProbeGuard vehProbeGuard;
+    LogFatalExceptionContext(ep, code);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+static void LogFatalExceptionContext(EXCEPTION_POINTERS* ep, DWORD code) noexcept
+{
     CONTEXT* c = ep->ContextRecord;
     const DWORD eip = c->Eip;
 
-    DWORD imgSize = 0;
-    if (g_exeBase) {
-        __try {
-            IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)g_exeBase;
-            IMAGE_NT_HEADERS* nt =
-                (IMAGE_NT_HEADERS*)(g_exeBase + dos->e_lfanew);
-            imgSize = nt->OptionalHeader.SizeOfImage;
-        } __except(EXCEPTION_EXECUTE_HANDLER) { imgSize = 0; }
-    }
+    const DWORD imgSize = g_exeImageEnd;
     const bool inExe = g_exeBase && imgSize &&
                        eip >= (DWORD)g_exeBase &&
                        eip <  (DWORD)g_exeBase + imgSize;
@@ -358,7 +452,7 @@ static LONG WINAPI TranslatorVEH(EXCEPTION_POINTERS* ep)
         DWORD stateP = 0, pos = 0, base = 0;
         bool sok = true;
         __try {
-            stateP = *(DWORD*)(g_exeBase + 0x91A0C);
+            stateP = *(DWORD*)(g_exeBase + engine_layout::kScriptStateGlobalRva);
             if (stateP) { pos = *(DWORD*)(stateP + 0); base = *(DWORD*)(stateP + 4); }
         } __except(EXCEPTION_EXECUTE_HANDLER) { sok = false; }
         if (sok) {
@@ -396,7 +490,6 @@ static LONG WINAPI TranslatorVEH(EXCEPTION_POINTERS* ep)
 
     Log("  Stats: decryptCalls=%d patched=%d replaced=%d",
         g_decryptCalls, g_scriptsPatched, g_stringsReplaced);
-    return EXCEPTION_CONTINUE_SEARCH;
 }
 
 // ── TSV loader (UTF-8 file -> wchar_t map) ─────────────────────────────
@@ -413,19 +506,60 @@ static std::wstring Utf8ToWide(const char* utf8, int len = -1)
     return result;
 }
 
+static std::wstring ParentDirOfModule(HMODULE mod)
+{
+    constexpr std::size_t kMaxWin32PathChars = 32768u;
+    std::wstring buf(MAX_PATH, L'\0');
+    for (;;) {
+        const DWORD len = GetModuleFileNameW(
+            mod, buf.data(), static_cast<DWORD>(buf.size()));
+        if (len == 0u) {
+            return {};
+        }
+        if (len < buf.size() - 1u) {
+            buf.resize(len);
+            const std::size_t slash = buf.find_last_of(L"\\/");
+            return (slash == std::wstring::npos) ? std::wstring{} : buf.substr(0u, slash);
+        }
+        if (buf.size() >= kMaxWin32PathChars) {
+            return {};
+        }
+        buf.resize(std::min<std::size_t>(buf.size() * 2u, kMaxWin32PathChars));
+    }
+}
+
 static bool LoadTranslations()
 {
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
+    std::vector<std::wstring> candidatePaths;
+    const std::wstring exeDir = ParentDirOfModule(nullptr);
+    if (!exeDir.empty()) {
+        candidatePaths.push_back(exeDir + L"\\translation_table.tsv");
+    }
 
-    wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-    if (lastSlash)
-        wcscpy(lastSlash + 1, L"translation_table.tsv");
-    else
-        wcscpy(exePath, L"translation_table.tsv");
+    HMODULE selfMod = nullptr;
+    if (GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(&LoadTranslations),
+            &selfMod) &&
+        selfMod != nullptr) {
+        const std::wstring dllDir = ParentDirOfModule(selfMod);
+        if (!dllDir.empty() && dllDir != exeDir) {
+            candidatePaths.push_back(dllDir + L"\\translation_table.tsv");
+        }
+    }
+    if (candidatePaths.empty()) {
+        candidatePaths.emplace_back(L"translation_table.tsv");
+    }
 
     using ScopedFile = std::unique_ptr<FILE, decltype(&std::fclose)>;
-    ScopedFile f(_wfopen(exePath, L"rb"), &std::fclose);
+    ScopedFile f(nullptr, &std::fclose);
+    for (const std::wstring& path : candidatePaths) {
+        f.reset(_wfopen(path.c_str(), L"rb"));
+        if (f) {
+            break;
+        }
+    }
     if (!f) {
         Log("Translator: translation_table.tsv not found");
         return false;
@@ -458,6 +592,7 @@ static bool LoadTranslations()
         utf8Map);
     translator_logic::PopulateSystemTranslations(utf8Map);
 
+    g_translations.reserve(utf8Map.size());
     int count = 0;
     for (const auto& kv : utf8Map) {
         std::wstring jpWide = Utf8ToWide(kv.first.c_str());
@@ -495,7 +630,7 @@ static LPVOID __cdecl PatchDecryptedData(LPVOID structPtr)
 
     // Lazy-init game heap on first call (may not be ready at DLL load time)
     if (!g_gameHeap && g_exeBase) {
-        g_gameHeap = *(HANDLE*)(g_exeBase + 0x91A10);
+        g_gameHeap = *(HANDLE*)(g_exeBase + engine_layout::kGameHeapGlobalRva);
         if (!g_gameHeap) g_gameHeap = GetProcessHeap();
         Log("Translator: game heap = 0x%08X (lazy init)", (DWORD)g_gameHeap);
     }
@@ -760,47 +895,52 @@ static LPVOID __cdecl PatchDecryptedData(LPVOID structPtr)
 
 // ── Hook installation ──────────────────────────────────────────────────
 
-static bool InstallDecryptHook(BYTE* base)
+// ── Hook trampoline W^X helper ─────────────────────────────────────────
+// Allocates RW memory, emits machine code, then transitions to RX (W^X) and
+// flushes the I-cache. Frees and nulls `tramp` immediately if VirtualProtect
+// fails so no allocation can leak.
+static bool FinalizeTrampolineExecutable(BYTE*& tramp, SIZE_T size) noexcept
 {
-    g_exeBase = base;
-
-    // Try reading game heap now; if not ready yet, PatchDecryptedData will retry
-    g_gameHeap = *(HANDLE*)(base + 0x91A10);
-    if (g_gameHeap) {
-        Log("Translator: game heap = 0x%08X", (DWORD)g_gameHeap);
-    } else {
-        Log("Translator: game heap not yet initialized (will retry lazily)");
-    }
-
-    const DWORD hookRVA = 0xe810;
-    const size_t hookLen = 7;
-    g_hookSite = base + hookRVA;
-    BYTE* returnAddr = g_hookSite + hookLen;
-
-    const BYTE expected[] = {
-        0x55,             // push ebp
-        0x8B, 0xEC,       // mov ebp, esp
-        0x51,             // push ecx
-        0x53,             // push ebx
-        0x56,             // push esi
-        0x57              // push edi
-    };
-
-    if (!patcher_logic::BytesMatch(g_hookSite, expected, hookLen)) {
-        Log("DECRYPT HOOK: bytes mismatch at RVA 0x%X", hookRVA);
-        Log("  Expected: %02X %02X %02X %02X %02X %02X %02X",
-            expected[0], expected[1], expected[2], expected[3],
-            expected[4], expected[5], expected[6]);
-        Log("  Found:    %02X %02X %02X %02X %02X %02X %02X",
-            g_hookSite[0], g_hookSite[1], g_hookSite[2],
-            g_hookSite[3], g_hookSite[4], g_hookSite[5], g_hookSite[6]);
+    if (tramp == nullptr) {
         return false;
     }
+    DWORD oldProt = 0;
+    if (!VirtualProtect(tramp, size, PAGE_EXECUTE_READ, &oldProt)) {
+        VirtualFree(tramp, 0, MEM_RELEASE);
+        tramp = nullptr;
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), tramp, size);
+    return true;
+}
 
-    g_trampoline = (BYTE*)VirtualAlloc(nullptr, 512, MEM_COMMIT | MEM_RESERVE,
-                                        PAGE_EXECUTE_READWRITE);
+static BYTE* g_preparedDecryptBase = nullptr;
+
+static bool PrepareDecryptTrampoline(BYTE* base) noexcept
+{
+    if (base == nullptr) {
+        return false;
+    }
+    if (g_trampoline != nullptr && g_preparedDecryptBase == base) {
+        return true;
+    }
+    if (g_trampoline != nullptr) {
+        VirtualFree(g_trampoline, 0, MEM_RELEASE);
+        g_trampoline = nullptr;
+        g_decryptPostProcess = nullptr;
+        g_preparedDecryptBase = nullptr;
+    }
+
+    const DWORD hookRVA = engine_layout::kDecryptHxbRva;
+    const size_t hookLen = sizeof(engine_layout::kDecryptHxbProlog);
+    static_assert(sizeof(engine_layout::kDecryptHxbProlog) == 7,
+                  "trampoline steals exactly the 7-byte prologue");
+    BYTE* returnAddr = base + hookRVA + hookLen;
+    const BYTE* expected = engine_layout::kDecryptHxbProlog;
+
+    g_trampoline = static_cast<BYTE*>(
+        VirtualAlloc(nullptr, kDecryptTrampSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
     if (!g_trampoline) {
-        Log("DECRYPT HOOK: VirtualAlloc failed");
         return false;
     }
 
@@ -854,21 +994,11 @@ static bool InstallDecryptHook(BYTE* base)
     *(DWORD*)p = (DWORD)&g_savedRetAddr; p += 4;
     *p++ = 0xC3;
 
-    // ── Patch hook site ──
-    DWORD oldProtect;
-    if (!VirtualProtect(g_hookSite, hookLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        Log("DECRYPT HOOK: VirtualProtect failed");
+    if (!FinalizeTrampolineExecutable(g_trampoline, kDecryptTrampSize)) {
         return false;
     }
-
-    patcher_logic::EmitRelJmp32(
-        g_hookSite, reinterpret_cast<std::uintptr_t>(g_trampoline));
-    patcher_logic::FillNops(g_hookSite + 5, hookLen - 5);
-
-    VirtualProtect(g_hookSite, hookLen, oldProtect, &oldProtect);
-
-    Log("DECRYPT HOOK: installed at RVA 0x%X (trampoline=0x%p, post=0x%p)",
-        hookRVA, g_trampoline, postProcess);
+    g_decryptPostProcess = postProcess;
+    g_preparedDecryptBase = base;
     return true;
 }
 
@@ -899,7 +1029,7 @@ static int   g_jumpRelocLog = 0;
 static void __cdecl RelocateAfterJump(DWORD p0)
 {
     if (!g_exeBase) return;
-    DWORD* ctx = *(DWORD**)(g_exeBase + 0x91A0C);
+    DWORD* ctx = *(DWORD**)(g_exeBase + engine_layout::kScriptStateGlobalRva);
     if (!ctx) return;
     const DWORD p1   = ctx[0];        // [ctx+0] = script position after the handler ran
     const DWORD base = ctx[1];        // [ctx+4] = script buffer base
@@ -1008,15 +1138,45 @@ static void __cdecl RelocateAfterJump(DWORD p0)
     ctx[0] = np;
 }
 
-static bool InstallJumpHooks(BYTE* base)
-{
-    const int  kOps[]   = {0x02, 0x26, 0x27, 0x28, 0x29};
-    const DWORD tableRVA = 0x513F0;            // dispatcher: jmp [eax*4 + 0x4513F0]
-    DWORD* table = (DWORD*)(base + tableRVA);
+static constexpr std::size_t kJumpOpCount = sizeof(engine_layout::kJumpOpcodes);
+static BYTE* g_preparedJumpBase = nullptr;
+static BYTE* g_jumpPostHandler = nullptr;
+static DWORD g_preparedOrigDispatch[kJumpOpCount] = {};
+static DWORD g_preparedJumpStubs[kJumpOpCount] = {};
 
-    g_jumpTramp = (BYTE*)VirtualAlloc(nullptr, 1024, MEM_COMMIT | MEM_RESERVE,
-                                      PAGE_EXECUTE_READWRITE);
-    if (!g_jumpTramp) { Log("JUMP HOOKS: VirtualAlloc failed"); return false; }
+static bool PrepareJumpTrampoline(BYTE* base) noexcept
+{
+    if (base == nullptr) {
+        return false;
+    }
+    const unsigned char* kOps = engine_layout::kJumpOpcodes;
+    const DWORD* table =
+        reinterpret_cast<const DWORD*>(base + engine_layout::kOpDispatchTableRva);
+
+    if (g_jumpTramp != nullptr && g_preparedJumpBase == base) {
+        bool same = true;
+        for (std::size_t idx = 0; idx < kJumpOpCount; ++idx) {
+            if (table[kOps[idx]] != g_preparedOrigDispatch[idx]) {
+                same = false;
+                break;
+            }
+        }
+        if (same) {
+            return true;
+        }
+    }
+    if (g_jumpTramp != nullptr) {
+        VirtualFree(g_jumpTramp, 0, MEM_RELEASE);
+        g_jumpTramp = nullptr;
+        g_jumpPostHandler = nullptr;
+        g_preparedJumpBase = nullptr;
+    }
+
+    g_jumpTramp = static_cast<BYTE*>(
+        VirtualAlloc(nullptr, kJumpTrampSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_jumpTramp) {
+        return false;
+    }
 
     BYTE* p = g_jumpTramp;
 
@@ -1031,27 +1191,28 @@ static bool InstallJumpHooks(BYTE* base)
     *p++ = 0x9D;                                             // popfd
     *p++ = 0xFF; *p++ = 0x25; *(DWORD*)p = (DWORD)&g_jumpSavedRet; p += 4;  // jmp [ret]
 
-    DWORD oldProtect;
-    if (!VirtualProtect(table, sizeof(DWORD) * 0x40, PAGE_READWRITE, &oldProtect)) {
-        Log("JUMP HOOKS: VirtualProtect(table) failed"); return false;
-    }
-    for (int idx = 0; idx < (int)(sizeof(kOps) / sizeof(kOps[0])); idx++) {
-        const int   op   = kOps[idx];
+    for (std::size_t idx = 0; idx < kJumpOpCount; ++idx) {
+        const int op = kOps[idx];
         const DWORD orig = table[op];          // original handler address
         BYTE* stub = p;
-        *p++ = 0xA1; *(DWORD*)p = (DWORD)(base + 0x91A0C); p += 4;  // mov eax,[ctxglobal]
+        *p++ = 0xA1;
+        *(DWORD*)p = (DWORD)(base + engine_layout::kScriptStateGlobalRva);
+        p += 4;                                                     // mov eax,[ctxglobal]
         *p++ = 0x8B; *p++ = 0x00;                                  // mov eax,[eax]   (P0)
         *p++ = 0xA3; *(DWORD*)p = (DWORD)&g_jumpSavedP0;  p += 4;   // mov [P0],eax
         *p++ = 0x8B; *p++ = 0x04; *p++ = 0x24;                     // mov eax,[esp]   (ret)
         *p++ = 0xA3; *(DWORD*)p = (DWORD)&g_jumpSavedRet; p += 4;   // mov [ret],eax
         *p++ = 0xC7; *p++ = 0x04; *p++ = 0x24; *(DWORD*)p = (DWORD)post; p += 4;  // mov [esp],post
         *p++ = 0xE9; *(DWORD*)p = orig - ((DWORD)p + 4); p += 4;    // jmp orig handler
-        table[op] = (DWORD)stub;
+        g_preparedOrigDispatch[idx] = orig;
+        g_preparedJumpStubs[idx] = reinterpret_cast<DWORD>(stub);
     }
-    VirtualProtect(table, sizeof(DWORD) * 0x40, oldProtect, &oldProtect);
 
-    Log("JUMP HOOKS: installed for opcodes 0x02/0x26/0x27/0x28/0x29 "
-        "(tramp=0x%p, post=0x%p)", g_jumpTramp, post);
+    if (!FinalizeTrampolineExecutable(g_jumpTramp, kJumpTrampSize)) {
+        return false;
+    }
+    g_jumpPostHandler = post;
+    g_preparedJumpBase = base;
     return true;
 }
 
@@ -1102,58 +1263,73 @@ static void __cdecl ReportLogHook(DWORD* a)
     if (!watched) return;                       // normal formatting -> ignore
     if (g_reportLogCount++ >= 40) return;       // cap (one dialog can repeat)
 
-    __try {
-        Log("=== ENGINE BOUNDS WARN (fmt RVA 0x%X) ===", fmtRva);
-        Log("  caller=0x%08X RVA 0x%X  args: %08X %08X %08X (a1=%d)",
-            ret, ret - (DWORD)g_exeBase, a[2], a[3], a[4], (int)a[2]);
-        LogWideAt("fmt", fmt, 64);
+    ScopedTranslatorProbeGuard probeGuard;
+    [](DWORD fmtRva, DWORD ret, DWORD fmt, DWORD* a) noexcept {
+        __try {
+            Log("=== ENGINE BOUNDS WARN (fmt RVA 0x%X) ===", fmtRva);
+            Log("  caller=0x%08X RVA 0x%X  args: %08X %08X %08X (a1=%d)",
+                ret, ret - (DWORD)g_exeBase, a[2], a[3], a[4], (int)a[2]);
+            LogWideAt("fmt", fmt, 64);
 
-        const DWORD stateP = *(DWORD*)(g_exeBase + 0x91A0C);
-        if (stateP) {
-            const DWORD pos    = *(DWORD*)(stateP + 0);
-            const DWORD base   = *(DWORD*)(stateP + 4);
-            const DWORD cursor = base + pos;
-            DWORD bo = 0;
-            const int bidx = BufIndexOf(base, &bo);
-            Log("  ScriptState[0x491A0C]=0x%08X position=0x%X base=0x%08X "
-                "cursor=0x%08X", stateP, pos, base, cursor);
-            if (bidx >= 0)
-                Log("        base = patched buf #%d + 0x%X (size=%u) -- "
-                    "cursor at script offset 0x%X",
-                    bidx, bo, g_patchedSize[bidx], pos);
-            else
-                Log("        base = NOT a tracked patched buffer "
-                    "(unpatched script, or evicted from the %d-slot ring)",
-                    kMaxPatchedBufs);
-            LogBytesAt("cursor", cursor, 32);
-            LogWideAt("cursor-as-text", cursor, 24);
-        } else {
-            Log("  ScriptState[0x491A0C]: NULL");
+            const DWORD stateP = *(DWORD*)(g_exeBase + engine_layout::kScriptStateGlobalRva);
+            if (stateP) {
+                const DWORD pos    = *(DWORD*)(stateP + 0);
+                const DWORD base   = *(DWORD*)(stateP + 4);
+                const DWORD cursor = base + pos;
+                DWORD bo = 0;
+                const int bidx = BufIndexOf(base, &bo);
+                Log("  ScriptState[0x491A0C]=0x%08X position=0x%X base=0x%08X "
+                    "cursor=0x%08X", stateP, pos, base, cursor);
+                if (bidx >= 0)
+                    Log("        base = patched buf #%d + 0x%X (size=%u) -- "
+                        "cursor at script offset 0x%X",
+                        bidx, bo, g_patchedSize[bidx], pos);
+                else
+                    Log("        base = NOT a tracked patched buffer "
+                        "(unpatched script, or evicted from the %d-slot ring)",
+                        kMaxPatchedBufs);
+                LogBytesAt("cursor", cursor, 32);
+                LogWideAt("cursor-as-text", cursor, 24);
+            } else {
+                Log("  ScriptState[0x491A0C]: NULL");
+            }
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            Log("  ReportLogHook: exception while logging");
         }
-    } __except(EXCEPTION_EXECUTE_HANDLER) {
-        Log("  ReportLogHook: exception while logging");
-    }
+    }(fmtRva, ret, fmt, a);
 }
 
-static bool InstallReporterHook(BYTE* base)
-{
-    const DWORD  hookRVA = 0xCFD0;
-    const size_t stolen  = 8;
-    BYTE* site   = base + hookRVA;
-    BYTE* resume = site + stolen;            // 0xCFD8
+static BYTE* g_preparedReporterBase = nullptr;
+static bool g_decryptHookActive = false;
+static bool g_jumpHooksActive = false;
+static bool g_reporterHookActive = false;
 
-    const BYTE expected[] = {0x55, 0x8B, 0xEC, 0xB8, 0x10, 0x22, 0x00, 0x00};
-    if (!patcher_logic::BytesMatch(site, expected, stolen)) {
-        Log("REPORTER HOOK: bytes mismatch at RVA 0x%X "
-            "(found %02X %02X %02X %02X %02X %02X %02X %02X)",
-            hookRVA, site[0], site[1], site[2], site[3],
-            site[4], site[5], site[6], site[7]);
+static bool PrepareReporterTrampoline(BYTE* base) noexcept
+{
+    if (base == nullptr) {
         return false;
     }
+    if (g_reporterTramp != nullptr && g_preparedReporterBase == base) {
+        return true;
+    }
+    if (g_reporterTramp != nullptr) {
+        VirtualFree(g_reporterTramp, 0, MEM_RELEASE);
+        g_reporterTramp = nullptr;
+        g_preparedReporterBase = nullptr;
+    }
 
-    g_reporterTramp = (BYTE*)VirtualAlloc(nullptr, 256, MEM_COMMIT | MEM_RESERVE,
-                                          PAGE_EXECUTE_READWRITE);
-    if (!g_reporterTramp) { Log("REPORTER HOOK: VirtualAlloc failed"); return false; }
+    const DWORD hookRVA = engine_layout::kWideSprintfRva;
+    const size_t stolen = sizeof(engine_layout::kWideSprintfProlog);
+    static_assert(sizeof(engine_layout::kWideSprintfProlog) == 8,
+                  "reporter stub steals exactly the 8-byte prologue");
+    BYTE* resume = base + hookRVA + stolen;
+    const BYTE* expected = engine_layout::kWideSprintfProlog;
+
+    g_reporterTramp = static_cast<BYTE*>(
+        VirtualAlloc(nullptr, kReporterTrampSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    if (!g_reporterTramp) {
+        return false;
+    }
 
     BYTE* p = g_reporterTramp;
     *p++ = 0x60;                                                 // pushad
@@ -1169,76 +1345,384 @@ static bool InstallReporterHook(BYTE* base)
     p = patcher_logic::EmitRelJmp32(
             p, reinterpret_cast<std::uintptr_t>(resume));        // -> 0xCFD8
 
-    DWORD oldProtect;
-    if (!VirtualProtect(site, stolen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
-        Log("REPORTER HOOK: VirtualProtect failed"); return false;
+    if (!FinalizeTrampolineExecutable(g_reporterTramp, kReporterTrampSize)) {
+        return false;
     }
-    patcher_logic::EmitRelJmp32(
-        site, reinterpret_cast<std::uintptr_t>(g_reporterTramp));
-    patcher_logic::FillNops(site + 5, stolen - 5);
-    VirtualProtect(site, stolen, oldProtect, &oldProtect);
-
-    Log("REPORTER HOOK: installed at RVA 0x%X (tramp=0x%p)", hookRVA, g_reporterTramp);
+    g_preparedReporterBase = base;
     return true;
 }
 
-// ── Init / Shutdown ────────────────────────────────────────────────────
+// ── Init / Three-Step Install / Shutdown ───────────────────────────────
 
-static DWORD WINAPI TranslatorThread(LPVOID)
+bool TranslatorLoadTable()
 {
-    LoadTranslations();
-    if (!g_translationsLoaded) {
+    if (g_translationsLoaded) return true;
+    return LoadTranslations();
+}
+
+// SizeOfImage from the PE header at `base`, or 0 if unreadable / invalid.
+static DWORD ReadSizeOfImage(const BYTE* base) noexcept
+{
+    if (base == nullptr) {
+        return 0u;
+    }
+    ScopedTranslatorProbeGuard probeGuard;
+    return [](const BYTE* img) noexcept -> DWORD {
+        __try {
+            const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(img);
+            if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) {
+                return 0u;
+            }
+            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(img + dos->e_lfanew);
+            if (nt->Signature != IMAGE_NT_SIGNATURE) {
+                return 0u;
+            }
+            return nt->OptionalHeader.SizeOfImage;
+        } __except(EXCEPTION_EXECUTE_HANDLER) {
+            return 0u;
+        }
+    }(base);
+}
+
+bool TranslatorPrepareHooks(BYTE* base, TranslatorPrepReport& out_report) noexcept
+{
+    out_report = {};
+    out_report.translations_loaded = g_translationsLoaded;
+    if (!g_translationsLoaded || base == nullptr) {
+        return false;
+    }
+    out_report.decrypt_tramp_ready = PrepareDecryptTrampoline(base);
+    if (!out_report.decrypt_tramp_ready) {
+        return false;
+    }
+    out_report.jump_tramp_ready = PrepareJumpTrampoline(base);
+    out_report.reporter_tramp_ready = PrepareReporterTrampoline(base);
+    return true;
+}
+
+TranslatorPatchReport TranslatorApplyHooksQuiet(BYTE* base) noexcept
+{
+    TranslatorPatchReport report{};
+    if (!g_translationsLoaded || base == nullptr) {
+        return report;
+    }
+
+    g_exeBase = base;
+    g_gameHeap = *reinterpret_cast<HANDLE*>(base + engine_layout::kGameHeapGlobalRva);
+    report.game_heap = g_gameHeap;
+
+    // 1. Decrypt hook (RVA 0xE810, 7-byte prologue)
+    constexpr size_t kDecryptLen = sizeof(engine_layout::kDecryptHxbProlog);
+    g_hookSite = base + engine_layout::kDecryptHxbRva;
+    for (size_t i = 0; i < kDecryptLen; ++i) {
+        report.decrypt_found[i] = g_hookSite[i];
+    }
+    report.decrypt_bytes_matched =
+        patcher_logic::BytesMatch(g_hookSite, engine_layout::kDecryptHxbProlog, kDecryptLen);
+    if (!report.decrypt_bytes_matched || g_trampoline == nullptr) {
+        return report;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(g_hookSite, kDecryptLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return report;
+    }
+    report.decrypt_protect_ok = true;
+    patcher_logic::EmitRelJmp32(g_hookSite, reinterpret_cast<std::uintptr_t>(g_trampoline));
+    patcher_logic::FillNops(g_hookSite + 5, kDecryptLen - 5);
+    VirtualProtect(g_hookSite, kDecryptLen, oldProtect, &oldProtect);
+    FlushInstructionCache(GetCurrentProcess(), g_hookSite, kDecryptLen);
+    report.decrypt_installed = true;
+    g_decryptHookActive = true;
+
+    // 2. Jump dispatch-table hooks (5 opcodes)
+    if (g_jumpTramp != nullptr && g_preparedJumpBase == base) {
+        DWORD* table = reinterpret_cast<DWORD*>(base + engine_layout::kOpDispatchTableRva);
+        bool tableMatches = true;
+        for (size_t idx = 0; idx < kJumpOpCount; ++idx) {
+            if (table[engine_layout::kJumpOpcodes[idx]] != g_preparedOrigDispatch[idx]) {
+                tableMatches = false;
+                break;
+            }
+        }
+        report.jump_dispatch_matched = tableMatches;
+        if (tableMatches &&
+            VirtualProtect(table, sizeof(DWORD) * 0x40, PAGE_READWRITE, &oldProtect)) {
+            report.jump_protect_ok = true;
+            for (size_t idx = 0; idx < kJumpOpCount; ++idx) {
+                table[engine_layout::kJumpOpcodes[idx]] = g_preparedJumpStubs[idx];
+            }
+            VirtualProtect(table, sizeof(DWORD) * 0x40, oldProtect, &oldProtect);
+            report.jump_installed = true;
+            g_jumpHooksActive = true;
+        }
+    }
+
+    // 3. Bounds-check reporter hook (RVA 0xCFD0, 8-byte prologue)
+    if (g_reporterTramp != nullptr && g_preparedReporterBase == base) {
+        constexpr size_t kReporterLen = sizeof(engine_layout::kWideSprintfProlog);
+        BYTE* reporterSite = base + engine_layout::kWideSprintfRva;
+        for (size_t i = 0; i < kReporterLen; ++i) {
+            report.reporter_found[i] = reporterSite[i];
+        }
+        report.reporter_bytes_matched = patcher_logic::BytesMatch(
+            reporterSite, engine_layout::kWideSprintfProlog, kReporterLen);
+        if (report.reporter_bytes_matched &&
+            VirtualProtect(reporterSite, kReporterLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            report.reporter_protect_ok = true;
+            patcher_logic::EmitRelJmp32(
+                reporterSite, reinterpret_cast<std::uintptr_t>(g_reporterTramp));
+            patcher_logic::FillNops(reporterSite + 5, kReporterLen - 5);
+            VirtualProtect(reporterSite, kReporterLen, oldProtect, &oldProtect);
+            FlushInstructionCache(GetCurrentProcess(), reporterSite, kReporterLen);
+            report.reporter_installed = true;
+            g_reporterHookActive = true;
+        }
+    }
+
+    return report;
+}
+
+// Arms the crash logger (whether or not the hooks went in, so genuine
+// crashes are still reported). Pre-arm exceptions were only counted.
+static void ArmCrashLogger(BYTE* base) noexcept
+{
+    if (!g_exeBase) g_exeBase = base;
+    g_exeImageEnd = ReadSizeOfImage(base);
+    const long quiet = g_quietExceptions.exchange(0, std::memory_order_relaxed);
+    g_vehArmed.store(true, std::memory_order_release);   // publishes the above
+    if (quiet > 0)
+        Log("Translator: ignored %ld first-chance exception(s) raised before the "
+            "hooks were live (protector / startup; not logged as crashes)", quiet);
+}
+
+static void ReleaseUninstalledTrampolines() noexcept
+{
+    if (!g_decryptHookActive && g_trampoline != nullptr) {
+        VirtualFree(g_trampoline, 0, MEM_RELEASE);
+        g_trampoline = nullptr;
+        g_decryptPostProcess = nullptr;
+        g_preparedDecryptBase = nullptr;
+    }
+    if (!g_jumpHooksActive && g_jumpTramp != nullptr) {
+        VirtualFree(g_jumpTramp, 0, MEM_RELEASE);
+        g_jumpTramp = nullptr;
+        g_jumpPostHandler = nullptr;
+        g_preparedJumpBase = nullptr;
+    }
+    if (!g_reporterHookActive && g_reporterTramp != nullptr) {
+        VirtualFree(g_reporterTramp, 0, MEM_RELEASE);
+        g_reporterTramp = nullptr;
+        g_preparedReporterBase = nullptr;
+    }
+}
+
+bool TranslatorFinalizeHooks(BYTE* base,
+                             const TranslatorPrepReport& prep,
+                             const TranslatorPatchReport& patch) noexcept
+{
+    if (!prep.translations_loaded) {
+        ReleaseUninstalledTrampolines();
         Log("Translator: no translations loaded, hook not installed");
-        return 0;
+        ArmCrashLogger(base);
+        return false;
     }
 
-    BYTE* base = (BYTE*)GetModuleHandleW(nullptr);
     Log("Translator: ImageBase=0x%p", base);
-
-    if (InstallDecryptHook(base)) {
-        InstallJumpHooks(base);
-        InstallReporterHook(base);
-        Log("Translator: runtime translation ACTIVE (%d entries)",
-            (int)g_translations.size());
+    if (patch.game_heap != nullptr) {
+        Log("Translator: game heap = 0x%08X",
+            static_cast<unsigned>(reinterpret_cast<std::uintptr_t>(patch.game_heap)));
     } else {
-        Log("Translator: hook installation FAILED");
+        Log("Translator: game heap not yet initialized (will retry lazily)");
     }
-    return 0;
+
+    if (!prep.decrypt_tramp_ready) {
+        ReleaseUninstalledTrampolines();
+        Log("DECRYPT HOOK: VirtualAlloc / VirtualProtect(RX) failed");
+        Log("Translator: hook installation FAILED");
+        ArmCrashLogger(base);
+        return false;
+    }
+    if (!patch.decrypt_bytes_matched) {
+        ReleaseUninstalledTrampolines();
+        const BYTE* expected = engine_layout::kDecryptHxbProlog;
+        Log("DECRYPT HOOK: bytes mismatch at RVA 0x%X",
+            static_cast<unsigned>(engine_layout::kDecryptHxbRva));
+        Log("  Expected: %02X %02X %02X %02X %02X %02X %02X",
+            expected[0], expected[1], expected[2], expected[3],
+            expected[4], expected[5], expected[6]);
+        Log("  Found:    %02X %02X %02X %02X %02X %02X %02X",
+            patch.decrypt_found[0], patch.decrypt_found[1], patch.decrypt_found[2],
+            patch.decrypt_found[3], patch.decrypt_found[4], patch.decrypt_found[5],
+            patch.decrypt_found[6]);
+        Log("Translator: hook installation FAILED");
+        ArmCrashLogger(base);
+        return false;
+    }
+    if (!patch.decrypt_installed) {
+        ReleaseUninstalledTrampolines();
+        Log("DECRYPT HOOK: VirtualProtect failed");
+        Log("Translator: hook installation FAILED");
+        ArmCrashLogger(base);
+        return false;
+    }
+    Log("DECRYPT HOOK: installed at RVA 0x%X (trampoline=0x%p, post=0x%p)",
+        static_cast<unsigned>(engine_layout::kDecryptHxbRva),
+        g_trampoline,
+        g_decryptPostProcess);
+
+    if (!prep.jump_tramp_ready) {
+        Log("JUMP HOOKS: VirtualAlloc / VirtualProtect(RX) failed");
+    } else if (!patch.jump_dispatch_matched) {
+        Log("JUMP HOOKS: dispatch table changed before patch commit");
+    } else if (!patch.jump_installed) {
+        Log("JUMP HOOKS: VirtualProtect(table) failed");
+    } else {
+        Log("JUMP HOOKS: installed for opcodes 0x02/0x26/0x27/0x28/0x29 "
+            "(tramp=0x%p, post=0x%p)",
+            g_jumpTramp,
+            g_jumpPostHandler);
+    }
+
+    if (!prep.reporter_tramp_ready) {
+        Log("REPORTER HOOK: VirtualAlloc / VirtualProtect(RX) failed");
+    } else if (!patch.reporter_bytes_matched) {
+        Log("REPORTER HOOK: bytes mismatch at RVA 0x%X "
+            "(found %02X %02X %02X %02X %02X %02X %02X %02X)",
+            static_cast<unsigned>(engine_layout::kWideSprintfRva),
+            patch.reporter_found[0], patch.reporter_found[1],
+            patch.reporter_found[2], patch.reporter_found[3],
+            patch.reporter_found[4], patch.reporter_found[5],
+            patch.reporter_found[6], patch.reporter_found[7]);
+    } else if (!patch.reporter_installed) {
+        Log("REPORTER HOOK: VirtualProtect failed");
+    } else {
+        Log("REPORTER HOOK: installed at RVA 0x%X (tramp=0x%p)",
+            static_cast<unsigned>(engine_layout::kWideSprintfRva),
+            g_reporterTramp);
+    }
+
+    ReleaseUninstalledTrampolines();
+    Log("Translator: runtime translation ACTIVE (%d entries)",
+        static_cast<int>(g_translations.size()));
+    ArmCrashLogger(base);
+    return true;
+}
+
+bool TranslatorInstallHooks(BYTE* base)
+{
+    TranslatorPrepReport prep{};
+    TranslatorPrepareHooks(base, prep);
+    TranslatorPatchReport patch{};
+    if (prep.decrypt_tramp_ready) {
+        patch = TranslatorApplyHooksQuiet(base);
+    }
+    return TranslatorFinalizeHooks(base, prep, patch);
 }
 
 static PVOID g_vehHandle = nullptr;
 
 void TranslatorInit()
 {
-    menu_autopatch::EnsureMenuArchivePatched();
-    g_vehHandle = AddVectoredExceptionHandler(1, TranslatorVEH);
-    g_translatorThread = CreateThread(nullptr, 0, TranslatorThread, nullptr, 0, nullptr);
+    if (g_probeTlsIndex == TLS_OUT_OF_INDEXES) {
+        g_probeTlsIndex = TlsAlloc();
+    }
+    if (g_vehHandle == nullptr) {
+        g_vehHandle = AddVectoredExceptionHandler(1, TranslatorVEH);
+    }
 }
 
-void TranslatorShutdown()
+static void UnhookDynamicUnload() noexcept
 {
-    g_shutdownRequested = true;
-    if (g_translatorThread) {
-        WaitForSingleObject(g_translatorThread, 2000);
-        CloseHandle(g_translatorThread);
-        g_translatorThread = nullptr;
+    if (g_exeBase == nullptr) {
+        return;
     }
+    DWORD oldProtect = 0;
+    if (g_decryptHookActive && g_hookSite != nullptr) {
+        constexpr size_t kLen = sizeof(engine_layout::kDecryptHxbProlog);
+        if (VirtualProtect(g_hookSite, kLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            patcher_logic::EmitBytes(g_hookSite, engine_layout::kDecryptHxbProlog, kLen);
+            VirtualProtect(g_hookSite, kLen, oldProtect, &oldProtect);
+            FlushInstructionCache(GetCurrentProcess(), g_hookSite, kLen);
+        }
+        g_decryptHookActive = false;
+    }
+    if (g_jumpHooksActive) {
+        DWORD* table = reinterpret_cast<DWORD*>(g_exeBase + engine_layout::kOpDispatchTableRva);
+        if (VirtualProtect(table, sizeof(DWORD) * 0x40, PAGE_READWRITE, &oldProtect)) {
+            for (size_t idx = 0; idx < kJumpOpCount; ++idx) {
+                const int op = engine_layout::kJumpOpcodes[idx];
+                if (table[op] == g_preparedJumpStubs[idx]) {
+                    table[op] = g_preparedOrigDispatch[idx];
+                }
+            }
+            VirtualProtect(table, sizeof(DWORD) * 0x40, oldProtect, &oldProtect);
+        }
+        g_jumpHooksActive = false;
+    }
+    if (g_reporterHookActive) {
+        constexpr size_t kLen = sizeof(engine_layout::kWideSprintfProlog);
+        BYTE* site = g_exeBase + engine_layout::kWideSprintfRva;
+        if (VirtualProtect(site, kLen, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+            patcher_logic::EmitBytes(site, engine_layout::kWideSprintfProlog, kLen);
+            VirtualProtect(site, kLen, oldProtect, &oldProtect);
+            FlushInstructionCache(GetCurrentProcess(), site, kLen);
+        }
+        g_reporterHookActive = false;
+    }
+}
 
+void TranslatorShutdown(bool process_terminating)
+{
     Log("Translator stats: %d decrypt calls, %d scripts patched, %d strings replaced",
         g_decryptCalls, g_scriptsPatched, g_stringsReplaced);
+    const long quiet = g_quietExceptions.load(std::memory_order_relaxed);
+    if (quiet > 0)
+        Log("Translator: ignored %ld first-chance exception(s) from protector code", quiet);
 
-    if (g_trampoline) {
-        VirtualFree(g_trampoline, 0, MEM_RELEASE);
-        g_trampoline = nullptr;
+    g_vehArmed.store(false, std::memory_order_release);
+
+    if (process_terminating) {
+        // ExitProcess / LdrShutdownProcess: .text hooks still point into live
+        // trampolines and loader structures may be orphaned; leave trampolines,
+        // VEH list, and TLS slot intact for kernel process teardown.
+        return;
     }
 
-    if (g_reporterTramp) {
-        VirtualFree(g_reporterTramp, 0, MEM_RELEASE);
-        g_reporterTramp = nullptr;
-    }
-
-    if (g_vehHandle) {
+    if (g_vehHandle != nullptr) {
         RemoveVectoredExceptionHandler(g_vehHandle);
         g_vehHandle = nullptr;
     }
+
+    UnhookDynamicUnload();
+
+    if (g_trampoline != nullptr) {
+        VirtualFree(g_trampoline, 0, MEM_RELEASE);
+        g_trampoline = nullptr;
+        g_decryptPostProcess = nullptr;
+        g_preparedDecryptBase = nullptr;
+    }
+    if (g_jumpTramp != nullptr) {
+        VirtualFree(g_jumpTramp, 0, MEM_RELEASE);
+        g_jumpTramp = nullptr;
+        g_jumpPostHandler = nullptr;
+        g_preparedJumpBase = nullptr;
+    }
+    if (g_reporterTramp != nullptr) {
+        VirtualFree(g_reporterTramp, 0, MEM_RELEASE);
+        g_reporterTramp = nullptr;
+        g_preparedReporterBase = nullptr;
+    }
+
+    if (g_probeTlsIndex != TLS_OUT_OF_INDEXES) {
+        TlsFree(g_probeTlsIndex);
+        g_probeTlsIndex = TLS_OUT_OF_INDEXES;
+    }
+
+    g_exeBase = nullptr;
+    g_hookSite = nullptr;
+    g_gameHeap = nullptr;
+    g_exeImageEnd = 0;
+    g_translations.clear();
+    g_translationsLoaded = false;
 }

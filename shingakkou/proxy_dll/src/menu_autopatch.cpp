@@ -162,43 +162,43 @@ private:
     HANDLE handle_ = INVALID_HANDLE_VALUE;
 };
 
-}  // namespace
+constexpr std::size_t kMaxModulePathChars = 32768u;
 
-static std::uint32_t rd_le_u32(const std::uint8_t* p) noexcept {
+std::uint32_t rd_le_u32(const std::uint8_t* p) noexcept {
     return static_cast<std::uint32_t>(p[0]) |
            (static_cast<std::uint32_t>(p[kByteOffset1]) << kShiftByte1) |
            (static_cast<std::uint32_t>(p[kByteOffset2]) << kShiftByte2) |
            (static_cast<std::uint32_t>(p[kByteOffset3]) << kShiftByte3);
 }
 
-static std::uint32_t rd_le_u32(const Bytes& b, std::size_t off) noexcept {
+std::uint32_t rd_le_u32(const Bytes& b, std::size_t off) noexcept {
     return rd_le_u32(b.data() + off);
 }
 
-static std::uint64_t rd_le_u64(const std::uint8_t* p) noexcept {
+std::uint64_t rd_le_u64(const std::uint8_t* p) noexcept {
     return static_cast<std::uint64_t>(rd_le_u32(p)) |
            (static_cast<std::uint64_t>(rd_le_u32(p + kWordBytes)) << kShiftHighDword);
 }
 
-static void wr_le_u32(std::uint8_t* p, std::uint32_t v) noexcept {
+void wr_le_u32(std::uint8_t* p, std::uint32_t v) noexcept {
     p[0] = static_cast<std::uint8_t>(v & kLowByteMask);
     p[kByteOffset1] = static_cast<std::uint8_t>((v >> kShiftByte1) & kLowByteMask);
     p[kByteOffset2] = static_cast<std::uint8_t>((v >> kShiftByte2) & kLowByteMask);
     p[kByteOffset3] = static_cast<std::uint8_t>((v >> kShiftByte3) & kLowByteMask);
 }
 
-static void wr_le_u64(std::uint8_t* p, std::uint64_t v) noexcept {
+void wr_le_u64(std::uint8_t* p, std::uint64_t v) noexcept {
     wr_le_u32(p, static_cast<std::uint32_t>(v & kLowDwordMask));
     wr_le_u32(p + kWordBytes, static_cast<std::uint32_t>((v >> kShiftHighDword) & kLowDwordMask));
 }
 
-static void append_le_u32(Bytes& out, std::uint32_t v) {
+void append_le_u32(Bytes& out, std::uint32_t v) {
     for (std::size_t i = 0; i < kWordBytes; ++i) {
         out.push_back(static_cast<std::uint8_t>(v >> (i * kBitsPerByte)));
     }
 }
 
-static std::uint64_t compute_fnv64(const std::uint8_t* data, std::size_t len) noexcept {
+std::uint64_t compute_fnv64(const std::uint8_t* data, std::size_t len) noexcept {
     std::uint64_t fnv = kFnv64OffsetBasis;
     for (std::size_t i = 0; i < len; ++i) {
         fnv ^= static_cast<std::uint64_t>(data[i]);
@@ -207,7 +207,7 @@ static std::uint64_t compute_fnv64(const std::uint8_t* data, std::size_t len) no
     return fnv;
 }
 
-static std::uint32_t menu_murmur_hash2(const std::uint8_t* data, std::size_t len) {
+std::uint32_t menu_murmur_hash2(const std::uint8_t* data, std::size_t len) {
     std::uint32_t h = static_cast<std::uint32_t>(len);
     std::size_t i = 0;
     while (len - i >= kWordBytes) {
@@ -236,7 +236,7 @@ static std::uint32_t menu_murmur_hash2(const std::uint8_t* data, std::size_t len
     return h;
 }
 
-static std::uint8_t compute_xor_mask_byte(const std::uint8_t* orig_stored,
+std::uint8_t compute_xor_mask_byte(const std::uint8_t* orig_stored,
                                           std::size_t orig_stored_len,
                                           std::uint32_t orig_stored_hash,
                                           std::size_t byte_index) {
@@ -251,7 +251,7 @@ static std::uint8_t compute_xor_mask_byte(const std::uint8_t* orig_stored,
         orig_stored[byte_index % orig_stored_len] ^ hash_byte ^ stream_byte);
 }
 
-static bool parse_ddp2_index(const Bytes& archive, std::vector<Ddp2EntryMeta>& out_entries) {
+bool parse_ddp2_index(const Bytes& archive, std::vector<Ddp2EntryMeta>& out_entries) {
     out_entries.clear();
     if (archive.size() < kDdp2HeaderSize ||
         std::memcmp(archive.data(), kDdp2Magic, kDdp2MagicSize) != 0) {
@@ -275,7 +275,26 @@ static bool parse_ddp2_index(const Bytes& archive, std::vector<Ddp2EntryMeta>& o
     return true;
 }
 
-static void rebuild_ddp2_in_memory(const Bytes& orig_archive,
+// True iff every entry's stored slice lies wholly inside the archive's data
+// area: data_start <= offset and offset + stored <= archive.size(), where
+// stored = packed (or unpacked when packed == 0). Replaces the reference
+// total-size check as the guard against truncated / partially written
+// archives (the DDP2 header's own file-size field is 0 in the shipped
+// archives, so it cannot be used). Holds on both editions' originals.
+bool ddp2_slices_complete(const Bytes& archive,
+                                 const std::vector<Ddp2EntryMeta>& entries) noexcept {
+    const std::size_t data_start = kDdp2HeaderSize + entries.size() * kDdp2IndexEntrySize;
+    for (const Ddp2EntryMeta& e : entries) {
+        const std::size_t off = e.offset;
+        const std::size_t stored = (e.packed != 0) ? e.packed : e.unpacked;
+        if (off < data_start || off > archive.size() || stored > archive.size() - off) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void rebuild_ddp2_in_memory(const Bytes& orig_archive,
                                    const std::vector<Ddp2EntryMeta>& entries,
                                    const std::map<std::size_t, Bytes>& replacements,
                                    Bytes& out_archive) {
@@ -358,7 +377,7 @@ static void rebuild_ddp2_in_memory(const Bytes& orig_archive,
     }
 }
 
-static bool get_file_size_exact(const std::wstring& path, std::uint64_t& out_size) noexcept {
+bool get_file_size_exact(const std::wstring& path, std::uint64_t& out_size) noexcept {
     WIN32_FILE_ATTRIBUTE_DATA fad = {};
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &fad)) {
         return false;
@@ -371,7 +390,7 @@ static bool get_file_size_exact(const std::wstring& path, std::uint64_t& out_siz
     return true;
 }
 
-static bool read_file_prefix(const std::wstring& path, std::uint8_t* dst, DWORD bytes_to_read) noexcept {
+bool read_file_prefix(const std::wstring& path, std::uint8_t* dst, DWORD bytes_to_read) noexcept {
     ScopedFileHandle file(CreateFileW(path.c_str(), GENERIC_READ,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -382,7 +401,7 @@ static bool read_file_prefix(const std::wstring& path, std::uint8_t* dst, DWORD 
     return ReadFile(file.get(), dst, bytes_to_read, &got, nullptr) && got == bytes_to_read;
 }
 
-static bool read_entire_file(const std::wstring& path, Bytes& out) {
+bool read_entire_file(const std::wstring& path, Bytes& out) {
     out.clear();
     ScopedFileHandle file(CreateFileW(path.c_str(), GENERIC_READ,
                                       FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -411,10 +430,30 @@ static bool read_entire_file(const std::wstring& path, Bytes& out) {
     return true;
 }
 
-static bool write_and_flush_file(const std::wstring& path,
+void clear_readonly_attribute(const std::wstring& path) noexcept {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_READONLY) != 0u) {
+        SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+}
+
+void delete_file_clearing_readonly(const std::wstring& path) noexcept {
+    clear_readonly_attribute(path);
+    DeleteFileW(path.c_str());
+}
+
+bool move_file_replacing_readonly(const std::wstring& src_path,
+                                  const std::wstring& dst_path) noexcept {
+    clear_readonly_attribute(dst_path);
+    return MoveFileExW(src_path.c_str(),
+                       dst_path.c_str(),
+                       MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != FALSE;
+}
+
+bool write_and_flush_file(const std::wstring& path,
                                  const std::uint8_t* data,
                                  std::size_t size) noexcept {
-    DeleteFileW(path.c_str());
+    delete_file_clearing_readonly(path);
     ScopedFileHandle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
     if (!out.valid()) {
@@ -428,7 +467,7 @@ static bool write_and_flush_file(const std::wstring& path,
         if (!WriteFile(out.get(), data + written_total, chunk, &put, nullptr) || put != chunk) {
             const DWORD gle = GetLastError();
             out.reset();
-            DeleteFileW(path.c_str());
+            delete_file_clearing_readonly(path);
             SetLastError(gle);
             return false;
         }
@@ -437,31 +476,30 @@ static bool write_and_flush_file(const std::wstring& path,
     if (!FlushFileBuffers(out.get())) {
         const DWORD gle = GetLastError();
         out.reset();
-        DeleteFileW(path.c_str());
+        delete_file_clearing_readonly(path);
         SetLastError(gle);
         return false;
     }
     return true;
 }
 
-static bool write_and_commit_atomically(const std::wstring& target_path,
+bool write_and_commit_atomically(const std::wstring& target_path,
                                         const std::uint8_t* data,
                                         std::size_t size) noexcept {
     const std::wstring tmp_path = target_path + L".tmp";
     if (!write_and_flush_file(tmp_path, data, size)) {
         return false;
     }
-    if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    if (!move_file_replacing_readonly(tmp_path, target_path)) {
         const DWORD gle = GetLastError();
-        DeleteFileW(tmp_path.c_str());
+        delete_file_clearing_readonly(tmp_path);
         SetLastError(gle);
         return false;
     }
     return true;
 }
 
-static bool hash_file_contents(const std::wstring& path,
+bool hash_file_contents(const std::wstring& path,
                                std::uint64_t expected_size,
                                std::uint32_t& out_murmur32,
                                std::uint64_t& out_fnv64) noexcept {
@@ -559,7 +597,7 @@ static bool hash_file_contents(const std::wstring& path,
     return true;
 }
 
-static bool is_sentinel_matching(const std::wstring& sentinel_path,
+bool is_sentinel_matching(const std::wstring& sentinel_path,
                                  std::uint32_t expected_murmur32,
                                  std::uint64_t expected_fnv64,
                                  std::uint64_t expected_patch_size,
@@ -584,7 +622,7 @@ static bool is_sentinel_matching(const std::wstring& sentinel_path,
            rd_le_u64(buf.data() + kSentinelBootupSizeOffset) == expected_bootup_size;
 }
 
-static bool write_sentinel_atomically(const std::wstring& sentinel_path,
+bool write_sentinel_atomically(const std::wstring& sentinel_path,
                                       std::uint32_t murmur32,
                                       std::uint64_t fnv64,
                                       std::uint64_t patch_size,
@@ -601,7 +639,7 @@ static bool write_sentinel_atomically(const std::wstring& sentinel_path,
     return write_and_commit_atomically(sentinel_path, buf.data(), buf.size());
 }
 
-static std::wstring resolve_sin_sysd_path(const std::wstring& game_dir) {
+std::wstring resolve_sin_sysd_path(const std::wstring& game_dir) {
     const std::wstring data_subdir_path = game_dir + L"\\Data\\sin_sysd.dat";
     std::uint64_t sz = 0;
     if (get_file_size_exact(data_subdir_path, sz) ||
@@ -616,7 +654,7 @@ static std::wstring resolve_sin_sysd_path(const std::wstring& game_dir) {
     return data_subdir_path;
 }
 
-static std::wstring parent_dir_of_module(HMODULE mod) {
+std::wstring parent_dir_of_module(HMODULE mod) {
     std::wstring buf(MAX_PATH, L'\0');
     for (;;) {
         const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
@@ -628,17 +666,28 @@ static std::wstring parent_dir_of_module(HMODULE mod) {
             const std::size_t slash = buf.find_last_of(L"\\/");
             return (slash == std::wstring::npos) ? std::wstring{} : buf.substr(0, slash);
         }
-        buf.resize(buf.size() * kBufferGrowthFactor);
+        if (buf.size() >= kMaxModulePathChars) {
+            return {};
+        }
+        buf.resize(std::min<std::size_t>(buf.size() * kBufferGrowthFactor, kMaxModulePathChars));
     }
 }
+
+}  // namespace
 
 bool ApplyXorMenuPatchInMemory(
     const std::vector<std::uint8_t>& orig_sin_sysd,
     const std::vector<std::uint8_t>& orig_bootup,
     const std::vector<std::uint8_t>& patch_blob,
     std::vector<std::uint8_t>& out_patched_sin_sysd,
-    std::vector<std::uint8_t>& out_patched_bootup) {
+    std::vector<std::uint8_t>& out_patched_bootup,
+    ArchiveSet set,
+    std::size_t* out_skipped_records) {
     out_patched_sin_sysd.clear();
+    std::size_t skipped_records = 0;
+    if (out_skipped_records != nullptr) {
+        *out_skipped_records = 0;
+    }
     out_patched_bootup.clear();
 
     if (patch_blob.size() < kPatchHeaderSize ||
@@ -651,31 +700,35 @@ bool ApplyXorMenuPatchInMemory(
     }
 
     const std::uint32_t sin_sysd_total = rd_le_u32(patch_blob, kPatchSinSysdTotalOffset);
-    const std::uint32_t sin_sysd_orig_size = rd_le_u32(patch_blob, kPatchSinSysdOrigSizeOffset);
     const std::uint32_t sin_sysd_patch_count = rd_le_u32(patch_blob, kPatchSinSysdCountOffset);
     const std::uint32_t bootup_total = rd_le_u32(patch_blob, kPatchBootupTotalOffset);
     const std::uint32_t bootup_orig_size = rd_le_u32(patch_blob, kPatchBootupOrigSizeOffset);
     const std::uint32_t bootup_patch_count = rd_le_u32(patch_blob, kPatchBootupCountOffset);
 
-    if (sin_sysd_total == 0 || orig_sin_sysd.size() != sin_sysd_orig_size) {
+    // The header's reference archive sizes are not enforced (see header):
+    // entry count + per-record original-slice hashes are the integrity check.
+    if (sin_sysd_total == 0) {
         return false;
     }
 
     std::vector<Ddp2EntryMeta> sin_sysd_entries;
     if (!parse_ddp2_index(orig_sin_sysd, sin_sysd_entries) ||
-        sin_sysd_entries.size() != sin_sysd_total) {
+        sin_sysd_entries.size() != sin_sysd_total ||
+        !ddp2_slices_complete(orig_sin_sysd, sin_sysd_entries)) {
         return false;
     }
 
     const bool expects_bootup =
         (bootup_total > 0) || (bootup_orig_size > 0) || (bootup_patch_count > 0);
+    const bool apply_bootup = expects_bootup && set == ArchiveSet::kSinSysdAndBootup;
     std::vector<Ddp2EntryMeta> bootup_entries;
-    if (expects_bootup) {
-        if (bootup_total == 0 || orig_bootup.size() != bootup_orig_size) {
+    if (apply_bootup) {
+        if (bootup_total == 0) {
             return false;
         }
         if (!parse_ddp2_index(orig_bootup, bootup_entries) ||
-            bootup_entries.size() != bootup_total) {
+            bootup_entries.size() != bootup_total ||
+            !ddp2_slices_complete(orig_bootup, bootup_entries)) {
             return false;
         }
     }
@@ -715,6 +768,10 @@ bool ApplyXorMenuPatchInMemory(
         if (archive_id != expected_archive_id) {
             return false;
         }
+        if (!is_sin_sysd_slot && !apply_bootup) {
+            off += new_unpacked_size;   // skipped archive: framing only
+            continue;
+        }
 
         const Bytes& target_orig_archive = is_sin_sysd_slot ? orig_sin_sysd : orig_bootup;
         const std::vector<Ddp2EntryMeta>& target_entries =
@@ -739,6 +796,12 @@ bool ApplyXorMenuPatchInMemory(
         const std::uint8_t* orig_ptr = target_orig_archive.data() + oe.offset;
         const std::uint32_t actual_orig_hash = menu_murmur_hash2(orig_ptr, stored_len);
         if (actual_orig_hash != orig_stored_hash) {
+            if (set == ArchiveSet::kSinSysdOnly) {
+                // Different edition revision of this entry: keep it as shipped.
+                ++skipped_records;
+                off += new_unpacked_size;
+                continue;
+            }
             return false;
         }
 
@@ -766,10 +829,16 @@ bool ApplyXorMenuPatchInMemory(
     if (off != patch_blob.size()) {
         return false;
     }
+    if (sin_sysd_patch_count > 0 && sin_sysd_replacements.empty()) {
+        return false;   // nothing applicable to this archive
+    }
+    if (out_skipped_records != nullptr) {
+        *out_skipped_records = skipped_records;
+    }
 
     rebuild_ddp2_in_memory(
         orig_sin_sysd, sin_sysd_entries, sin_sysd_replacements, out_patched_sin_sysd);
-    if (expects_bootup) {
+    if (apply_bootup) {
         rebuild_ddp2_in_memory(
             orig_bootup, bootup_entries, bootup_replacements, out_patched_bootup);
     }
@@ -792,7 +861,7 @@ MenuAutoPatcher::~MenuAutoPatcher() = default;
 MenuAutoPatcher::MenuAutoPatcher(MenuAutoPatcher&&) noexcept = default;
 MenuAutoPatcher& MenuAutoPatcher::operator=(MenuAutoPatcher&&) noexcept = default;
 
-PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
+PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir, ArchiveSet set) const {
     if (game_dir.empty() || !impl_) {
         return {PatchStatus::kFailed, 0u, 0u};
     }
@@ -839,17 +908,18 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
         return {PatchStatus::kFailed, 0u, 0u};
     }
 
-    const std::uint32_t expected_sin_sysd_orig_size =
-        rd_le_u32(header + kPatchSinSysdOrigSizeOffset);
     const std::uint32_t expected_bootup_total =
         rd_le_u32(header + kPatchBootupTotalOffset);
     const std::uint32_t expected_bootup_orig_size =
         rd_le_u32(header + kPatchBootupOrigSizeOffset);
     const std::uint32_t expected_bootup_patch_count =
         rd_le_u32(header + kPatchBootupCountOffset);
+    // Bootup is handled only when the blob carries Bootup records AND the
+    // caller asked for it (ArchiveSet::kSinSysdOnly never touches Bootup).
     const bool expects_bootup =
-        (expected_bootup_total > 0u) || (expected_bootup_orig_size > 0u) ||
-        (expected_bootup_patch_count > 0u);
+        set == ArchiveSet::kSinSysdAndBootup &&
+        ((expected_bootup_total > 0u) || (expected_bootup_orig_size > 0u) ||
+         (expected_bootup_patch_count > 0u));
 
     std::uint64_t bootup_size = 0u;
     const bool has_bootup =
@@ -861,30 +931,29 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
         return {PatchStatus::kSkippedMissingInput, 0u, 0u};
     }
 
-    std::uint32_t patch_murmur32 = 0u;
-    std::uint64_t patch_fnv64 = 0u;
-    if (!hash_file_contents(patch_path, patch_size, patch_murmur32, patch_fnv64)) {
-        Log("MenuAutoPatch: failed to hash menu_patch.bin");
-        return {PatchStatus::kFailed, 0u, 0u};
-    }
-
-    // Launch 2+ fast-path: verified pristine .bak backups, present live archives,
-    // and matching menu_patch.applied sentinel covering patch digest + sizes.
-    const bool sin_sysd_ready =
-        has_sin_sysd_bak && sin_sysd_bak_size == expected_sin_sysd_orig_size && has_sin_sysd;
-    const bool bootup_ready =
-        !expects_bootup ||
-        (has_bootup_bak && bootup_bak_size == expected_bootup_orig_size && has_bootup);
-    if (sin_sysd_ready && bootup_ready &&
-        is_sentinel_matching(sentinel_path,
-                             patch_murmur32,
-                             patch_fnv64,
-                             patch_size,
-                             sin_sysd_size,
-                             expects_bootup ? bootup_size : 0u)) {
-        return {PatchStatus::kAlreadyUpToDate,
-                sin_sysd_size,
-                expects_bootup ? bootup_size : 0u};
+    // Launch 2+ fast-path: .bak backups and live archives present, and the
+    // menu_patch.applied sentinel matches the patch digest + live sizes.
+    // Only stream-hash menu_patch.bin when .bak + live archives already exist
+    // so Launch 1 reads and hashes the 10.4 MB blob once instead of twice.
+    const bool sin_sysd_ready = has_sin_sysd_bak && has_sin_sysd;
+    const bool bootup_ready = !expects_bootup || (has_bootup_bak && has_bootup);
+    if (sin_sysd_ready && bootup_ready) {
+        std::uint32_t patch_murmur32 = 0u;
+        std::uint64_t patch_fnv64 = 0u;
+        if (!hash_file_contents(patch_path, patch_size, patch_murmur32, patch_fnv64)) {
+            Log("MenuAutoPatch: failed to hash menu_patch.bin");
+            return {PatchStatus::kFailed, 0u, 0u};
+        }
+        if (is_sentinel_matching(sentinel_path,
+                                 patch_murmur32,
+                                 patch_fnv64,
+                                 patch_size,
+                                 sin_sysd_size,
+                                 expects_bootup ? bootup_size : 0u)) {
+            return {PatchStatus::kAlreadyUpToDate,
+                    sin_sysd_size,
+                    expects_bootup ? bootup_size : 0u};
+        }
     }
 
     const bool need_sin_sysd_bak = !has_sin_sysd_bak;
@@ -892,25 +961,8 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
 
     const std::wstring& sin_sysd_src_path =
         has_sin_sysd_bak ? sin_sysd_bak_path : sin_sysd_path;
-    const std::uint64_t sin_sysd_src_size =
-        has_sin_sysd_bak ? sin_sysd_bak_size : sin_sysd_size;
-    if (sin_sysd_src_size != expected_sin_sysd_orig_size) {
-        Log("MenuAutoPatch: sin_sysd source size mismatch (%llu != %u)",
-            static_cast<unsigned long long>(sin_sysd_src_size),
-            static_cast<unsigned>(expected_sin_sysd_orig_size));
-        return {PatchStatus::kFailed, 0u, 0u};
-    }
-
     const std::wstring& bootup_src_path =
         has_bootup_bak ? bootup_bak_path : bootup_path;
-    const std::uint64_t bootup_src_size =
-        has_bootup_bak ? bootup_bak_size : bootup_size;
-    if (expects_bootup && bootup_src_size != expected_bootup_orig_size) {
-        Log("MenuAutoPatch: Bootup source size mismatch (%llu != %u)",
-            static_cast<unsigned long long>(bootup_src_size),
-            static_cast<unsigned>(expected_bootup_orig_size));
-        return {PatchStatus::kFailed, 0u, 0u};
-    }
 
     Bytes orig_sin_sysd;
     Bytes orig_bootup;
@@ -924,15 +976,43 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
         Log("MenuAutoPatch: failed to read Bootup source");
         return {PatchStatus::kFailed, 0u, 0u};
     }
+    const std::uint32_t expected_sin_sysd_orig_size =
+        rd_le_u32(header + kPatchSinSysdOrigSizeOffset);
+    if (orig_sin_sysd.size() != expected_sin_sysd_orig_size ||
+        (expects_bootup && orig_bootup.size() != expected_bootup_orig_size)) {
+        if (expects_bootup) {
+            Log("MenuAutoPatch: archive edition differs from the reference "
+                "(sin_sysd %u vs %u bytes, Bootup %u vs %u bytes) -- relying on "
+                "per-entry hash validation",
+                static_cast<unsigned>(orig_sin_sysd.size()),
+                static_cast<unsigned>(expected_sin_sysd_orig_size),
+                static_cast<unsigned>(orig_bootup.size()),
+                static_cast<unsigned>(expected_bootup_orig_size));
+        } else {
+            Log("MenuAutoPatch: archive edition differs from the reference "
+                "(sin_sysd %u vs %u bytes; Bootup skipped%s) -- relying on "
+                "per-entry hash validation",
+                static_cast<unsigned>(orig_sin_sysd.size()),
+                static_cast<unsigned>(expected_sin_sysd_orig_size),
+                set == ArchiveSet::kSinSysdOnly ? " (sin_sysd-only edition)" : "");
+        }
+    }
 
     // Validate all record hashes and reconstruct both patched archives in memory
     // BEFORE creating any .bak or mutating any live file on disk.
     Bytes patched_sin_sysd;
     Bytes patched_bootup;
-    if (!ApplyXorMenuPatchInMemory(
-            orig_sin_sysd, orig_bootup, patch_blob, patched_sin_sysd, patched_bootup)) {
+    std::size_t skipped_records = 0;
+    if (!ApplyXorMenuPatchInMemory(orig_sin_sysd, orig_bootup, patch_blob,
+                                   patched_sin_sysd, patched_bootup, set,
+                                   &skipped_records)) {
         Log("MenuAutoPatch: ApplyXorMenuPatchInMemory failed");
         return {PatchStatus::kFailed, 0u, 0u};
+    }
+    if (skipped_records > 0) {
+        Log("MenuAutoPatch: kept %u entr%s as shipped (this edition's original "
+            "differs from the one the patch was made for)",
+            static_cast<unsigned>(skipped_records), skipped_records == 1 ? "y" : "ies");
     }
 
     // Compute sentinel digest directly from the applied in-memory patch_blob
@@ -958,14 +1038,14 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
 
     auto cleanup_staged = [&]() noexcept {
         if (need_sin_sysd_bak) {
-            DeleteFileW(sin_sysd_bak_tmp.c_str());
+            delete_file_clearing_readonly(sin_sysd_bak_tmp);
         }
         if (need_bootup_bak) {
-            DeleteFileW(bootup_bak_tmp.c_str());
+            delete_file_clearing_readonly(bootup_bak_tmp);
         }
-        DeleteFileW(sin_sysd_tmp_path.c_str());
+        delete_file_clearing_readonly(sin_sysd_tmp_path);
         if (expects_bootup) {
-            DeleteFileW(bootup_tmp_path.c_str());
+            delete_file_clearing_readonly(bootup_tmp_path);
         }
     };
 
@@ -1004,37 +1084,33 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
     // Phase 2 (atomic commit): commit immutable .bak backups FIRST, invalidate
     // any stale .applied sentinel, then replace live archives.
     if (need_sin_sysd_bak &&
-        !MoveFileExW(sin_sysd_bak_tmp.c_str(), sin_sysd_bak_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        !move_file_replacing_readonly(sin_sysd_bak_tmp, sin_sysd_bak_path)) {
         const DWORD gle = GetLastError();
         cleanup_staged();
         Log("MenuAutoPatch: atomic commit of sin_sysd.dat.bak failed (gle=%lu)", gle);
         return {PatchStatus::kFailed, 0u, 0u};
     }
     if (need_bootup_bak &&
-        !MoveFileExW(bootup_bak_tmp.c_str(), bootup_bak_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        !move_file_replacing_readonly(bootup_bak_tmp, bootup_bak_path)) {
         const DWORD gle = GetLastError();
         cleanup_staged();
         Log("MenuAutoPatch: atomic commit of Bootup.dat.bak failed (gle=%lu)", gle);
         return {PatchStatus::kFailed, 0u, 0u};
     }
-    DeleteFileW(sentinel_path.c_str());
-    if (!MoveFileExW(sin_sysd_tmp_path.c_str(), sin_sysd_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+    delete_file_clearing_readonly(sentinel_path);
+    if (!move_file_replacing_readonly(sin_sysd_tmp_path, sin_sysd_path)) {
         const DWORD gle = GetLastError();
-        DeleteFileW(sin_sysd_tmp_path.c_str());
+        delete_file_clearing_readonly(sin_sysd_tmp_path);
         if (expects_bootup) {
-            DeleteFileW(bootup_tmp_path.c_str());
+            delete_file_clearing_readonly(bootup_tmp_path);
         }
         Log("MenuAutoPatch: atomic replace of sin_sysd.dat failed (gle=%lu)", gle);
         return {PatchStatus::kFailed, 0u, 0u};
     }
     if (expects_bootup &&
-        !MoveFileExW(bootup_tmp_path.c_str(), bootup_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        !move_file_replacing_readonly(bootup_tmp_path, bootup_path)) {
         const DWORD gle = GetLastError();
-        DeleteFileW(bootup_tmp_path.c_str());
+        delete_file_clearing_readonly(bootup_tmp_path);
         Log("MenuAutoPatch: atomic replace of Bootup.dat failed (gle=%lu)", gle);
         return {PatchStatus::kFailed, 0u, 0u};
     }
@@ -1051,24 +1127,30 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
         Log("MenuAutoPatch: warning — failed to write menu_patch.applied sentinel (gle=%lu)", gle);
     }
 
-    Log("MenuAutoPatch: patched sin_sysd.dat (%u -> %u bytes) and Bootup.dat (%u -> %u bytes)",
-        static_cast<unsigned>(orig_sin_sysd.size()),
-        static_cast<unsigned>(patched_sin_sysd.size()),
-        static_cast<unsigned>(orig_bootup.size()),
-        static_cast<unsigned>(patched_bootup.size()));
+    if (expects_bootup) {
+        Log("MenuAutoPatch: patched sin_sysd.dat (%u -> %u bytes) and Bootup.dat (%u -> %u bytes)",
+            static_cast<unsigned>(orig_sin_sysd.size()),
+            static_cast<unsigned>(patched_sin_sysd.size()),
+            static_cast<unsigned>(orig_bootup.size()),
+            static_cast<unsigned>(patched_bootup.size()));
+    } else {
+        Log("MenuAutoPatch: patched sin_sysd.dat (%u -> %u bytes); Bootup.dat skipped",
+            static_cast<unsigned>(orig_sin_sysd.size()),
+            static_cast<unsigned>(patched_sin_sysd.size()));
+    }
     return {PatchStatus::kApplied,
             static_cast<std::uint64_t>(patched_sin_sysd.size()),
             final_bootup_size};
 }
 
-bool EnsureMenuArchivePatchedInDir(const std::wstring& game_dir) {
+bool EnsureMenuArchivePatchedInDir(const std::wstring& game_dir, ArchiveSet set) {
     const MenuAutoPatcher patcher;
-    const PatchResult res = patcher.Apply(game_dir);
+    const PatchResult res = patcher.Apply(game_dir, set);
     return res.status == PatchStatus::kApplied ||
            res.status == PatchStatus::kAlreadyUpToDate;
 }
 
-void EnsureMenuArchivePatched() {
+void EnsureMenuArchivePatched(ArchiveSet set) {
     std::vector<std::wstring> candidate_dirs;
     const std::wstring exe_dir = parent_dir_of_module(nullptr);
     if (!exe_dir.empty()) {
@@ -1111,7 +1193,7 @@ void EnsureMenuArchivePatched() {
         const std::wstring sin_sysd_path = resolve_sin_sysd_path(dir);
         if (get_file_size_exact(sin_sysd_path, sin_sysd_sz) ||
             get_file_size_exact(sin_sysd_path + L".bak", sin_sysd_sz)) {
-            EnsureMenuArchivePatchedInDir(dir);
+            EnsureMenuArchivePatchedInDir(dir, set);
             return;
         }
     }

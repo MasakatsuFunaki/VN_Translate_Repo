@@ -29,13 +29,14 @@ std::string ResolveDefaultPatchFile(const std::string& project_dir,
                                     const std::string& game_dir,
                                     const std::string& exe_dir) {
     std::vector<fs::path> candidates;
-    if (!project_dir.empty()) {
-        const fs::path project = fs::u8path(project_dir);
-        candidates.push_back(project / "game" / "menu_patch.bin");
-        candidates.push_back(project / "menu_patch.bin");
-    }
     if (!game_dir.empty()) {
         candidates.push_back(fs::u8path(game_dir) / "menu_patch.bin");
+    }
+    if (!project_dir.empty()) {
+        const fs::path project = fs::u8path(project_dir);
+        candidates.push_back(project / "menu_patch.bin");
+        candidates.push_back(project / "build" / "install" / "game" / "menu_patch.bin");
+        candidates.push_back(project / "game" / "menu_patch.bin");
     }
     if (!exe_dir.empty()) {
         const fs::path exe = fs::u8path(exe_dir);
@@ -51,6 +52,29 @@ std::string ResolveDefaultPatchFile(const std::string& project_dir,
     return {};
 }
 
+std::string FormatPatchSummary(const shin::menu::MenuPatchStats& stats) {
+    std::string summary =
+        "Patched sin_sysd.dat (" + std::to_string(stats.sin_sysd_patched_tga_count) +
+        " TGAs, " + std::to_string(stats.sin_sysd_patched_csv_count) + " CSVs, " +
+        std::to_string(stats.sin_sysd_patched_raw_count) + " raw";
+    if (stats.sin_sysd_skipped_count > 0) {
+        summary += ", " + std::to_string(stats.sin_sysd_skipped_count) + " skipped as shipped";
+    }
+    summary += " of " + std::to_string(stats.sin_sysd_total_entries) + " entries)";
+
+    if (stats.bootup_skipped) {
+        summary += "; Bootup.dat skipped (sin_sysd-only edition)";
+    }
+    if (!stats.bootup_skipped) {
+        summary += " and Bootup.dat (" + std::to_string(stats.bootup_patched_count) +
+                   " of " + std::to_string(stats.bootup_total_entries) + " entries)";
+    }
+    if (stats.verified) {
+        summary += " [VERIFIED]";
+    }
+    return summary;
+}
+
 }  // namespace
 
 int main() {
@@ -59,17 +83,23 @@ int main() {
 
     try {
         shin::menu::MenuPatchOptions patch_options;
+        bool sin_sysd_only = false;
 
         po::options_description desc(
             "04_patch_menus -- validate and repack sin_sysd.dat and Bootup.dat menu assets");
         desc.add(shin::apps::game_only_options(patch_options.game_dir));
         desc.add_options()
+            ("sin-sysd-only", po::bool_switch(&sin_sysd_only),
+             "patch Data/sin_sysd.dat only and skip Bootup.dat (DLsite edition)")
             ("verify", po::bool_switch(&patch_options.verify),
              "verify decompressed payload and TGA integrity of repacked archives");
 
         po::variables_map vm;
         if (const auto exit_code = shin::apps::parse_process_command_line(desc, vm)) {
             return *exit_code;
+        }
+        if (sin_sysd_only) {
+            patch_options.archive_set = shin::menu::MenuArchiveSet::kSinSysdOnly;
         }
 
         patch_options.patch_file = ResolveDefaultPatchFile(
@@ -81,14 +111,7 @@ int main() {
 
         shin::menu::MenuArchivePatcher patcher(std::move(patch_options));
         const shin::menu::MenuPatchStats stats = patcher.PatchArchives();
-        shin::log_info(
-            "Patched sin_sysd.dat (" + std::to_string(stats.sin_sysd_patched_tga_count) +
-            " TGAs, " + std::to_string(stats.sin_sysd_patched_csv_count) + " CSVs, " +
-            std::to_string(stats.sin_sysd_patched_raw_count) + " raw of " +
-            std::to_string(stats.sin_sysd_total_entries) + " entries) and Bootup.dat (" +
-            std::to_string(stats.bootup_patched_count) + " of " +
-            std::to_string(stats.bootup_total_entries) + " entries)" +
-            (stats.verified ? " [VERIFIED]" : ""));
+        shin::log_info(FormatPatchSummary(stats));
         return kExitSuccessCode;
     } catch (const std::exception& ex) {
         shin::log_info(std::string("[ERROR] ") + ex.what());

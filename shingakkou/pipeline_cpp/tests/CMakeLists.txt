@@ -1,7 +1,7 @@
 # GoogleTest suites split across three tiers:
 #   UT      — pure standalone unit tests using only in-memory or temp fixtures
 #   CT      — component tests over committed repository artifacts
-#   SYSTEM  — live-game archive tests gated on VN_GAME_DIR
+#   SYSTEM  — out-of-process CLI and live-game archive tests
 
 include(GoogleTest)
 
@@ -42,4 +42,19 @@ gtest_discover_tests(ut_paths PROPERTIES LABELS "UT")
 
 shin_ct_test(ct_shin_artifacts)
 shin_ct_test(ct_cg_repack)
+
 shin_st_test(st_shin_live_game)
+add_dependencies(st_shin_live_game
+    00_run_all
+    01_extract
+    02_build_tsv
+    03_find_narrative_cg
+    04_patch_menus
+)
+target_compile_definitions(st_shin_live_game PRIVATE
+    SHIN_RUN_ALL_EXE_PATH="$<TARGET_FILE:00_run_all>"
+    SHIN_EXTRACT_EXE_PATH="$<TARGET_FILE:01_extract>"
+    SHIN_BUILD_TSV_EXE_PATH="$<TARGET_FILE:02_build_tsv>"
+    SHIN_FIND_CG_EXE_PATH="$<TARGET_FILE:03_find_narrative_cg>"
+    SHIN_PATCH_MENUS_EXE_PATH="$<TARGET_FILE:04_patch_menus>"
+)

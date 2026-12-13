@@ -10,6 +10,14 @@
 // and failure rollback).
 #include "menu_autopatch.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <gtest/gtest.h>
 
 #include <cstddef>
@@ -566,5 +574,458 @@ TEST(MenuAutoPatcherUt, Rejects32BitSizeAndOffsetWraparoundWithoutCrash) {
         WriteU32Le(patch, 48u, 0xFFFFFFF0u);
         EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
             orig_sin, {}, patch, out_sin, out_boot));
+    }
+}
+
+// Another edition's archive (the DLsite sin_sysd.dat differs from the
+// reference in entries the patch never touches, so its total size differs
+// from the size recorded in the blob header) must still patch, because every
+// slice the patch replaces hashes identically; untouched entries carry over
+// verbatim. A slice the patch DOES replace that differs must still fail.
+TEST(MenuAutoPatcherUt, PatchesEditionVariantArchiveWhenEveryReplacedSliceMatches) {
+    const ScopedTempDir tmp("shin_ut_edition_variant");
+    const MenuAutoPatcher patcher(L"Local\\ShinUtEditionVariantMutex");
+
+    const Bytes orig_s0 = {0x00u, 0x7Fu, 0x80u, 0xFFu, 'S', '0'};
+    const Bytes ref_s1 = {'R', 'E', 'F'};
+    const Bytes edition_s1 = {'D', 'L', 'S', 'I', 'T', 'E', '_', 'S', '1'};  // +6 bytes
+    const Bytes orig_b0 = {'B', '0'};
+    const Bytes v1_s0 = {'E', 'N', '_', 'S', '0'};
+    const Bytes v1_b0 = {'E', 'N', '_', 'B', '0', '!'};
+
+    const Bytes ref_sin = MakeDdp2({orig_s0, ref_s1});
+    const Bytes edition_sin = MakeDdp2({orig_s0, edition_s1});
+    ASSERT_EQ(edition_sin.size(), ref_sin.size() + 6u);
+    const Bytes orig_boot = MakeDdp2({orig_b0});
+    const Bytes blob = MakeShinMenuBlob(ref_sin, 2u, {{0u, orig_s0, v1_s0}},
+                                        orig_boot, 1u, {{0u, orig_b0, v1_b0}});
+
+    const fs::path sin_path = tmp.path() / "Data" / "sin_sysd.dat";
+    WriteBytes(sin_path, edition_sin);
+    WriteBytes(tmp.path() / "Bootup.dat", orig_boot);
+    WriteBytes(tmp.path() / "menu_patch.bin", blob);
+
+    const PatchResult r1 = patcher.Apply(tmp.path().wstring());
+    ASSERT_EQ(r1.status, PatchStatus::kApplied);
+    EXPECT_EQ(ReadBytes(sin_path), MakeDdp2({v1_s0, edition_s1}));
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat.bak"), edition_sin);
+    EXPECT_EQ(r1.patched_sin_sysd_bytes, MakeDdp2({v1_s0, edition_s1}).size());
+    EXPECT_EQ(patcher.Apply(tmp.path().wstring()).status, PatchStatus::kAlreadyUpToDate);
+
+    // Poison: same size class, but the slice the patch replaces differs.
+    const ScopedTempDir bad("shin_ut_edition_variant_bad");
+    const Bytes bad_sin = MakeDdp2({Bytes{0x00u, 0x7Fu, 0x80u, 0xFEu, 'S', '0'}, edition_s1});
+    WriteBytes(bad.path() / "Data" / "sin_sysd.dat", bad_sin);
+    WriteBytes(bad.path() / "Bootup.dat", orig_boot);
+    WriteBytes(bad.path() / "menu_patch.bin", blob);
+    EXPECT_EQ(patcher.Apply(bad.path().wstring()).status, PatchStatus::kFailed);
+    EXPECT_EQ(ReadBytes(bad.path() / "Data" / "sin_sysd.dat"), bad_sin);
+    EXPECT_FALSE(fs::exists(bad.path() / "Data" / "sin_sysd.dat.bak"));
+}
+
+// ArchiveSet::kSinSysdOnly (DLsite edition): only Data\sin_sysd.dat is
+// patched; Bootup records are skipped even when they would not match, and
+// no Bootup file is required, read, or written.
+TEST(MenuAutoPatcherUt, SinSysdOnlyIgnoresBootupRecordsAndFiles) {
+    const ScopedTempDir tmp("shin_ut_sin_only");
+    const MenuAutoPatcher patcher(L"Local\\ShinUtSinOnlyMutex");
+    constexpr auto kSinOnly = menu_autopatch::ArchiveSet::kSinSysdOnly;
+
+    const Bytes orig_s0 = {'S', '0', 0x80u};
+    const Bytes orig_b0 = {'B', '0', 0x00u, 0xFFu};
+    const Bytes v1_s0 = {'P', 'S', '0'};
+    const Bytes v1_b0 = {'P', 'A', 'T', 'C', 'H', 'E', 'D', 'B', '0'};
+    const Bytes orig_sin = MakeDdp2({orig_s0});
+    const Bytes blob = MakeShinMenuBlob(orig_sin, 1u, {{0u, orig_s0, v1_s0}},
+                                        MakeDdp2({orig_b0}), 1u, {{0u, orig_b0, v1_b0}});
+
+    // A different-revision Bootup.dat whose records cannot match.
+    const Bytes other_boot = MakeDdp2({Bytes{'D', 'L', 'B', '0'}});
+    const fs::path boot = tmp.path() / "Bootup.dat";
+    WriteBytes(tmp.path() / "Data" / "sin_sysd.dat", orig_sin);
+    WriteBytes(boot, other_boot);
+    WriteBytes(tmp.path() / "menu_patch.bin", blob);
+
+    // The full set fails on the mismatching Bootup without touching anything.
+    EXPECT_EQ(patcher.Apply(tmp.path().wstring()).status, PatchStatus::kFailed);
+    EXPECT_FALSE(fs::exists(tmp.path() / "Data" / "sin_sysd.dat.bak"));
+
+    const PatchResult r1 = patcher.Apply(tmp.path().wstring(), kSinOnly);
+    ASSERT_EQ(r1.status, PatchStatus::kApplied);
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat"), MakeDdp2({v1_s0}));
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat.bak"), orig_sin);
+    EXPECT_EQ(r1.patched_bootup_bytes, 0u);
+    EXPECT_EQ(ReadBytes(boot), other_boot);
+    EXPECT_FALSE(fs::exists(tmp.path() / "Bootup.dat.bak"));
+
+    // Launch 2 with no Bootup.dat on disk at all (as in the DLsite folder).
+    fs::remove(boot);
+    EXPECT_EQ(patcher.Apply(tmp.path().wstring(), kSinOnly).status,
+              PatchStatus::kAlreadyUpToDate);
+
+    // In memory: Bootup input ignored, output left empty.
+    Bytes out_sin;
+    Bytes out_boot = {0x01u};
+    ASSERT_TRUE(menu_autopatch::ApplyXorMenuPatchInMemory(orig_sin, {}, blob, out_sin,
+                                                          out_boot, kSinOnly));
+    EXPECT_EQ(out_sin, MakeDdp2({v1_s0}));
+    EXPECT_TRUE(out_boot.empty());
+
+    // Framing of the skipped records is still validated: a truncated blob fails.
+    Bytes truncated = blob;
+    truncated.pop_back();
+    EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(orig_sin, {}, truncated, out_sin,
+                                                           out_boot, kSinOnly));
+}
+
+// kSinSysdOnly is best effort per entry: a replaced entry whose original
+// differs in this edition is kept as shipped and counted; the default set
+// rejects the same input outright; nothing applicable at all is a failure.
+TEST(MenuAutoPatcherUt, SinSysdOnlySkipsEntriesWhoseOriginalDiffers) {
+    constexpr auto kSinOnly = menu_autopatch::ArchiveSet::kSinSysdOnly;
+    const Bytes orig_s0 = {0x00u, 0x7Fu, 'A'};
+    const Bytes orig_s1 = {0x80u, 0xFFu, 'B'};
+    const Bytes v1_s0 = {'E', 'N', '0'};
+    const Bytes v1_s1 = {'E', 'N', '1', '!'};
+    const Bytes blob = MakeShinMenuBlob(MakeDdp2({orig_s0, orig_s1}), 2u,
+                                        {{0u, orig_s0, v1_s0}, {1u, orig_s1, v1_s1}},
+                                        {}, 0u, {});
+
+    // Entry 1 is a different revision in this edition (last byte differs).
+    const Bytes edition_s1 = {0x80u, 0xFFu, 'C'};
+    const Bytes edition_sin = MakeDdp2({orig_s0, edition_s1});
+
+    Bytes out_sin;
+    Bytes out_boot;
+    std::size_t skipped = 99u;
+    ASSERT_TRUE(menu_autopatch::ApplyXorMenuPatchInMemory(edition_sin, {}, blob, out_sin,
+                                                          out_boot, kSinOnly, &skipped));
+    EXPECT_EQ(skipped, 1u);
+    EXPECT_EQ(out_sin, MakeDdp2({v1_s0, edition_s1}));
+
+    EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(edition_sin, {}, blob, out_sin,
+                                                           out_boot));
+
+    const Bytes all_differ = MakeDdp2({Bytes{0x00u, 0x7Fu, 'Z'}, edition_s1});
+    EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(all_differ, {}, blob, out_sin,
+                                                           out_boot, kSinOnly, &skipped));
+
+    // A corrupted payload is never skipped, even in best-effort mode.
+    Bytes corrupt = blob;
+    corrupt.back() ^= 0xFFu;   // last byte of record 1's payload
+    const Bytes both_match = MakeDdp2({orig_s0, orig_s1});
+    EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(both_match, {}, corrupt, out_sin,
+                                                           out_boot, kSinOnly, &skipped));
+    EXPECT_EQ(skipped, 0u);
+
+    // Failure after a skip still reports 0 skipped (count is only valid on success).
+    skipped = 99u;
+    EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+        MakeDdp2({Bytes{0x00u, 0x7Fu, 'Z'}, orig_s1}), {}, corrupt, out_sin, out_boot,
+        kSinOnly, &skipped));
+    EXPECT_EQ(skipped, 0u);
+}
+
+// A truncated archive (last entry's slice runs past EOF) must be rejected in
+// both modes -- never clamped -- and leave no .bak, .tmp, or sentinel. The
+// patch itself only replaces entry 0, so per-record hashes alone would pass.
+TEST(MenuAutoPatcherUt, RejectsTruncatedArchiveWithoutTouchingDisk) {
+    const Bytes orig_s0 = {'S', '0', 0x00u, 0xFFu};
+    const Bytes orig_s1 = {'T', 'A', 'I', 'L', '_', 'S', '1'};
+    const Bytes v1_s0 = {'E', 'N'};
+    const Bytes full = MakeDdp2({orig_s0, orig_s1});
+    const Bytes blob = MakeShinMenuBlob(full, 2u, {{0u, orig_s0, v1_s0}}, {}, 0u, {});
+
+    // Seam: exactly complete passes; one byte short fails.
+    Bytes out_sin;
+    Bytes out_boot;
+    std::size_t skipped = 99u;
+    ASSERT_TRUE(menu_autopatch::ApplyXorMenuPatchInMemory(full, {}, blob, out_sin, out_boot,
+                                                          menu_autopatch::ArchiveSet::kSinSysdOnly,
+                                                          &skipped));
+    EXPECT_EQ(skipped, 0u);
+    Bytes truncated = full;
+    truncated.pop_back();
+    for (const auto set : {menu_autopatch::ArchiveSet::kSinSysdAndBootup,
+                           menu_autopatch::ArchiveSet::kSinSysdOnly}) {
+        skipped = 99u;
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(truncated, {}, blob, out_sin,
+                                                               out_boot, set, &skipped));
+        EXPECT_EQ(skipped, 0u);
+    }
+
+    const ScopedTempDir tmp("shin_ut_truncated_archive");
+    const MenuAutoPatcher patcher(L"Local\\ShinUtTruncatedMutex");
+    WriteBytes(tmp.path() / "Data" / "sin_sysd.dat", truncated);
+    WriteBytes(tmp.path() / "menu_patch.bin", blob);
+    EXPECT_EQ(patcher.Apply(tmp.path().wstring()).status, PatchStatus::kFailed);
+    EXPECT_EQ(patcher.Apply(tmp.path().wstring(), menu_autopatch::ArchiveSet::kSinSysdOnly).status,
+              PatchStatus::kFailed);
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat"), truncated);
+    EXPECT_FALSE(fs::exists(tmp.path() / "Data" / "sin_sysd.dat.bak"));
+    EXPECT_FALSE(fs::exists(tmp.path() / "Data" / "sin_sysd.dat.tmp"));
+    EXPECT_FALSE(fs::exists(tmp.path() / "menu_patch.applied"));
+}
+
+// Pinned raw-hex wire vector for ArchiveSet::kSinSysdOnly (zero helper hash /
+// blob builders): 2-entry DDP2 where entry 0 ("ABC") matches & patches to
+// {0x00, 0x7F, 0x80, 0xFF, 'Z'}, entry 1 ({0xDE, 0xAD, 0xBE, 0xEF} stored
+// uncompressed with packed == 0) differs from record 1's orig_hash and stays
+// verbatim at its shifted offset (+2 bytes), and Bootup record 0 is skipped.
+TEST(MenuAutoPatcherUt, PinnedRawHexWireVectorForSinSysdOnlyWithSkippedEntryAndBootupSlot) {
+    const Bytes pinned_orig_sin = {
+        // 32-byte DDP2 header: "DDP2", count = 2
+        0x44u, 0x44u, 0x50u, 0x32u, 0x02u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 0: offset = 0x40 (64), unpacked = 3, packed = 8
+        0x40u, 0x00u, 0x00u, 0x00u, 0x03u, 0x00u, 0x00u, 0x00u,
+        0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 1: offset = 0x48 (72), unpacked = 4, packed = 0 (uncompressed)
+        0x48u, 0x00u, 0x00u, 0x00u, 0x04u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 0 payload: SHS literal "ABC"
+        0x1Fu, 0x00u, 0x00u, 0x00u, 0x03u, 0x41u, 0x42u, 0x43u,
+        // Entry 1 payload: edition-specific bytes
+        0xDEu, 0xADu, 0xBEu, 0xEFu,
+    };
+    const Bytes pinned_patch = {
+        // 36-byte SHINMENU v1 header: sin_total=2, sin_orig_size=0x9999,
+        // sin_records=2, boot_total=4, boot_orig_size=0x1234, boot_records=1
+        0x53u, 0x48u, 0x49u, 0x4Eu, 0x4Du, 0x45u, 0x4Eu, 0x55u,
+        0x01u, 0x00u, 0x00u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u,
+        0x99u, 0x99u, 0x00u, 0x00u, 0x02u, 0x00u, 0x00u, 0x00u,
+        0x04u, 0x00u, 0x00u, 0x00u, 0x34u, 0x12u, 0x00u, 0x00u,
+        0x01u, 0x00u, 0x00u, 0x00u,
+        // Record 0: archive=0, entry=0, orig_hash=0x74F0CF45, new_size=5,
+        // new_hash=0x011C2BAE, xor_bytes={6D 65 03 9A B3}
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x45u, 0xCFu, 0xF0u, 0x74u, 0x05u, 0x00u, 0x00u, 0x00u,
+        0xAEu, 0x2Bu, 0x1Cu, 0x01u, 0x6Du, 0x65u, 0x03u, 0x9Au, 0xB3u,
+        // Record 1: archive=0, entry=1, mismatching orig_hash=0x11223344 -> skipped
+        0x00u, 0x00u, 0x00u, 0x00u, 0x01u, 0x00u, 0x00u, 0x00u,
+        0x44u, 0x33u, 0x22u, 0x11u, 0x02u, 0x00u, 0x00u, 0x00u,
+        0x88u, 0x77u, 0x66u, 0x55u, 0xAAu, 0xBBu,
+        // Record 2: archive=1 (Bootup), entry=0 -> skipped under kSinSysdOnly
+        0x01u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0xDDu, 0xCCu, 0xBBu, 0xAAu, 0x03u, 0x00u, 0x00u, 0x00u,
+        0x11u, 0x00u, 0xFFu, 0xEEu, 0x12u, 0x34u, 0x56u,
+    };
+    const Bytes expected_patched_sin = {
+        0x44u, 0x44u, 0x50u, 0x32u, 0x02u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 0: offset = 0x40 (64), unpacked = 5, packed = 10
+        0x40u, 0x00u, 0x00u, 0x00u, 0x05u, 0x00u, 0x00u, 0x00u,
+        0x0Au, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 1: offset = 0x4A (74), unpacked = 4, packed = 0
+        0x4Au, 0x00u, 0x00u, 0x00u, 0x04u, 0x00u, 0x00u, 0x00u,
+        0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u,
+        // Entry 0 patched SHS literal
+        0x1Fu, 0x00u, 0x00u, 0x00u, 0x05u, 0x00u, 0x7Fu, 0x80u, 0xFFu, 0x5Au,
+        // Entry 1 preserved verbatim
+        0xDEu, 0xADu, 0xBEu, 0xEFu,
+    };
+
+    Bytes out_sin;
+    Bytes out_boot = {0x99u};
+    std::size_t skipped = 0u;
+    ASSERT_TRUE(menu_autopatch::ApplyXorMenuPatchInMemory(
+        pinned_orig_sin,
+        {},
+        pinned_patch,
+        out_sin,
+        out_boot,
+        menu_autopatch::ArchiveSet::kSinSysdOnly,
+        &skipped));
+    EXPECT_EQ(skipped, 1u);
+    EXPECT_EQ(out_sin, expected_patched_sin);
+    EXPECT_TRUE(out_boot.empty());
+}
+
+TEST(MenuAutoPatcherUt, RejectsIndexOverlapDuplicateEntryIndexAndWrongSkippedArchiveId) {
+    Bytes out_sin;
+    Bytes out_boot;
+
+    // 1. Header/index-overlap poison: 1-entry DDP2 has data_start = 48 (0x30),
+    //    so entry.offset = 47 overlaps the index table while 47 + 8 <= 56 holds.
+    {
+        const Bytes orig_raw = {'A', 'B', 'C'};
+        Bytes overlap_ddp = MakeDdp2({orig_raw});
+        WriteU32Le(overlap_ddp, 32u, 47u);  // offset = data_start - 1
+        const Bytes blob = MakeShinMenuBlob(
+            MakeDdp2({orig_raw}), 1u, {{0u, orig_raw, Bytes{'X'}}}, {}, 0u, {});
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            overlap_ddp, {}, blob, out_sin, out_boot));
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            overlap_ddp, {}, blob, out_sin, out_boot, menu_autopatch::ArchiveSet::kSinSysdOnly));
+    }
+
+    // 2. Duplicate entry_index rejection: two valid sin_sysd records both target entry 0.
+    {
+        const Bytes orig_raw = {'D', 'U', 'P', 0x80u};
+        const Bytes orig_sin = MakeDdp2({orig_raw});
+        const Bytes dup_blob = MakeShinMenuBlob(
+            orig_sin,
+            1u,
+            {{0u, orig_raw, Bytes{'E', 'N', '1'}}, {0u, orig_raw, Bytes{'E', 'N', '2'}}},
+            {},
+            0u,
+            {});
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            orig_sin, {}, dup_blob, out_sin, out_boot));
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            orig_sin, {}, dup_blob, out_sin, out_boot, menu_autopatch::ArchiveSet::kSinSysdOnly));
+    }
+
+    // 3. Wrong archive_id in a skipped Bootup slot under ArchiveSet::kSinSysdOnly.
+    {
+        const Bytes orig_s0 = {'S', '0'};
+        const Bytes orig_b0 = {'B', '0'};
+        const Bytes orig_sin = MakeDdp2({orig_s0});
+        const Bytes orig_boot = MakeDdp2({orig_b0});
+        Bytes bad_arc_blob = MakeShinMenuBlob(
+            orig_sin, 1u, {{0u, orig_s0, Bytes{'E', 'S'}}},
+            orig_boot, 1u, {{0u, orig_b0, Bytes{'E', 'B'}}});
+        // Bootup record starts after 36-byte header + (20 + 2)-byte sin_sysd record = offset 58.
+        WriteU32Le(bad_arc_blob, 58u, 0u);  // archive_id = 0 instead of 1 in Bootup slot
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            orig_sin, {}, bad_arc_blob, out_sin, out_boot, menu_autopatch::ArchiveSet::kSinSysdOnly));
+        WriteU32Le(bad_arc_blob, 58u, 2u);  // unknown archive_id = 2
+        EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(
+            orig_sin, {}, bad_arc_blob, out_sin, out_boot, menu_autopatch::ArchiveSet::kSinSysdOnly));
+    }
+}
+
+TEST(MenuAutoPatcherUt, ModeSwitchUpgradeFromSinSysdOnlyToFullAppliesUnpatchedBootup) {
+    const ScopedTempDir tmp("shin_ut_mode_switch_upgrade");
+    const MenuAutoPatcher patcher(L"Local\\ShinUtModeSwitchMutex");
+
+    const Bytes orig_s0 = {'S', 'Y', 'S', 0x00u, 0xFFu};
+    const Bytes orig_b0 = {'B', 'O', 'O', 'T', 0x7Fu, 0x80u};
+    const Bytes pat_s0 = {'S', 'Y', 'S', '_', 'E', 'N'};
+    const Bytes pat_b0 = {'B', 'O', 'O', 'T', '_', 'E', 'N', '!'};
+    const Bytes orig_sin = MakeDdp2({orig_s0});
+    const Bytes orig_boot = MakeDdp2({orig_b0});
+    const Bytes blob = MakeShinMenuBlob(
+        orig_sin, 1u, {{0u, orig_s0, pat_s0}},
+        orig_boot, 1u, {{0u, orig_b0, pat_b0}});
+
+    WriteBytes(tmp.path() / "Data" / "sin_sysd.dat", orig_sin);
+    WriteBytes(tmp.path() / "Bootup.dat", orig_boot);
+    WriteBytes(tmp.path() / "menu_patch.bin", blob);
+
+    // Step 1: patch with EnsureMenuArchivePatchedInDir(..., kSinSysdOnly).
+    ASSERT_TRUE(menu_autopatch::EnsureMenuArchivePatchedInDir(
+        tmp.path().wstring(), menu_autopatch::ArchiveSet::kSinSysdOnly));
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat"), MakeDdp2({pat_s0}));
+    EXPECT_EQ(ReadBytes(tmp.path() / "Bootup.dat"), orig_boot);
+
+    // Even if Bootup.dat.bak already exists while Bootup.dat is still unpatched,
+    // sentinel's bootup_size == 0 must NOT falsely fast-path as kAlreadyUpToDate!
+    WriteBytes(tmp.path() / "Bootup.dat.bak", orig_boot);
+    const PatchResult upgrade =
+        patcher.Apply(tmp.path().wstring(), menu_autopatch::ArchiveSet::kSinSysdAndBootup);
+    EXPECT_EQ(upgrade.status, PatchStatus::kApplied);
+    EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat"), MakeDdp2({pat_s0}));
+    EXPECT_EQ(ReadBytes(tmp.path() / "Bootup.dat"), MakeDdp2({pat_b0}));
+    EXPECT_EQ(upgrade.patched_bootup_bytes, MakeDdp2({pat_b0}).size());
+
+    // Subsequent full-mode call hits fast-path.
+    EXPECT_EQ(
+        patcher.Apply(tmp.path().wstring(), menu_autopatch::ArchiveSet::kSinSysdAndBootup).status,
+        PatchStatus::kAlreadyUpToDate);
+}
+
+TEST(MenuAutoPatcherUt, MoveOperationsDirectSinSysdFallbackAndStartupCwdEntrypoint) {
+    // 1. Direct <game_dir>\sin_sysd.dat fallback (no Data\ subdirectory) + Move semantics.
+    {
+        const ScopedTempDir tmp("shin_ut_direct_and_move");
+        const Bytes orig_s0 = {'D', 'I', 'R', 'E', 'C', 'T', 0x80u};
+        const Bytes pat_s0 = {'P', 'A', 'T', 'C', 'H', 'E', 'D'};
+        const Bytes orig_sin = MakeDdp2({orig_s0});
+        const Bytes blob = MakeShinMenuBlob(
+            orig_sin, 1u, {{0u, orig_s0, pat_s0}}, {}, 0u, {});
+
+        WriteBytes(tmp.path() / "sin_sysd.dat", orig_sin);
+        WriteBytes(tmp.path() / "menu_patch.bin", blob);
+
+        MenuAutoPatcher p1(L"Local\\ShinUtMoveCtorMutex");
+        MenuAutoPatcher p2(std::move(p1));
+        // Moved-from instance safely rejects Apply without dereferencing null PIMPL.
+        EXPECT_EQ(p1.Apply(tmp.path().wstring()).status, PatchStatus::kFailed);
+
+        MenuAutoPatcher p3(L"Local\\ShinUtMoveAssignOtherMutex");
+        p3 = std::move(p2);
+        EXPECT_EQ(p2.Apply(tmp.path().wstring()).status, PatchStatus::kFailed);
+
+        const PatchResult res =
+            p3.Apply(tmp.path().wstring(), menu_autopatch::ArchiveSet::kSinSysdOnly);
+        ASSERT_EQ(res.status, PatchStatus::kApplied);
+        EXPECT_EQ(ReadBytes(tmp.path() / "sin_sysd.dat"), MakeDdp2({pat_s0}));
+        EXPECT_EQ(ReadBytes(tmp.path() / "sin_sysd.dat.bak"), orig_sin);
+        EXPECT_FALSE(fs::exists(tmp.path() / "Data"));
+    }
+
+    // 2. EnsureMenuArchivePatched(ArchiveSet) startup entrypoint via CWD discovery.
+    {
+        class ScopedCurrentDir {
+        public:
+            explicit ScopedCurrentDir(const fs::path& target) {
+                const DWORD needed = GetCurrentDirectoryW(0u, nullptr);
+                if (needed > 1u) {
+                    saved_.resize(needed, L'\0');
+                    const DWORD len = GetCurrentDirectoryW(needed, saved_.data());
+                    saved_.resize(len);
+                }
+                switched_ = (SetCurrentDirectoryW(target.c_str()) != FALSE);
+            }
+            ~ScopedCurrentDir() {
+                if (!saved_.empty()) {
+                    SetCurrentDirectoryW(saved_.c_str());
+                }
+            }
+            ScopedCurrentDir(const ScopedCurrentDir&) = delete;
+            ScopedCurrentDir& operator=(const ScopedCurrentDir&) = delete;
+            bool switched() const noexcept { return switched_; }
+
+        private:
+            std::wstring saved_;
+            bool switched_ = false;
+        };
+
+        wchar_t exe_buf[MAX_PATH] = {};
+        const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, MAX_PATH);
+        ASSERT_GT(exe_len, 0u);
+        const fs::path exe_dir = fs::path(exe_buf).parent_path();
+        ASSERT_FALSE(fs::exists(exe_dir / "menu_patch.bin"));
+
+        const ScopedTempDir tmp("shin_ut_cwd_entrypoint");
+        const Bytes orig_s0 = {'C', 'W', 'D', '_', 'S', '0'};
+        const Bytes orig_b0 = {'C', 'W', 'D', '_', 'B', '0'};
+        const Bytes pat_s0 = {'C', 'W', 'D', '_', 'E', 'N'};
+        const Bytes orig_sin = MakeDdp2({orig_s0});
+        const Bytes untouchable_boot = MakeDdp2({Bytes{'O', 'T', 'H', 'E', 'R'}});
+        const Bytes blob = MakeShinMenuBlob(
+            orig_sin, 1u, {{0u, orig_s0, pat_s0}},
+            MakeDdp2({orig_b0}), 1u, {{0u, orig_b0, Bytes{'B', 'E', 'N'}}});
+
+        WriteBytes(tmp.path() / "Data" / "sin_sysd.dat", orig_sin);
+        WriteBytes(tmp.path() / "Bootup.dat", untouchable_boot);
+        WriteBytes(tmp.path() / "menu_patch.bin", blob);
+
+        {
+            const ScopedCurrentDir cwd_guard(tmp.path());
+            ASSERT_TRUE(cwd_guard.switched());
+            menu_autopatch::EnsureMenuArchivePatched(
+                menu_autopatch::ArchiveSet::kSinSysdOnly);
+        }
+
+        EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat"), MakeDdp2({pat_s0}));
+        EXPECT_EQ(ReadBytes(tmp.path() / "Data" / "sin_sysd.dat.bak"), orig_sin);
+        EXPECT_EQ(ReadBytes(tmp.path() / "Bootup.dat"), untouchable_boot);
+        EXPECT_TRUE(fs::exists(tmp.path() / "menu_patch.applied"));
     }
 }
