@@ -202,8 +202,13 @@ static const char* g_names[WINMM_FUNC_COUNT] = {
 };
 
 void ProxyInit() {
-    wchar_t sysDir[MAX_PATH];
-    GetSystemDirectoryW(sysDir, MAX_PATH);
+    constexpr UINT kWinmmSuffixChars = 12u;  // L"\\winmm.dll" + NUL
+    wchar_t sysDir[MAX_PATH] = {};
+    const UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (n == 0u || n >= MAX_PATH - kWinmmSuffixChars) {
+        Log("FATAL: GetSystemDirectoryW failed or exceeded MAX_PATH (len=%u)", n);
+        return;
+    }
     wcscat_s(sysDir, L"\\winmm.dll");
 
     g_realWinmm = LoadLibraryW(sysDir);
@@ -220,9 +225,11 @@ void ProxyInit() {
     Log("Proxy: loaded real winmm.dll, resolved %d/%d exports", resolved, WINMM_FUNC_COUNT);
 }
 
-void ProxyShutdown() {
+void ProxyShutdown(bool process_terminating) {
     if (g_realWinmm) {
-        FreeLibrary(g_realWinmm);
+        if (!process_terminating) {
+            FreeLibrary(g_realWinmm);
+        }
         g_realWinmm = nullptr;
     }
 }

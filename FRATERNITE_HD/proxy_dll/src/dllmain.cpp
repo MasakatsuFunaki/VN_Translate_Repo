@@ -15,20 +15,22 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID lpReserved) {
     switch (reason) {
     case DLL_PROCESS_ATTACH:
         DisableThreadLibraryCalls(hModule);
-        LogInit();
+        LogInit(hModule);
         Log("=== FRATERNITE_HD (YU-RIS) Proxy DLL loaded ===");
-        CorpusInit();
+        CorpusInit(hModule);
         ProxyInit();
-        TranslatorInit();
+        TranslatorInit(hModule);
         break;
 
-    case DLL_PROCESS_DETACH:
-        TranslatorShutdown();
-        ProxyShutdown();
+    case DLL_PROCESS_DETACH: {
+        const bool process_terminating = (lpReserved != nullptr);
+        TranslatorShutdown(process_terminating);
+        ProxyShutdown(process_terminating);
         Log("=== FRATERNITE_HD Proxy DLL unloaded ===");
-        CorpusClose();
-        LogClose();
+        CorpusClose(process_terminating);
+        LogClose(process_terminating);
         break;
+    }
     }
     return TRUE;
 }

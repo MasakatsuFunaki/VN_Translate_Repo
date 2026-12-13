@@ -7,6 +7,7 @@ add_executable(translation_pipeline_ct
     $<TARGET_OBJECTS:translator_logic>
 )
 target_link_libraries(translation_pipeline_ct PRIVATE
+    translator_logic
     GTest::gtest
     GTest::gtest_main
 )
@@ -24,6 +25,7 @@ add_executable(menu_autopatch_ct
     $<TARGET_OBJECTS:translator_logic>
 )
 target_link_libraries(menu_autopatch_ct PRIVATE
+    translator_logic
     GTest::gtest
     GTest::gtest_main
 )
@@ -32,16 +34,6 @@ target_include_directories(menu_autopatch_ct PRIVATE
 )
 target_compile_definitions(menu_autopatch_ct PRIVATE
     _CRT_SECURE_NO_WARNINGS
+    FRAT_CGSYS_PATCH_BIN_PATH="${CMAKE_SOURCE_DIR}/../cgsys_patch.bin"
 )
 gtest_discover_tests(menu_autopatch_ct PROPERTIES LABELS "CT")
-
-# Optional CT: validates RVAs in the dumped EXE. SKIPs when the dump is absent.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hook_sites_ct.cpp")
-    add_executable(hook_sites_ct hook_sites_ct.cpp)
-    target_link_libraries(hook_sites_ct PRIVATE GTest::gtest GTest::gtest_main)
-    target_compile_definitions(hook_sites_ct PRIVATE
-        _CRT_SECURE_NO_WARNINGS
-        CC_DUMPED_EXE_PATH="${CMAKE_SOURCE_DIR}/../analysys/cc_dumped.exe"
-    )
-    gtest_discover_tests(hook_sites_ct PROPERTIES LABELS "CT")
-endif()

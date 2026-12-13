@@ -10,5 +10,5 @@
 
 #include <windows.h>
 
-void TranslatorInit();
-void TranslatorShutdown();
+void TranslatorInit(HMODULE hModule = nullptr);
+void TranslatorShutdown(bool process_terminating = false);

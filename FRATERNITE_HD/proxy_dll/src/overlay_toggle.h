@@ -16,10 +16,12 @@
 
 namespace overlay_toggle {
 
-// Idempotent.
+// Idempotent; arms lazy driver-thread startup without spawning threads under loader lock.
 void Init();
 
-void Shutdown();
+// When process_terminating is true (DllMain lpReserved != nullptr), signals stop and
+// returns immediately without cross-thread waits or DestroyWindow.
+void Shutdown(bool process_terminating = false);
 
 // Called from translator.cpp on every CP932 dialog glyph render.
 void RecordDialogCall(HDC hdc, int x, int y,

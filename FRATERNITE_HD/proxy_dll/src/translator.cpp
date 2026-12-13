@@ -16,98 +16,222 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
-#include <memory>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <vector>
 
-// IAT-hooks GDI32!TextOutA. On each c=2 call, reads the engine's state
-// struct (buf38/buf3c/opcount) to identify the current message, builds
-// an EN render plan via BuildRenderPlan, and substitutes each glyph slot
-// with the matching ASCII chunk in a narrower font.
+// IAT-hooks GDI32!TextOutA. On each c=2 CP932 call, snapshots the active YU-RIS
+// state buffers (buf38[0..used38), buf3c[0..opc_len)), delegates render-plan
+// and overlay English reconstruction to translator_logic::TranslationSession,
+// and blanks each matched glyph slot while OverlayDriverThread paints English.
 
-static const DWORD STATE_PP_RVA = 0x008095F0 - 0x00400000;  // 0x4095F0
+static constexpr DWORD  STATE_PP_RVA              = 0x008095F0u - 0x00400000u;  // 0x4095F0
+static constexpr size_t OFF_BUF38                 = 0x38u;
+static constexpr size_t OFF_BUF3C                 = 0x3Cu;
+static constexpr size_t OFF_MSGLEN                = 0x60u;
+static constexpr size_t OFF_OPCOUNT               = 0x64u;
+static constexpr size_t BUF_CAP                   = 0x2000u;
+static constexpr DWORD  kReadChunkBytes           = 1u << 20;
+static constexpr int    kStateRejectDiagThreshold = 32;
+static constexpr int    kMaxDiagnosticLogLines    = 200;
 
-static constexpr size_t OFF_BUF38   = 0x38;
-static constexpr size_t OFF_BUF3C   = 0x3C;
-static constexpr size_t OFF_MSGLEN  = 0x60;
-static constexpr size_t OFF_OPCOUNT = 0x64;
-static constexpr size_t BUF_CAP     = 0x2000;
+static BYTE*                                g_exeBase       = nullptr;
+static translator_logic::TranslationSession g_session;
+static int                                  g_lastLoggedIdx = -1;
 
-static BYTE* g_exeBase = nullptr;
-
-static translator_logic::TranslationMap g_translations;
-static bool g_translationsLoaded = false;
-
-static std::atomic<int> g_textOutCalls { 0 };
+static std::atomic<int>       g_textOutCalls     {0};
+static std::atomic<int>       g_cp932Calls       {0};
+static std::atomic<int>       g_stateRejectCalls {0};
+static std::atomic<bool>      g_rvaDiagLogged    {false};
+static std::atomic<uintptr_t> g_lastObsState     {0u};
+static std::atomic<uintptr_t> g_lastObsBuf38     {0u};
+static std::atomic<uintptr_t> g_lastObsBuf3c     {0u};
+static std::atomic<int>       g_lastObsMsgLen    {0};
+static std::atomic<int>       g_lastObsOpcLen    {0};
 
 // Isolated from C++ destructors because __try cannot coexist with them.
-static int SafeRead(const void* src, void* dst, int n)
-{
-    __try { std::memcpy(dst, src, (size_t)n); return n; }
-    __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+static int SafeRead(const void* src, void* dst, int n) {
+    __try {
+        std::memcpy(dst, src, static_cast<size_t>(n));
+        return n;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return 0;
+    }
 }
 
-// FNV-1a 32-bit hash for message identity.
-static uint32_t Fnv1a32(const void* data, size_t n)
-{
+namespace {
+
+class ScopedFileHandle {
+public:
+    explicit ScopedFileHandle(HANDLE h) noexcept : handle_(h) {}
+    ScopedFileHandle(const ScopedFileHandle&) = delete;
+    ScopedFileHandle& operator=(const ScopedFileHandle&) = delete;
+    ~ScopedFileHandle() {
+        if (valid()) {
+            CloseHandle(handle_);
+        }
+    }
+    bool valid() const noexcept {
+        return handle_ != nullptr && handle_ != INVALID_HANDLE_VALUE;
+    }
+    HANDLE get() const noexcept { return handle_; }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+};
+
+uint32_t Fnv1a32ForCorpus(const void* data, size_t n) noexcept {
     uint32_t h = 0x811C9DC5u;
-    const unsigned char* p = (const unsigned char*)data;
+    const auto* p = static_cast<const unsigned char*>(data);
     for (size_t i = 0; i < n; i++) {
         h ^= p[i];
         h *= 0x01000193u;
     }
-    return h ? h : 1;
+    return h ? h : 1u;
 }
 
-// ── Per-message render plan ────────────────────────────────────────────
+std::string WideToUtf8(std::wstring_view wide) {
+    if (wide.empty()) {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+        nullptr, 0, nullptr, nullptr);
+    if (needed <= 0) {
+        return {};
+    }
+    std::string out(static_cast<std::size_t>(needed), '\0');
+    const int written = WideCharToMultiByte(
+        CP_UTF8, 0, wide.data(), static_cast<int>(wide.size()),
+        out.data(), needed, nullptr, nullptr);
+    if (written <= 0) {
+        return {};
+    }
+    out.resize(static_cast<std::size_t>(written));
+    return out;
+}
 
-static std::vector<std::string> g_msgPlanChunks;   // one chunk per CP932 glyph slot
-static uint32_t g_msgPlanHash      = 0;            // FNV1a of buf38+buf3c+opc_len
-static int      g_msgPlanCallCount = 0;            // CP932 TextOutA calls within current message
-static int      g_msgPlanLastIdx   = -1;           // last logged glyph index, for sub-log dedup
-static int      g_msgPlanCps       = 5;            // chars-per-slot used for the current message's plan
-static int      g_msgMaxIdx        = -1;           // highest glyph idx the engine reached this message
-static int      g_msgOorGlyphs     = 0;            // glyphs that rendered past the plan (raw-JP leak)
-static std::atomic<int> g_textOutSubs   { 0 };
-static std::atomic<int> g_msgPlanBuilds { 0 };
-static std::atomic<int> g_msgPlanMisses { 0 };
+void ReadPeImageMeta(const BYTE* base,
+                     DWORD& out_size_of_image,
+                     DWORD& out_timestamp) {
+    out_size_of_image = 0u;
+    out_timestamp = 0u;
+    if (base == nullptr) {
+        return;
+    }
+    IMAGE_DOS_HEADER dos{};
+    if (SafeRead(base, &dos, static_cast<int>(sizeof(dos))) == 0 ||
+        dos.e_magic != IMAGE_DOS_SIGNATURE || dos.e_lfanew <= 0) {
+        return;
+    }
+    IMAGE_NT_HEADERS nt{};
+    if (SafeRead(base + dos.e_lfanew, &nt, static_cast<int>(sizeof(nt))) == 0 ||
+        nt.Signature != IMAGE_NT_SIGNATURE) {
+        return;
+    }
+    out_size_of_image = nt.OptionalHeader.SizeOfImage;
+    out_timestamp = nt.FileHeader.TimeDateStamp;
+}
 
-// When true, the overlay draws the full EN; the hook blanks body slots.
-static bool g_msgHasOverlay   = false;
-static int  g_msgSpeakerSlots = 0;
+void EmitRvaStateDiagnosticOnce(const char* reason,
+                                const void* state_pp,
+                                uintptr_t state_val,
+                                uintptr_t buf38_val,
+                                uintptr_t buf3c_val,
+                                int msg_len,
+                                int opc_len) {
+    if (g_rvaDiagLogged.exchange(true, std::memory_order_acq_rel)) {
+        return;
+    }
+    const std::string exe_name = WideToUtf8(
+        detail_log::BasenameOfPath(detail_log::GetModuleFullPath(nullptr)));
+    DWORD size_of_image = 0u;
+    DWORD timestamp = 0u;
+    ReadPeImageMeta(g_exeBase, size_of_image, timestamp);
 
-// 3 outline passes + 1 fill pass per glyph slot.
-static constexpr int PASSES_PER_GLYPH = 4;
+    Log("Translator DIAG [STATE_PP_RVA=0x%X]: %s | exe=\"%s\" base=%p "
+        "SizeOfImage=0x%lX TimeDateStamp=0x%08lX state_pp=%p state=%p "
+        "buf38=%p buf3c=%p msglen=%d opcount=%d (cp932_calls=%d rejects=%d)",
+        static_cast<unsigned>(STATE_PP_RVA),
+        reason,
+        exe_name.c_str(),
+        g_exeBase,
+        static_cast<unsigned long>(size_of_image),
+        static_cast<unsigned long>(timestamp),
+        state_pp,
+        reinterpret_cast<const void*>(state_val),
+        reinterpret_cast<const void*>(buf38_val),
+        reinterpret_cast<const void*>(buf3c_val),
+        msg_len,
+        opc_len,
+        g_cp932Calls.load(std::memory_order_relaxed),
+        g_stateRejectCalls.load(std::memory_order_relaxed));
+}
 
-// Auto-narrowed per message: 4 chars/slot default, up to 7 if EN is too long.
-static constexpr int MIN_CHARS_PER_SLOT = 4;
-static constexpr int MAX_CHARS_PER_SLOT = 7;
+bool ReadWholeFileBinary(const std::wstring& path, std::vector<char>& out) {
+    out.clear();
+    ScopedFileHandle file(CreateFileW(
+        path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+        nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
+    if (!file.valid()) {
+        return false;
+    }
+    LARGE_INTEGER li{};
+    if (!GetFileSizeEx(file.get(), &li) || li.QuadPart <= 0 ||
+        static_cast<uint64_t>(li.QuadPart) >
+            static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(li.QuadPart));
+    size_t offset = 0u;
+    while (offset < out.size()) {
+        const size_t rem = out.size() - offset;
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<size_t>(rem, static_cast<size_t>(kReadChunkBytes)));
+        DWORD got = 0u;
+        if (!ReadFile(file.get(), out.data() + offset, chunk, &got, nullptr) ||
+            got == 0u) {
+            out.clear();
+            return false;
+        }
+        offset += got;
+    }
+    return true;
+}
 
-// Flat cache keyed by (font height, chars_per_slot). At most ~8 entries.
-struct NarrowFontKey { int height; int cps; };
+}  // namespace
+
+// ── Narrow font cache for blanked slot metric preservation ─────────────────
+
+struct NarrowFontKey {
+    int height;
+    int cps;
+};
 static constexpr int FONT_CACHE_CAP = 16;
-static HFONT          g_narrowFontHandles[FONT_CACHE_CAP] = { 0 };
-static NarrowFontKey  g_narrowFontKeys[FONT_CACHE_CAP]    = { {0,0} };
-static int            g_narrowFontCount                   = 0;
+static HFONT         g_narrowFontHandles[FONT_CACHE_CAP] = {nullptr};
+static NarrowFontKey g_narrowFontKeys[FONT_CACHE_CAP]    = {{0, 0}};
+static int           g_narrowFontCount                   = 0;
 
-static HFONT GetNarrowFontFor(int height, int cps)
-{
-    if (height <= 0 || cps <= 0) return nullptr;
+static HFONT GetNarrowFontFor(int height, int cps) {
+    if (height <= 0 || cps <= 0) {
+        return nullptr;
+    }
     for (int i = 0; i < g_narrowFontCount; i++) {
-        if (g_narrowFontKeys[i].height == height
-            && g_narrowFontKeys[i].cps == cps) {
+        if (g_narrowFontKeys[i].height == height &&
+            g_narrowFontKeys[i].cps == cps) {
             return g_narrowFontHandles[i];
         }
     }
-    LOGFONTA lf = {0};
+    LOGFONTW lf{};
     lf.lfHeight = height;
-    // Monospace avoids variable-kerning artifacts at forced narrow widths.
     lf.lfWidth = height / cps;
     lf.lfWeight = FW_BOLD;
     lf.lfCharSet = ANSI_CHARSET;
@@ -115,11 +239,11 @@ static HFONT GetNarrowFontFor(int height, int cps)
     lf.lfClipPrecision = CLIP_DEFAULT_PRECIS;
     lf.lfQuality = ANTIALIASED_QUALITY;
     lf.lfPitchAndFamily = FIXED_PITCH | FF_MODERN;
-    std::strncpy(lf.lfFaceName, "Consolas", LF_FACESIZE - 1);
-    HFONT hf = CreateFontIndirectA(&lf);
-    if (g_narrowFontCount < FONT_CACHE_CAP) {
+    wcscpy_s(lf.lfFaceName, L"Consolas");
+    HFONT hf = CreateFontIndirectW(&lf);
+    if (hf != nullptr && g_narrowFontCount < FONT_CACHE_CAP) {
         g_narrowFontHandles[g_narrowFontCount] = hf;
-        g_narrowFontKeys[g_narrowFontCount]    = {height, cps};
+        g_narrowFontKeys[g_narrowFontCount] = {height, cps};
         g_narrowFontCount++;
     }
     return hf;
@@ -127,252 +251,353 @@ static HFONT GetNarrowFontFor(int height, int cps)
 
 // ── TextOutA hook ──────────────────────────────────────────────────────────
 
-typedef BOOL (WINAPI* PFN_TextOutA)(HDC, int, int, LPCSTR, int);
+using PFN_TextOutA = BOOL(WINAPI*)(HDC, int, int, LPCSTR, int);
 static PFN_TextOutA g_realTextOutA = nullptr;
 
-static BOOL WINAPI HookedTextOutA(HDC hdc, int x, int y, LPCSTR s, int c)
-{
+static void RecordStateRejection(const char* reason,
+                                 const void* state_pp,
+                                 const void* state,
+                                 const void* buf38,
+                                 const void* buf3c,
+                                 int msg_len,
+                                 int opc_len,
+                                 bool immediate_fault) {
+    const uintptr_t s_val = reinterpret_cast<uintptr_t>(state);
+    const uintptr_t b38_val = reinterpret_cast<uintptr_t>(buf38);
+    const uintptr_t b3c_val = reinterpret_cast<uintptr_t>(buf3c);
+    g_lastObsState.store(s_val, std::memory_order_relaxed);
+    g_lastObsBuf38.store(b38_val, std::memory_order_relaxed);
+    g_lastObsBuf3c.store(b3c_val, std::memory_order_relaxed);
+    g_lastObsMsgLen.store(msg_len, std::memory_order_relaxed);
+    g_lastObsOpcLen.store(opc_len, std::memory_order_relaxed);
+
+    const int rejects = g_stateRejectCalls.fetch_add(1, std::memory_order_relaxed) + 1;
+    const auto stats = g_session.GetStats();
+    const bool zero_plans = (stats.plan_builds == 0 && stats.plan_misses == 0);
+    if (immediate_fault ||
+        (zero_plans && rejects >= kStateRejectDiagThreshold)) {
+        EmitRvaStateDiagnosticOnce(
+            reason, state_pp, s_val, b38_val, b3c_val, msg_len, opc_len);
+    }
+}
+
+static BOOL WINAPI HookedTextOutA(HDC hdc, int x, int y, LPCSTR s, int c) {
     g_textOutCalls.fetch_add(1, std::memory_order_relaxed);
 
-    // Substitute only on 2-byte CP932 glyphs (the dialog render path).
-    if (!g_translationsLoaded || c != 2 || !s) {
+    if (!g_session.IsLoaded() || c != 2 || !s) {
         return g_realTextOutA(hdc, x, y, s, c);
     }
-    unsigned char b0 = 0, b1 = 0;
-    if (SafeRead(s, &b0, 1) <= 0) return g_realTextOutA(hdc, x, y, s, c);
-    SafeRead((const char*)s + 1, &b1, 1);
-    bool is_cp932 = (b0 >= 0x81 && b0 <= 0x9F) || (b0 >= 0xE0 && b0 <= 0xFC);
-    if (!is_cp932) {
+    unsigned char b0 = 0;
+    unsigned char b1 = 0;
+    if (SafeRead(s, &b0, 1) <= 0) {
+        return g_realTextOutA(hdc, x, y, s, c);
+    }
+    SafeRead(s + 1, &b1, 1);
+    if (!translator_logic::IsCp932LeadByte(b0)) {
+        return g_realTextOutA(hdc, x, y, s, c);
+    }
+    g_cp932Calls.fetch_add(1, std::memory_order_relaxed);
+
+    if (!g_exeBase) {
+        return g_realTextOutA(hdc, x, y, s, c);
+    }
+    auto* state_pp = reinterpret_cast<char**>(g_exeBase + STATE_PP_RVA);
+    char* state = nullptr;
+    if (SafeRead(state_pp, &state, static_cast<int>(sizeof(state))) == 0) {
+        RecordStateRejection("state_pp RVA faulted (unmapped/unsupported EXE)",
+                             state_pp, nullptr, nullptr, nullptr, 0, 0, true);
+        return g_realTextOutA(hdc, x, y, s, c);
+    }
+    if (!state) {
+        RecordStateRejection("*(state_pp) is null during CP932 TextOutA",
+                             state_pp, nullptr, nullptr, nullptr, 0, 0, false);
         return g_realTextOutA(hdc, x, y, s, c);
     }
 
-    // Read engine state struct for the current message.
-    if (!g_exeBase) return g_realTextOutA(hdc, x, y, s, c);
-    char** state_pp = (char**)(g_exeBase + STATE_PP_RVA);
-    char*  state    = nullptr;
-    if (SafeRead(state_pp, &state, sizeof(state)) == 0 || !state) {
-        return g_realTextOutA(hdc, x, y, s, c);
-    }
     char* buf38 = nullptr;
     char* buf3c = nullptr;
-    int   opc_len = 0;
-    int   msg_len = 0;
-    SafeRead(state + OFF_BUF38,   &buf38,   sizeof(buf38));
-    SafeRead(state + OFF_BUF3C,   &buf3c,   sizeof(buf3c));
-    SafeRead(state + OFF_OPCOUNT, &opc_len, sizeof(opc_len));
-    SafeRead(state + OFF_MSGLEN,  &msg_len, sizeof(msg_len));
-    if (!buf38 || !buf3c || opc_len <= 0 || opc_len > (int)BUF_CAP
-        || msg_len <= 0 || msg_len > (int)BUF_CAP) {
+    int opc_len = 0;
+    int msg_len = 0;
+    const bool fields_ok =
+        SafeRead(state + OFF_BUF38, &buf38, static_cast<int>(sizeof(buf38))) > 0 &&
+        SafeRead(state + OFF_BUF3C, &buf3c, static_cast<int>(sizeof(buf3c))) > 0 &&
+        SafeRead(state + OFF_OPCOUNT, &opc_len, static_cast<int>(sizeof(opc_len))) > 0 &&
+        SafeRead(state + OFF_MSGLEN, &msg_len, static_cast<int>(sizeof(msg_len))) > 0;
+    if (!fields_ok || !buf38 || !buf3c || opc_len <= 0 ||
+        opc_len > static_cast<int>(BUF_CAP) || msg_len <= 0 ||
+        msg_len > static_cast<int>(BUF_CAP)) {
+        RecordStateRejection(
+            fields_ok ? "state fields out of range (msglen/opcount/buffers)"
+                      : "state struct dereference faulted",
+            state_pp, state, buf38, buf3c, msg_len, opc_len, !fields_ok);
         return g_realTextOutA(hdc, x, y, s, c);
     }
 
-    // Snapshot so the hash and JP reconstruction see stable data.
     char snap38[BUF_CAP];
     char snap3c[BUF_CAP];
-    int  used38 = msg_len < (int)BUF_CAP ? msg_len : (int)BUF_CAP;
-    if (SafeRead(buf38, snap38, used38) == 0
-        || SafeRead(buf3c, snap3c, opc_len) == 0) {
+    const int used38 =
+        msg_len < static_cast<int>(BUF_CAP) ? msg_len : static_cast<int>(BUF_CAP);
+    if (SafeRead(buf38, snap38, used38) == 0 ||
+        SafeRead(buf3c, snap3c, opc_len) == 0) {
+        RecordStateRejection("buf38/buf3c buffer read faulted",
+                             state_pp, state, buf38, buf3c, msg_len, opc_len, true);
         return g_realTextOutA(hdc, x, y, s, c);
     }
-    uint32_t h = Fnv1a32(snap38, (size_t)used38)
-               ^ Fnv1a32(snap3c, (size_t)opc_len)
-               ^ (uint32_t)opc_len;
 
-    // New message? Rebuild plan.
-    if (h != g_msgPlanHash) {
-        // Diagnostic: report out-of-range glyph leaks from the finished message.
-        if (g_msgPlanHash != 0) {
-            int nd = g_msgPlanBuilds.load(std::memory_order_relaxed);
-            if (nd <= 200 && (g_msgOorGlyphs > 0 || g_msgMaxIdx + 1 != (int)g_msgPlanChunks.size())) {
-                Log("RDIAG done: overlay=%d maxIdx=%d chunks=%u oorGlyphs=%d",
-                    (int)g_msgHasOverlay, g_msgMaxIdx,
-                    (unsigned)g_msgPlanChunks.size(), g_msgOorGlyphs);
-            }
+    // Pass exact populated byte counts (used38 and opc_len), NEVER BUF_CAP.
+    const translator_logic::GlyphDecision dec = g_session.OnCp932Glyph(
+        snap38, static_cast<std::size_t>(used38),
+        snap3c, static_cast<std::size_t>(opc_len));
+    const translator_logic::SessionStats stats = g_session.GetStats();
+
+    // Record glyph BEFORE SetCurrentEnglish so glyph 0 is already present when
+    // OverlayDriverThread wakes up, and subsequent typewriter slots mark g_jpDirty.
+    if (dec.total_slots <= 0 || dec.slot_index < dec.total_slots) {
+        overlay_toggle::RecordDialogCall(
+            hdc, x, y, b0, b1, dec.slot_index, dec.message_hash);
+    }
+
+    if (dec.is_new_message) {
+        g_lastLoggedIdx = -1;
+        if (dec.prev_had_message && stats.plan_builds <= kMaxDiagnosticLogLines &&
+            (dec.prev_oor_glyphs > 0 ||
+             dec.prev_max_slot_index + 1 != dec.prev_total_slots)) {
+            Log("RDIAG done: overlay=%d maxIdx=%d chunks=%u oorGlyphs=%d",
+                static_cast<int>(dec.prev_had_translation),
+                dec.prev_max_slot_index,
+                static_cast<unsigned>(dec.prev_total_slots),
+                dec.prev_oor_glyphs);
         }
-        g_msgPlanHash       = h;
-        g_msgPlanCallCount  = 0;
-        g_msgPlanLastIdx    = -1;
-        g_msgMaxIdx         = -1;
-        g_msgOorGlyphs      = 0;
 
-        std::string jp = translator_logic::ReconstructJpFromBuffers(
-            snap38, BUF_CAP, snap3c, BUF_CAP, opc_len);
-        // Narrow the font only for messages whose EN doesn't fit at MIN.
-        g_msgPlanCps = translator_logic::ComputeAutoFitCharsPerSlot(
-            jp, g_translations, MIN_CHARS_PER_SLOT, MAX_CHARS_PER_SLOT);
-        translator_logic::BuildRenderPlan(jp, g_translations,
-                                          g_msgPlanCps, g_msgPlanChunks);
-
-        // Full EN line for the overlay; invalid means no TSV match.
-        translator_logic::EnglishLine el =
-            translator_logic::ReconstructEnglish(jp, g_translations);
-        g_msgHasOverlay   = el.valid;
-        g_msgSpeakerSlots = el.speaker_slots;
-        if (el.valid) {
-            overlay_toggle::SetCurrentEnglish(el.speaker, el.body, h);
-            int nb = g_msgPlanBuilds.load(std::memory_order_relaxed);
-            if (nb <= 200) {
+        if (dec.has_translation) {
+            overlay_toggle::SetCurrentEnglish(
+                dec.speaker_en, dec.body_en, dec.message_hash);
+            if (stats.plan_builds <= kMaxDiagnosticLogLines) {
                 Log("EN #%d: spk=[%.20s] slots=%d body=[%.120s]",
-                    nb, el.speaker.c_str(), el.speaker_slots, el.body.c_str());
-            }
-        } else {
-            // Clear overlay so the previous EN doesn't linger.
-            overlay_toggle::SetCurrentEnglish("", "", h);
-        }
-
-        // Corpus capture for the replay regression test.
-        CorpusCapture(jp, Fnv1a32(jp.data(), jp.size()));
-
-        if (!g_msgPlanChunks.empty()) {
-            int nb = g_msgPlanBuilds.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (nb <= 200) {
+                    stats.plan_builds - 1,
+                    dec.speaker_en.c_str(),
+                    dec.speaker_slots,
+                    dec.body_en.c_str());
                 std::string flat;
-                for (const auto& c : g_msgPlanChunks) { flat += '['; flat += c; flat += ']'; }
+                for (const auto& chunk : dec.plan_chunks) {
+                    flat += '[';
+                    flat += chunk;
+                    flat += ']';
+                }
                 Log("Plan #%d: JP[%.60s] -> SLOTS=%u PLAN=%.180s",
-                    nb, jp.c_str(), (unsigned)g_msgPlanChunks.size(), flat.c_str());
+                    stats.plan_builds,
+                    dec.reconstructed_jp.c_str(),
+                    static_cast<unsigned>(dec.plan_chunks.size()),
+                    flat.c_str());
             }
         } else {
-            int nm = g_msgPlanMisses.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (nm <= 200) {
+            overlay_toggle::SetCurrentEnglish("", "", dec.message_hash);
+            if (stats.plan_misses <= kMaxDiagnosticLogLines) {
                 Log("PlanMiss #%d: JP[%.80s] (jp_bytes=%u, opc_len=%d)",
-                    nm, jp.c_str(), (unsigned)jp.size(), opc_len);
+                    stats.plan_misses,
+                    dec.reconstructed_jp.c_str(),
+                    static_cast<unsigned>(dec.reconstructed_jp.size()),
+                    opc_len);
             }
         }
+
+        CorpusCapture(dec.reconstructed_jp,
+                      Fnv1a32ForCorpus(dec.reconstructed_jp.data(),
+                                       dec.reconstructed_jp.size()));
     }
 
-    // Advance by call count, not byte-change — repeated identical glyphs
-    // (e.g. [81 48] [81 48] [81 48]) would alias to slot 0 otherwise.
-    g_msgPlanCallCount++;
-    int idx = (g_msgPlanCallCount - 1) / PASSES_PER_GLYPH;
-    if (idx > g_msgMaxIdx) g_msgMaxIdx = idx;
-
-    // Record for F1 JP overlay replay.
-    overlay_toggle::RecordDialogCall(hdc, x, y, b0, b1, idx, h);
-
-    // No EN for this message — pass the original JP glyph through.
-    if (!g_msgHasOverlay) {
+    if (!dec.has_translation || dec.blank_width == 0u) {
         return g_realTextOutA(hdc, x, y, s, c);
     }
 
-    if (g_msgPlanChunks.empty()
-        || idx < 0 || (size_t)idx >= g_msgPlanChunks.size())
-    {
-        // Out-of-range glyph — blank it so raw JP doesn't leak.
-        g_msgOorGlyphs++;
-        static const char kBlankRun[] = "        ";  // 8 spaces, no ink
+    if (dec.slot_index >= dec.total_slots) {
+        static const char kBlankRun[] = "        ";
         return g_realTextOutA(hdc, x, y, kBlankRun, 2);
     }
 
-    const std::string& chunk = g_msgPlanChunks[(size_t)idx];
-    if (chunk.empty()) {
-        return g_realTextOutA(hdc, x, y, s, c);
-    }
-
-    // Overlay draws the full line; suppress the engine's glyph with blanks.
-    std::string blank(chunk.size(), ' ');
-
-    int subs = g_textOutSubs.fetch_add(1, std::memory_order_relaxed) + 1;
-    if (subs <= 200 && idx != g_msgPlanLastIdx) {
+    const std::string blank(dec.blank_width, ' ');
+    if (stats.glyph_substitutions <= kMaxDiagnosticLogLines &&
+        dec.slot_index != g_lastLoggedIdx) {
         Log("Sub #%d: glyph=[%02X %02X] idx=%d -> blank (len=%u)",
-            subs, b0, b1, idx, (unsigned)blank.size());
-        g_msgPlanLastIdx = idx;
+            stats.glyph_substitutions, b0, b1, dec.slot_index,
+            static_cast<unsigned>(blank.size()));
+        g_lastLoggedIdx = dec.slot_index;
     }
 
-    // Use a narrower font so multiple ASCII chars fit in one glyph slot.
-    TEXTMETRICA tm = {0};
-    GetTextMetricsA(hdc, &tm);
-    HFONT narrow = GetNarrowFontFor(tm.tmHeight, g_msgPlanCps);
-    HGDIOBJ saved_font = nullptr;
-    if (narrow) saved_font = SelectObject(hdc, narrow);
-    BOOL r = g_realTextOutA(hdc, x, y, blank.data(), (int)blank.size());
-    if (saved_font) SelectObject(hdc, saved_font);
+    TEXTMETRICW tm{};
+    GetTextMetricsW(hdc, &tm);
+    HFONT narrow = GetNarrowFontFor(tm.tmHeight, dec.chars_per_slot);
+    HGDIOBJ saved_font = narrow ? SelectObject(hdc, narrow) : nullptr;
+    const BOOL r =
+        g_realTextOutA(hdc, x, y, blank.data(), static_cast<int>(blank.size()));
+    if (saved_font != nullptr) {
+        SelectObject(hdc, saved_font);
+    }
     return r;
 }
 
-// ── TSV loading ─────────────────────────────────────────────────────────────
+// ── TSV loading (<= 32768-char paths across exe_dir and dll_dir) ───────────
 
-static bool LoadTranslations()
-{
-    wchar_t exePath[MAX_PATH];
-    GetModuleFileNameW(nullptr, exePath, MAX_PATH);
-    wchar_t* lastSlash = wcsrchr(exePath, L'\\');
-    if (lastSlash) wcscpy(lastSlash + 1, L"translation_table.tsv");
-    else           wcscpy(exePath, L"translation_table.tsv");
+static bool LoadTranslations(HMODULE selfModule) {
+    const HMODULE dll_mod =
+        (selfModule != nullptr) ? selfModule : detail_log::GetSelfModuleHandle();
 
-    using ScopedFile = std::unique_ptr<FILE, decltype(&std::fclose)>;
-    ScopedFile f(_wfopen(exePath, L"rb"), &std::fclose);
-    if (!f) {
-        Log("Translator: translation_table.tsv NOT FOUND - JP passthrough");
-        return false;
+    std::vector<std::wstring> candidate_dirs;
+    const std::wstring exe_dir = detail_log::GetModuleParentDir(nullptr);
+    if (!exe_dir.empty()) {
+        candidate_dirs.push_back(exe_dir);
     }
-    if (std::fseek(f.get(), 0, SEEK_END) != 0) {
-        return false;
-    }
-    const long size = std::ftell(f.get());
-    if (size <= 0 || std::fseek(f.get(), 0, SEEK_SET) != 0) {
-        return false;
-    }
-    std::vector<char> buf(static_cast<std::size_t>(size));
-    const std::size_t nread = std::fread(buf.data(), 1, buf.size(), f.get());
-    f.reset();
-    if (nread == 0) {
-        return false;
+    if (dll_mod != nullptr) {
+        const std::wstring dll_dir = detail_log::GetModuleParentDir(dll_mod);
+        if (!dll_dir.empty() &&
+            std::find(candidate_dirs.begin(), candidate_dirs.end(), dll_dir) ==
+                candidate_dirs.end()) {
+            candidate_dirs.push_back(dll_dir);
+        }
     }
 
-    int count = translator_logic::ParseTsvBuffer(
-        buf.data(), nread, g_translations);
-    int split = translator_logic::SplitSpeakerQuote(g_translations);
-    Log("Translator: loaded %d TSV entries (+%d speaker/quote splits) "
-        "from translation_table.tsv (CP932)",
-        count, split);
-    g_translationsLoaded = (count > 0);
-    return count > 0;
+    std::vector<char> buf;
+    std::wstring loaded_from;
+    for (const std::wstring& dir : candidate_dirs) {
+        const std::wstring candidate = dir + L"\\translation_table.tsv";
+        if (ReadWholeFileBinary(candidate, buf)) {
+            loaded_from = candidate;
+            break;
+        }
+    }
+    if (buf.empty() && candidate_dirs.empty()) {
+        if (ReadWholeFileBinary(L"translation_table.tsv", buf)) {
+            loaded_from = L"translation_table.tsv";
+        }
+    }
+
+    if (buf.empty() || !g_session.LoadTsvBuffer(buf.data(), buf.size())) {
+        Log("Translator: translation_table.tsv NOT FOUND or empty (checked exe_dir and dll_dir) - JP passthrough");
+        return false;
+    }
+
+    const auto stats = g_session.GetStats();
+    const std::string source_utf8 =
+        WideToUtf8(detail_log::BasenameOfPath(loaded_from));
+    Log("Translator: loaded %d TSV entries (+%d speaker/quote splits) from %s (CP932)",
+        stats.loaded_entries,
+        stats.speaker_quote_splits,
+        source_utf8.empty() ? "translation_table.tsv" : source_utf8.c_str());
+    return true;
 }
 
-// Returns -1 on fault so the driver won't clear spuriously.
-static int ReadEngineMsgLen()
-{
-    if (!g_exeBase) return -1;
-    char** state_pp = (char**)(g_exeBase + STATE_PP_RVA);
-    char*  state    = nullptr;
-    if (SafeRead(state_pp, &state, sizeof(state)) == 0 || !state) return -1;
+static int ReadEngineMsgLen() {
+    if (!g_exeBase) {
+        return -1;
+    }
+    auto* state_pp = reinterpret_cast<char**>(g_exeBase + STATE_PP_RVA);
+    char* state = nullptr;
+    if (SafeRead(state_pp, &state, static_cast<int>(sizeof(state))) == 0 || !state) {
+        return -1;
+    }
     int msglen = -1;
-    if (SafeRead(state + OFF_MSGLEN, &msglen, sizeof(msglen)) == 0) return -1;
+    if (SafeRead(state + OFF_MSGLEN, &msglen, static_cast<int>(sizeof(msglen))) == 0) {
+        return -1;
+    }
     return msglen;
 }
 
 // ── Public API ──────────────────────────────────────────────────────────────
 
-void TranslatorInit()
-{
+void TranslatorInit(HMODULE hModule) {
     menu_autopatch::EnsureMenuArchivePatched();
 
-    g_exeBase = (BYTE*)GetModuleHandleW(nullptr);
-    Log("Translator (TextOutA IAT hook + render plan): "
-        "fraternite_hd.exe base=%p, state pp RVA=0x%X",
-        g_exeBase, (unsigned)STATE_PP_RVA);
+    g_exeBase = reinterpret_cast<BYTE*>(GetModuleHandleW(nullptr));
+    DWORD size_of_image = 0u;
+    DWORD timestamp = 0u;
+    ReadPeImageMeta(g_exeBase, size_of_image, timestamp);
+    const std::string exe_name = WideToUtf8(
+        detail_log::BasenameOfPath(detail_log::GetModuleFullPath(nullptr)));
+    Log("Translator (TextOutA IAT hook + render plan): exe=\"%s\" base=%p "
+        "SizeOfImage=0x%lX TimeDateStamp=0x%08lX state_pp_RVA=0x%X",
+        exe_name.c_str(), g_exeBase,
+        static_cast<unsigned long>(size_of_image),
+        static_cast<unsigned long>(timestamp),
+        static_cast<unsigned>(STATE_PP_RVA));
 
-    LoadTranslations();
+    LoadTranslations(hModule);
 
-    g_realTextOutA = (PFN_TextOutA)IATHook(
-        (HMODULE)g_exeBase, "GDI32.dll", "TextOutA", (void*)HookedTextOutA);
+    g_realTextOutA = reinterpret_cast<PFN_TextOutA>(
+        IATHook(reinterpret_cast<HMODULE>(g_exeBase),
+                "GDI32.dll",
+                "TextOutA",
+                reinterpret_cast<void*>(&HookedTextOutA)));
     if (!g_realTextOutA) {
-        Log("Translator: TextOutA IAT hook FAILED -- fraternite_hd.exe "
-            "imports GDI32!TextOutA via the static IAT; if that changes "
-            "(LoadLibrary/GetProcAddress) we'd need to find a different path.");
+        Log("Translator: TextOutA IAT hook FAILED -- main module \"%s\" does "
+            "not import GDI32!TextOutA via static IAT.",
+            exe_name.c_str());
         return;
     }
-    Log("Translator: TextOutA IAT hooked.");
+
+    // Pin winmm.dll in the host process once the IAT hook is live so FreeLibrary
+    // can never unmap HookedTextOutA or OverlayDriverThread code pages.
+    HMODULE pinned_self = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&TranslatorInit),
+        &pinned_self);
+
+    Log("Translator: TextOutA IAT hooked. (pinned=%p)", pinned_self);
 
     overlay_toggle::SetMsgLenProvider(&ReadEngineMsgLen);
     overlay_toggle::Init();
 }
 
-void TranslatorShutdown()
-{
-    overlay_toggle::Shutdown();
-    Log("Translator stats: textout_calls=%d textout_subs=%d "
-        "plan_builds=%d plan_misses=%d",
-        g_textOutCalls.load(),  g_textOutSubs.load(),
-        g_msgPlanBuilds.load(), g_msgPlanMisses.load());
+void TranslatorShutdown(bool process_terminating) {
+    overlay_toggle::Shutdown(process_terminating);
+
+    const auto stats = g_session.GetStats();
+    if (g_stateRejectCalls.load(std::memory_order_relaxed) > 0 &&
+        stats.plan_builds == 0 &&
+        stats.plan_misses == 0 &&
+        !g_rvaDiagLogged.load(std::memory_order_acquire)) {
+        const void* state_pp =
+            g_exeBase ? reinterpret_cast<const void*>(g_exeBase + STATE_PP_RVA)
+                      : nullptr;
+        EmitRvaStateDiagnosticOnce(
+            "CP932 TextOutA calls occurred with 0 message plans built before exit",
+            state_pp,
+            g_lastObsState.load(std::memory_order_relaxed),
+            g_lastObsBuf38.load(std::memory_order_relaxed),
+            g_lastObsBuf3c.load(std::memory_order_relaxed),
+            g_lastObsMsgLen.load(std::memory_order_relaxed),
+            g_lastObsOpcLen.load(std::memory_order_relaxed));
+    }
+
+    Log("Translator stats: textout_calls=%d cp932_calls=%d state_rejects=%d "
+        "textout_subs=%d plan_builds=%d plan_misses=%d",
+        g_textOutCalls.load(std::memory_order_relaxed),
+        g_cp932Calls.load(std::memory_order_relaxed),
+        g_stateRejectCalls.load(std::memory_order_relaxed),
+        stats.glyph_substitutions,
+        stats.plan_builds,
+        stats.plan_misses);
+
+    if (!process_terminating) {
+        if (g_realTextOutA != nullptr && g_exeBase != nullptr) {
+            IATHook(reinterpret_cast<HMODULE>(g_exeBase),
+                    "GDI32.dll",
+                    "TextOutA",
+                    reinterpret_cast<void*>(g_realTextOutA));
+            g_realTextOutA = nullptr;
+        }
+        for (int i = 0; i < g_narrowFontCount; ++i) {
+            if (g_narrowFontHandles[i] != nullptr) {
+                DeleteObject(g_narrowFontHandles[i]);
+                g_narrowFontHandles[i] = nullptr;
+            }
+        }
+        g_narrowFontCount = 0;
+        g_session.Clear();
+        g_lastLoggedIdx = -1;
+        g_textOutCalls.store(0, std::memory_order_relaxed);
+        g_cp932Calls.store(0, std::memory_order_relaxed);
+        g_stateRejectCalls.store(0, std::memory_order_relaxed);
+        g_rvaDiagLogged.store(false, std::memory_order_release);
+    }
 }
