@@ -9,17 +9,31 @@
 // driven strictly through MenuAutoPatcher / EnsureMenuArchivePatchedInDir.
 #include "menu_autopatch.h"
 
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <system_error>
 #include <vector>
+
+#ifndef FRAT_CGSYS_PATCH_BIN_PATH
+#define FRAT_CGSYS_PATCH_BIN_PATH ""
+#endif
 
 namespace {
 
@@ -40,8 +54,23 @@ public:
     }
 
     ~ScopedTempDir() {
+        ClearReadOnlyRecursively(path_);
         std::error_code ec;
         fs::remove_all(path_, ec);
+    }
+
+    static void ClearReadOnlyRecursively(const fs::path& root) noexcept {
+        std::error_code ec;
+        if (!fs::exists(root, ec)) {
+            return;
+        }
+        for (const auto& entry : fs::recursive_directory_iterator(root, ec)) {
+            const DWORD attrs = GetFileAttributesW(entry.path().c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES &&
+                (attrs & FILE_ATTRIBUTE_READONLY) != 0u) {
+                SetFileAttributesW(entry.path().c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+            }
+        }
     }
 
     ScopedTempDir(const ScopedTempDir&) = delete;
@@ -140,9 +169,10 @@ Bytes MakePng(std::uint32_t w,
 }
 
 struct YpfEntrySpec {
-    Bytes cp932_name;
-    Bytes payload;
-    bool share_prev = false;
+    Bytes        cp932_name;
+    Bytes        payload;
+    bool         share_prev             = false;
+    std::uint8_t override_name_size_raw = 0u;
 };
 
 Bytes BuildYpf(const std::vector<YpfEntrySpec>& specs) {
@@ -168,7 +198,11 @@ Bytes BuildYpf(const std::vector<YpfEntrySpec>& specs) {
         }
 
         AppendU32Le(index, Murmur2(name_b));
-        index.push_back(static_cast<std::uint8_t>(name_b.size() ^ kNameXorKey));
+        const std::uint8_t raw_len_byte =
+            specs[i].override_name_size_raw != 0u
+                ? specs[i].override_name_size_raw
+                : static_cast<std::uint8_t>(name_b.size() ^ kNameXorKey);
+        index.push_back(raw_len_byte);
         for (std::uint8_t b : name_b) {
             index.push_back(static_cast<std::uint8_t>(b ^ kNameXorKey));
         }
@@ -238,6 +272,11 @@ void AssertValidYpf(const Bytes& ypf, const std::vector<YpfEntrySpec>& expected)
     for (std::size_t i = 0u; i < expected.size(); ++i) {
         const std::size_t nlen = expected[i].cp932_name.size();
         ASSERT_LE(off + kYpfEntryPrefixSize + nlen + kYpfEntryFooterSize, ypf.size());
+        const std::uint8_t expected_raw_len =
+            expected[i].override_name_size_raw != 0u
+                ? expected[i].override_name_size_raw
+                : static_cast<std::uint8_t>(nlen ^ kNameXorKey);
+        EXPECT_EQ(ypf[off + 4u], expected_raw_len);
         const std::size_t footer = off + kYpfEntryPrefixSize + nlen;
         const std::uint32_t raw_sz = ReadU32Le(ypf, footer + 2u);
         const std::uint32_t packed_sz = ReadU32Le(ypf, footer + 6u);
@@ -329,10 +368,10 @@ TEST(FraterniteMenuAutoPatchCt, MultiEntryUpgradeShrinkingSetRecoveryAndFaultIso
     const Bytes btn_v2 = MakePng(240u, 48u, 6u, Bytes(20u, 0xC3u));
 
     const std::vector<YpfEntrySpec> orig_specs = {
-        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false},
-        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_orig, false},
-        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, true},
-        {cp932_name, bgv_orig, false},
+        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_orig, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, true, 0u},
+        {cp932_name, bgv_orig, false, 0xF9u},  // YU-RIS v490 permuted length byte
     };
     const Bytes orig_ypf = BuildYpf(orig_specs);
     WriteFile(ypf_path, orig_ypf);
@@ -347,10 +386,10 @@ TEST(FraterniteMenuAutoPatchCt, MultiEntryUpgradeShrinkingSetRecoveryAndFaultIso
     EXPECT_EQ(ReadFile(bak_path), orig_ypf);
     const Bytes v1_ypf_bytes = ReadFile(ypf_path);
     AssertValidYpf(v1_ypf_bytes, {
-        {ToBytes("cgsys\\config\\back_easy.png"), bg_v1, false},
-        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v1, false},
-        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false},
-        {cp932_name, bgv_orig, false},
+        {ToBytes("cgsys\\config\\back_easy.png"), bg_v1, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v1, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false, 0u},
+        {cp932_name, bgv_orig, false, 0xF9u},
     });
     AssertValidSentinel(ReadFile(sentinel_path), v1_patch.size(), v1_ypf_bytes.size());
     EXPECT_FALSE(HasAnyTempFiles(game_dir));
@@ -369,10 +408,10 @@ TEST(FraterniteMenuAutoPatchCt, MultiEntryUpgradeShrinkingSetRecoveryAndFaultIso
     EXPECT_EQ(ReadFile(bak_path), orig_ypf);
     const Bytes v2_ypf_bytes = ReadFile(ypf_path);
     AssertValidYpf(v2_ypf_bytes, {
-        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false},
-        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false},
-        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false},
-        {cp932_name, bgv_orig, false},
+        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false, 0u},
+        {cp932_name, bgv_orig, false, 0xF9u},
     });
     AssertValidSentinel(ReadFile(sentinel_path), v2_patch.size(), v2_ypf_bytes.size());
     EXPECT_FALSE(HasAnyTempFiles(game_dir));
@@ -381,10 +420,10 @@ TEST(FraterniteMenuAutoPatchCt, MultiEntryUpgradeShrinkingSetRecoveryAndFaultIso
     fs::remove(ypf_path);
     EXPECT_EQ(patcher.Apply(game_dir.wstring()).status, PatchStatus::kApplied);
     AssertValidYpf(ReadFile(ypf_path), {
-        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false},
-        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false},
-        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false},
-        {cp932_name, bgv_orig, false},
+        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false, 0u},
+        {cp932_name, bgv_orig, false, 0xF9u},
     });
     AssertValidSentinel(ReadFile(sentinel_path), v2_patch.size(), v2_ypf_bytes.size());
 
@@ -396,11 +435,112 @@ TEST(FraterniteMenuAutoPatchCt, MultiEntryUpgradeShrinkingSetRecoveryAndFaultIso
     WriteFile(patch_path, bad_v3_patch);
     EXPECT_EQ(patcher.Apply(game_dir.wstring()).status, PatchStatus::kFailed);
     AssertValidYpf(ReadFile(ypf_path), {
-        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false},
-        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false},
-        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false},
-        {cp932_name, bgv_orig, false},
+        {ToBytes("cgsys\\config\\back_easy.png"), bg_orig, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_bt3.png"), btn_v2, false, 0u},
+        {ToBytes("cgsys\\config\\btn_tab_dup.png"), btn_orig, false, 0u},
+        {cp932_name, bgv_orig, false, 0xF9u},
     });
     EXPECT_EQ(ReadFile(bak_path), orig_ypf);
     EXPECT_FALSE(HasAnyTempFiles(game_dir));
+}
+
+TEST(FraterniteMenuAutoPatchCt, ReplacesReadOnlyDvdIsoArchiveAndUpgradesReadOnlyFilesCleanly) {
+    const ScopedTempDir sandbox("frat_menu_autopatch_readonly_ct");
+    const fs::path game_dir = sandbox.path();
+    const fs::path ypf_path = game_dir / "pac" / "cgsys.ypf";
+    const fs::path bak_path = game_dir / "pac" / "cgsys.ypf.bak";
+    const fs::path sentinel_path = game_dir / "pac" / "cgsys.ypf.applied";
+    const fs::path patch_path = game_dir / "cgsys_patch.bin";
+
+    const Bytes orig_png = MakePng(1728u, 1080u, 2u, {0x00u, 0x7Fu, 0x80u, 0xFFu});
+    const Bytes v1_png = MakePng(1728u, 1080u, 2u, Bytes(24u, 0x55u));
+    const Bytes v2_png = MakePng(1728u, 1080u, 2u, Bytes(32u, 0xAAu));
+
+    const Bytes orig_ypf = BuildYpf({
+        {ToBytes("cgsys\\config\\back_easy.png"), orig_png, false},
+    });
+    WriteFile(ypf_path, orig_ypf);
+    // Simulate DVD/ISO copy preserving FILE_ATTRIBUTE_READONLY on pac\cgsys.ypf.
+    ASSERT_NE(SetFileAttributesW(ypf_path.c_str(), FILE_ATTRIBUTE_READONLY), 0);
+
+    const Bytes v1_patch = BuildFratPatch(
+        1u, static_cast<std::uint32_t>(orig_ypf.size()), {{0u, orig_png, v1_png}});
+    WriteFile(patch_path, v1_patch);
+
+    ASSERT_TRUE(EnsureMenuArchivePatchedInDir(game_dir.wstring()));
+    EXPECT_EQ(ReadFile(bak_path), orig_ypf);
+    const Bytes v1_ypf = ReadFile(ypf_path);
+    AssertValidYpf(v1_ypf, {
+        {ToBytes("cgsys\\config\\back_easy.png"), v1_png, false},
+    });
+    const DWORD post_v1_attrs = GetFileAttributesW(ypf_path.c_str());
+    ASSERT_NE(post_v1_attrs, INVALID_FILE_ATTRIBUTES);
+    EXPECT_EQ(post_v1_attrs & FILE_ATTRIBUTE_READONLY, 0u);
+    AssertValidSentinel(ReadFile(sentinel_path), v1_patch.size(), v1_ypf.size());
+    EXPECT_FALSE(HasAnyTempFiles(game_dir));
+
+    // Mark live archive and sentinel read-only again before a v2 patch upgrade.
+    ASSERT_NE(SetFileAttributesW(ypf_path.c_str(), FILE_ATTRIBUTE_READONLY), 0);
+    ASSERT_NE(SetFileAttributesW(sentinel_path.c_str(), FILE_ATTRIBUTE_READONLY), 0);
+
+    const Bytes v2_patch = BuildFratPatch(
+        1u, static_cast<std::uint32_t>(orig_ypf.size()), {{0u, orig_png, v2_png}});
+    WriteFile(patch_path, v2_patch);
+
+    const MenuAutoPatcher patcher;
+    EXPECT_EQ(patcher.Apply(game_dir.wstring()).status, PatchStatus::kApplied);
+    const Bytes v2_ypf = ReadFile(ypf_path);
+    AssertValidYpf(v2_ypf, {
+        {ToBytes("cgsys\\config\\back_easy.png"), v2_png, false},
+    });
+    EXPECT_EQ(ReadFile(bak_path), orig_ypf);
+    AssertValidSentinel(ReadFile(sentinel_path), v2_patch.size(), v2_ypf.size());
+    EXPECT_FALSE(HasAnyTempFiles(game_dir));
+}
+
+TEST(FraterniteMenuAutoPatchCt, TrackedCgsysPatchBinFull507RecordStructuralSweep) {
+    ASSERT_STRNE(FRAT_CGSYS_PATCH_BIN_PATH, "")
+        << "FRAT_CGSYS_PATCH_BIN_PATH must be set by CMake";
+    const fs::path tracked_patch = fs::u8path(FRAT_CGSYS_PATCH_BIN_PATH);
+    ASSERT_TRUE(fs::is_regular_file(tracked_patch))
+        << "Missing tracked cgsys_patch.bin: " << tracked_patch;
+
+    const Bytes blob = ReadFile(tracked_patch);
+    ASSERT_EQ(blob.size(), 6486042u);
+    ASSERT_EQ(std::memcmp(blob.data(), "FRATMENU", 8u), 0);
+    EXPECT_EQ(ReadU32Le(blob, 8u), 1u);
+    const std::uint32_t total_entries = ReadU32Le(blob, 12u);
+    const std::uint32_t orig_ypf_size = ReadU32Le(blob, 16u);
+    const std::uint32_t record_count  = ReadU32Le(blob, 20u);
+    EXPECT_EQ(total_entries, 1483u);
+    EXPECT_EQ(orig_ypf_size, 21383008u);
+    ASSERT_EQ(record_count, 507u);
+
+    constexpr std::uint8_t kPngSig[8] = {
+        0x89u, 0x50u, 0x4Eu, 0x47u, 0x0Du, 0x0Au, 0x1Au, 0x0Au};
+    EXPECT_EQ(std::search(blob.begin(), blob.end(),
+                          std::begin(kPngSig), std::end(kPngSig)),
+              blob.end())
+        << "Raw unmasked PNG signature leaked in cgsys_patch.bin";
+
+    std::set<std::uint32_t> seen_indices;
+    std::size_t off = 24u;
+    for (std::uint32_t r = 0u; r < record_count; ++r) {
+        ASSERT_LE(off + 16u, blob.size()) << "Truncated record header at #" << r;
+        const std::uint32_t entry_idx = ReadU32Le(blob, off);
+        const std::uint32_t orig_hash = ReadU32Le(blob, off + 4u);
+        const std::uint32_t new_size  = ReadU32Le(blob, off + 8u);
+        const std::uint32_t new_hash  = ReadU32Le(blob, off + 12u);
+        off += 16u;
+
+        EXPECT_LT(entry_idx, total_entries) << "Record #" << r;
+        EXPECT_TRUE(seen_indices.insert(entry_idx).second)
+            << "Duplicate entry_index " << entry_idx << " at record #" << r;
+        EXPECT_NE(orig_hash, 0u) << "Record #" << r;
+        EXPECT_GT(new_size, 26u) << "Record #" << r;
+        EXPECT_NE(new_hash, 0u) << "Record #" << r;
+        ASSERT_LE(off + new_size, blob.size()) << "Truncated payload at record #" << r;
+        off += new_size;
+    }
+    EXPECT_EQ(off, blob.size()) << "Trailing garbage after 507th patch record";
 }

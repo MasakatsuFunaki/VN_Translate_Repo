@@ -29,6 +29,7 @@ add_library(translator_logic OBJECT
     src/menu_autopatch.h
 )
 target_include_directories(translator_logic PUBLIC src)
+target_link_libraries(translator_logic PUBLIC gdi32 user32)
 target_compile_definitions(translator_logic PRIVATE
     WIN32_LEAN_AND_MEAN
     NOMINMAX

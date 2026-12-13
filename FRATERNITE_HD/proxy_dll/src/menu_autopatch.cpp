@@ -550,9 +550,18 @@ static bool read_entire_file(const std::wstring& path, Bytes& out) {
     return true;
 }
 
+static void clear_readonly_attribute(const std::wstring& path) noexcept {
+    const DWORD attrs = GetFileAttributesW(path.c_str());
+    if (attrs != INVALID_FILE_ATTRIBUTES &&
+        (attrs & FILE_ATTRIBUTE_READONLY) != 0u) {
+        SetFileAttributesW(path.c_str(), attrs & ~FILE_ATTRIBUTE_READONLY);
+    }
+}
+
 static bool write_and_flush_file(const std::wstring& path,
                                  const std::uint8_t* data,
                                  std::size_t size) noexcept {
+    clear_readonly_attribute(path);
     DeleteFileW(path.c_str());
     ScopedFileHandle out(CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr,
                                      CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr));
@@ -590,9 +599,11 @@ static bool write_and_commit_atomically(const std::wstring& target_path,
     if (!write_and_flush_file(tmp_path, data, size)) {
         return false;
     }
+    clear_readonly_attribute(target_path);
     if (!MoveFileExW(tmp_path.c_str(), target_path.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD gle = GetLastError();
+        clear_readonly_attribute(tmp_path);
         DeleteFileW(tmp_path.c_str());
         SetLastError(gle);
         return false;
@@ -734,22 +745,6 @@ static bool write_sentinel_atomically(const std::wstring& sentinel_path,
     wr_le_u64(buf.data() + kSentinelPatchSizeOffset, patch_size);
     wr_le_u64(buf.data() + kSentinelPatchedYpfSizeOffset, patched_ypf_size);
     return write_and_commit_atomically(sentinel_path, buf.data(), buf.size());
-}
-
-static std::wstring parent_dir_of_module(HMODULE mod) {
-    std::wstring buf(MAX_PATH, L'\0');
-    for (;;) {
-        const DWORD len = GetModuleFileNameW(mod, buf.data(), static_cast<DWORD>(buf.size()));
-        if (len == 0u) {
-            return {};
-        }
-        if (len < buf.size() - 1u) {
-            buf.resize(len);
-            const std::size_t slash = buf.find_last_of(L"\\/");
-            return (slash == std::wstring::npos) ? std::wstring{} : buf.substr(0, slash);
-        }
-        buf.resize(buf.size() * kBufferGrowthFactor);
-    }
 }
 
 bool ApplyXorMenuPatchInMemory(
@@ -1116,19 +1111,26 @@ PatchResult MenuAutoPatcher::Apply(const std::wstring& game_dir) const {
 
     // Phase 2 (atomic commit): commit immutable .bak FIRST, invalidate any stale
     // .applied sentinel, then commit live pac\cgsys.ypf.
-    if (need_bak &&
-        !MoveFileExW(bak_tmp_path.c_str(), bak_path.c_str(),
-                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-        const DWORD gle = GetLastError();
-        DeleteFileW(bak_tmp_path.c_str());
-        DeleteFileW(ypf_tmp_path.c_str());
-        Log("MenuAutoPatch: atomic commit to pac\\cgsys.ypf.bak failed (gle=%lu)", gle);
-        return {PatchStatus::kFailed, 0u};
+    if (need_bak) {
+        clear_readonly_attribute(bak_path);
+        if (!MoveFileExW(bak_tmp_path.c_str(), bak_path.c_str(),
+                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            const DWORD gle = GetLastError();
+            clear_readonly_attribute(bak_tmp_path);
+            DeleteFileW(bak_tmp_path.c_str());
+            clear_readonly_attribute(ypf_tmp_path);
+            DeleteFileW(ypf_tmp_path.c_str());
+            Log("MenuAutoPatch: atomic commit to pac\\cgsys.ypf.bak failed (gle=%lu)", gle);
+            return {PatchStatus::kFailed, 0u};
+        }
     }
+    clear_readonly_attribute(sentinel_path);
     DeleteFileW(sentinel_path.c_str());
+    clear_readonly_attribute(ypf_path);
     if (!MoveFileExW(ypf_tmp_path.c_str(), ypf_path.c_str(),
                      MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         const DWORD gle = GetLastError();
+        clear_readonly_attribute(ypf_tmp_path);
         DeleteFileW(ypf_tmp_path.c_str());
         Log("MenuAutoPatch: atomic commit to pac\\cgsys.ypf failed (gle=%lu)", gle);
         return {PatchStatus::kFailed, 0u};
@@ -1159,18 +1161,14 @@ bool EnsureMenuArchivePatchedInDir(const std::wstring& game_dir) {
 
 void EnsureMenuArchivePatched() {
     std::vector<std::wstring> candidate_dirs;
-    const std::wstring exe_dir = parent_dir_of_module(nullptr);
+    const std::wstring exe_dir = detail_log::GetModuleParentDir(nullptr);
     if (!exe_dir.empty()) {
         candidate_dirs.push_back(exe_dir);
     }
 
-    HMODULE self_mod = nullptr;
-    if (GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
-                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-            reinterpret_cast<LPCWSTR>(&EnsureMenuArchivePatched), &self_mod) &&
-        self_mod != nullptr) {
-        const std::wstring dll_dir = parent_dir_of_module(self_mod);
+    const HMODULE self_mod = detail_log::GetSelfModuleHandle();
+    if (self_mod != nullptr) {
+        const std::wstring dll_dir = detail_log::GetModuleParentDir(self_mod);
         if (!dll_dir.empty() &&
             std::find(candidate_dirs.begin(), candidate_dirs.end(), dll_dir) ==
                 candidate_dirs.end()) {

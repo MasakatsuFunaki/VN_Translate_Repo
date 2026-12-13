@@ -65,9 +65,12 @@ bool ApplyXorMenuPatchInMemory(
 // Synchronizes via Local\FraterniteHdMenuPatchMutex, backs up <game_dir>\pac\cgsys.ypf
 // to <game_dir>\pac\cgsys.ypf.bak if needed, and atomically patches <game_dir>\pac\cgsys.ypf
 // from <game_dir>\cgsys_patch.bin when not yet up to date with pac\cgsys.ypf.applied.
+// Returns true iff status is kApplied or kAlreadyUpToDate; returns false on
+// kSkippedMissingInput or kFailed.
 bool EnsureMenuArchivePatchedInDir(const std::wstring& game_dir);
 
 // Startup entrypoint called from TranslatorInit() before the engine opens pac\cgsys.ypf.
+// Resolves <dll_dir> and invokes EnsureMenuArchivePatchedInDir(<dll_dir>) (no-op if inputs absent).
 void EnsureMenuArchivePatched();
 
 }  // namespace menu_autopatch

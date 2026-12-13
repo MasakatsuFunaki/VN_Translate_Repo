@@ -21,6 +21,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -562,5 +563,121 @@ TEST(MenuAutoPatcherUt, Rejects32BitAnd64BitWraparoundWithoutCrash) {
         // Header (32) + prefix (5) + "a.png" (5) + footer offset +10 = offset 52.
         WriteU64Le(evil_ypf, 52u, std::numeric_limits<std::uint64_t>::max() - 3u);
         EXPECT_FALSE(menu_autopatch::ApplyXorMenuPatchInMemory(evil_ypf, valid_patch, out_ypf));
+    }
+}
+
+TEST(MenuAutoPatcherUt, PermutedYuRisV490NameLengthBytePreservesRawMetadataAndPatchesCleanly) {
+    // YU-RIS v490 obfuscates name_size_raw via a non-(len ^ 0xFF) permutation table
+    // (e.g. 0xF9 hints 6 on a 31-byte CP932 path, and 0xD6 hints 41 on a 44-byte path).
+    Bytes cp932_name = {'c', 'g', 's', 'y', 's', '\\', 'e', 'x', 't', 'r', 'a', '\\',
+                        'c', 'g', 'm', 'o', 'd', 'e', '\\', 'b', 'g', 'v', '\\'};
+    // "紗英子_01.png" in CP932: 8E D1 89 70 8E 71 _ 0 1 . p n g
+    cp932_name.insert(cp932_name.end(),
+                      {0x8Eu, 0xD1u, 0x89u, 0x70u, 0x8Eu, 0x71u,
+                       '_', '0', '1', '.', 'p', 'n', 'g'});
+    const std::string long44_name = "cgsys\\config\\exp\\btn_text_speed_auto_bt3.png";
+    ASSERT_EQ(long44_name.size(), 44u);
+
+    const Bytes orig_png0 = MakeSyntheticPng(120u, 60u, 6u, {0x00u, 0x7Fu, 0x80u, 0xFFu});
+    const Bytes repl_png0 = MakeSyntheticPng(120u, 60u, 6u, Bytes(20u, 0xA5u));
+    const Bytes orig_png1 = MakeSyntheticPng(240u, 48u, 6u, {0x10u, 0x20u, 0x30u, 0x40u});
+
+    Bytes orig_ypf = BuildYpf({
+        {std::string(cp932_name.begin(), cp932_name.end()), orig_png0, false},
+        {long44_name, orig_png1, false},
+    });
+    Bytes expected_ypf = BuildYpf({
+        {std::string(cp932_name.begin(), cp932_name.end()), repl_png0, false},
+        {long44_name, orig_png1, false},
+    });
+
+    // Overwrite name_size_raw bytes at index entry 0 (offset 36) and entry 1
+    // (offset 32 + 5 + cp932_name.size() + 22 + 4) with v490 permuted values!
+    constexpr std::uint8_t kPermutedByte0 = 0xF9u;  // hints 6 != 36
+    constexpr std::uint8_t kPermutedByte1 = 0xD6u;  // hints 41 != 44
+    const std::size_t entry0_raw_off = kYpfHeaderSize + 4u;
+    const std::size_t entry1_raw_off =
+        kYpfHeaderSize + kYpfEntryPrefixSize + cp932_name.size() + kYpfEntryFooterSize + 4u;
+    orig_ypf[entry0_raw_off] = kPermutedByte0;
+    orig_ypf[entry1_raw_off] = kPermutedByte1;
+    expected_ypf[entry0_raw_off] = kPermutedByte0;
+    expected_ypf[entry1_raw_off] = kPermutedByte1;
+
+    const Bytes patch = BuildFratMenuBlob(
+        2u, static_cast<std::uint32_t>(orig_ypf.size()), {{0u, orig_png0, repl_png0}});
+
+    Bytes actual_ypf;
+    ASSERT_TRUE(menu_autopatch::ApplyXorMenuPatchInMemory(orig_ypf, patch, actual_ypf));
+    EXPECT_EQ(actual_ypf, expected_ypf);
+}
+
+TEST(MenuAutoPatcherUt, EnsureMenuArchivePatchedInDirAndMoveSemanticsFollowContracts) {
+    const Bytes orig_png = MakeSyntheticPng(64u, 32u, 6u, {0x00u, 0x7Fu, 0x80u, 0xFFu});
+    const Bytes repl_png = MakeSyntheticPng(64u, 32u, 6u, Bytes(18u, 0x6Cu));
+    const Bytes orig_ypf = BuildYpf({{"cgsys\\config\\btn_ok.png", orig_png, false}});
+    const Bytes patched_ypf = BuildYpf({{"cgsys\\config\\btn_ok.png", repl_png, false}});
+    const Bytes valid_patch = BuildFratMenuBlob(
+        1u, static_cast<std::uint32_t>(orig_ypf.size()), {{0u, orig_png, repl_png}});
+
+    // 1. EnsureMenuArchivePatchedInDir across missing input, corrupt patch, fresh apply, and replay:
+    {
+        const ScopedTempDir dir_tmp("frat_ut_ensure_in_dir");
+        const fs::path ypf_path = dir_tmp.path() / "pac" / "cgsys.ypf";
+        const fs::path bak_path = dir_tmp.path() / "pac" / "cgsys.ypf.bak";
+        const fs::path sentinel_path = dir_tmp.path() / "pac" / "cgsys.ypf.applied";
+        const fs::path patch_path = dir_tmp.path() / "cgsys_patch.bin";
+
+        // Missing inputs (kSkippedMissingInput) -> returns false, zero side effects:
+        EXPECT_FALSE(menu_autopatch::EnsureMenuArchivePatchedInDir(dir_tmp.path().wstring()));
+        EXPECT_FALSE(fs::exists(bak_path));
+        EXPECT_FALSE(fs::exists(sentinel_path));
+
+        // Corrupt patch (kFailed) -> returns false, leaves live archive uncorrupted:
+        WriteBytes(ypf_path, orig_ypf);
+        Bytes corrupt_patch = valid_patch;
+        corrupt_patch.back() ^= 0xFFu;
+        WriteBytes(patch_path, corrupt_patch);
+        EXPECT_FALSE(menu_autopatch::EnsureMenuArchivePatchedInDir(dir_tmp.path().wstring()));
+        EXPECT_EQ(ReadBytes(ypf_path), orig_ypf);
+        EXPECT_FALSE(fs::exists(bak_path));
+        EXPECT_FALSE(fs::exists(sentinel_path));
+
+        // Fresh valid archive + patch (kApplied) -> returns true, writes .ypf, .bak, and .applied:
+        WriteBytes(patch_path, valid_patch);
+        EXPECT_TRUE(menu_autopatch::EnsureMenuArchivePatchedInDir(dir_tmp.path().wstring()));
+        EXPECT_EQ(ReadBytes(ypf_path), patched_ypf);
+        EXPECT_EQ(ReadBytes(bak_path), orig_ypf);
+        EXPECT_EQ(ReadBytes(sentinel_path).size(), 40u);
+
+        // Already-patched replay (kAlreadyUpToDate) -> returns true:
+        EXPECT_TRUE(menu_autopatch::EnsureMenuArchivePatchedInDir(dir_tmp.path().wstring()));
+        EXPECT_EQ(ReadBytes(ypf_path), patched_ypf);
+        EXPECT_EQ(ReadBytes(bak_path), orig_ypf);
+    }
+
+    // No-arg startup entrypoint safely no-ops in the UT runner directory (no cgsys_patch.bin):
+    menu_autopatch::EnsureMenuArchivePatched();
+
+    // 2. MenuAutoPatcher move construction and move assignment:
+    {
+        const ScopedTempDir move_tmp("frat_ut_move_semantics");
+        const fs::path ypf_path = move_tmp.path() / "pac" / "cgsys.ypf";
+        const fs::path bak_path = move_tmp.path() / "pac" / "cgsys.ypf.bak";
+        const fs::path sentinel_path = move_tmp.path() / "pac" / "cgsys.ypf.applied";
+        const fs::path patch_path = move_tmp.path() / "cgsys_patch.bin";
+        WriteBytes(ypf_path, orig_ypf);
+        WriteBytes(patch_path, valid_patch);
+
+        MenuAutoPatcher src(L"Local\\FratUtMoveSourceMutex", 5000u);
+        MenuAutoPatcher moved(std::move(src));
+        MenuAutoPatcher assigned(L"Local\\FratUtMovePlaceholderMutex", 1000u);
+        assigned = std::move(moved);
+
+        const PatchResult res = assigned.Apply(move_tmp.path().wstring());
+        EXPECT_EQ(res.status, PatchStatus::kApplied);
+        EXPECT_EQ(res.patched_archive_bytes, patched_ypf.size());
+        EXPECT_EQ(ReadBytes(ypf_path), patched_ypf);
+        EXPECT_EQ(ReadBytes(bak_path), orig_ypf);
+        EXPECT_EQ(ReadBytes(sentinel_path).size(), 40u);
     }
 }
